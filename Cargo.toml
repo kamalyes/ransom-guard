@@ -1,0 +1,62 @@
+[package]
+name = "ransom-guard"
+version = "0.2.0"
+edition = "2021"
+default-run = "ransom-guard"
+description = "轻量终端勒索防护与响应（EDR），支持 Windows / macOS（Rust + egui）"
+authors = ["kamalyes <mryu168@163.com>"]
+license = "MIT"
+readme = "README.md"
+keywords = ["edr", "ransomware", "security", "windows", "macos"]
+categories = ["command-line-utilities", "gui"]
+
+[dependencies]
+eframe = { version = "0.27.2", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.27.2"
+notify = "6.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+chrono = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
+tonic = "0.12"
+prost = "0.13"
+pbjson = "0.7"
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+axum = "0.7"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+flate2 = "1"
+ring = "0.17"
+sha2 = "0.10"
+base64 = "0.22"
+tower = { version = "0.4", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+png = "0.17"
+rusqlite = { path = "vendor/rusqlite", default-features = false, features = ["bundled"] }
+
+[patch.crates-io]
+libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
+fallible-iterator = { path = "vendor/fallible-iterator" }
+fallible-streaming-iterator = { path = "vendor/fallible-streaming-iterator" }
+hashlink = { path = "vendor/hashlink" }
+vcpkg = { path = "vendor/vcpkg" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_Storage_FileSystem", "Win32_System_Kernel", "Win32_System_Memory"] }
+
+[build-dependencies]
+tonic-build = "0.12"
+pbjson-build = "0.7"
+protoc-bin-vendored = "3"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+
+# objc2 0.4 在 debug 构建会校验 Objective-C 方法签名；新版 macOS 的 NSScreen 枚举
+# 返回类型编码与旧绑定不一致（q/Q）导致启动 panic，仅关闭该依赖的调试校验
+[profile.dev.package.objc2]
+debug-assertions = false
