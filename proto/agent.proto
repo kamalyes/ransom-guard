@@ -1,0 +1,195 @@
+syntax = "proto3";
+
+// RansomGuard Agent 出站长连接协议：Agent 主动连 Master 的单一双向流，注册、心跳、告警/审计补传、
+// 策略回执、outbox 确认、Hunt 结果与命令结果都走这一个流
+// 遵循 billing / access-control 的约定，本文件自上而下按「消息 → 服务」分段；枚举与跨服务复用的领域消息在 common.proto
+// 新增定义只加到对应段、对应模块的小标题下
+//
+// [EN] RansomGuard agent outbound long-lived connection protocol: a single bidirectional stream initiated by the
+// agent carries registration, heartbeat, alert/audit retransmission, policy acknowledgements, outbox acks, hunt
+// results and command results. Following the billing and access-control conventions, this file is split into
+// messages then services; enums and shared domain messages live in common.proto. Add new definitions to the
+// matching section under their module heading.
+
+package ransomguard.api;
+
+import "common.proto";
+
+// ##############################################################################################################
+// ##  一、消息 | Messages
+// ##  AgentGateway 的请求与响应，以及组成双向流的信封消息
+// ##############################################################################################################
+
+//===========================  Agent 出站长连接 | agent_gateway  ==========================//
+
+// ---- 流信封 | Stream envelopes ----
+
+// Agent 上行帧：一条流里按需携带注册、心跳、告警/审计 outbox 批次、策略回执、Hunt 结果与命令结果
+// [EN] Agent frame on the stream, carrying registration, heartbeat, alert/audit outbox batches, policy
+// acknowledgements, hunt results and command results as needed
+message AgentHello {
+  oneof payload {
+    RegisterRequest register = 1;         // 注册（连接后首帧）| [EN] Registration, the first frame after connecting
+    HeartbeatRequest heartbeat = 2;       // 心跳与策略版本回报 | [EN] Heartbeat and policy version report
+    AlertBatch alert_batch = 3;           // 告警批次，可重传 | [EN] Alert batch, retransmittable
+    PolicyAck policy_ack = 4;             // 策略应用回执 | [EN] Policy application acknowledgement
+    HuntResultChunk hunt_result = 5;      // Hunt 结果分块 | [EN] Hunt result chunk
+    CommandResult command_result = 6;     // 处置命令执行结果 | [EN] Response command result
+    AgentAuditBatch audit_batch = 7;      // Agent 本地审计补传批次 | [EN] Agent-local audit retransmission batch
+  }
+}
+
+// Master 下行帧：注册确认、心跳应答、策略下发、outbox 确认、Hunt 与命令下发
+// [EN] Master frame on the stream: registration ack, heartbeat reply, policy update, outbox ack, hunt and
+// command dispatch
+message MasterHello {
+  oneof payload {
+    RegisterResponse register = 1;  // 注册响应，附带当前生效策略 | [EN] Registration response carrying the active policy
+    HeartbeatResponse heartbeat = 2; // 心跳响应 | [EN] Heartbeat reply
+    PolicyUpdate policy = 3;        // 策略下发或回滚通知 | [EN] Policy update or rollback notification
+    OutboxAck outbox_ack = 4;       // 告警/审计/命令结果 outbox 确认 | [EN] Outbox acknowledgement for alerts, audits and command results
+    HuntTask hunt = 5;              // Hunt 任务下发 | [EN] Hunt task dispatch
+    CommandTask command = 6;        // 处置命令下发 | [EN] Response command dispatch
+  }
+}
+
+// ---- 注册 | Register ----
+
+// 注册请求：连接建立后的首帧，Agent 上报资产画像
+// [EN] Registration request, the first frame after connecting; the agent reports its asset profile
+message RegisterRequest {
+  string agent_id = 1;               // Agent 唯一标识，重装保持一致以便续接历史数据 | [EN] Stable agent identifier so reinstalls resume history
+  string hostname = 2;               // 主机名 | [EN] Hostname
+  string os = 3;                     // 操作系统（macos / windows / linux）| [EN] Operating system
+  string arch = 4;                   // CPU 架构（aarch64 / x86_64）| [EN] CPU architecture
+  string version = 5;                // Agent 版本号 | [EN] Agent version
+  map<string, string> labels = 6;    // 自定义标签（环境、部门等）| [EN] Custom labels such as environment or team
+}
+
+// 注册响应：确认注册并立即下发当前生效策略
+// [EN] Registration response: confirms registration and immediately delivers the active policy
+message RegisterResponse {
+  string agent_id = 1;               // 确认的 Agent 标识 | [EN] Confirmed agent identifier
+  PolicyUpdate policy = 2;           // 当前生效策略，未发布过策略时为空 | [EN] Active policy, absent when none has been published
+  int64 server_time_unix = 3;        // Master 时间 Unix 秒，供 Agent 校时 | [EN] Master time in Unix seconds for clock alignment
+}
+
+// ---- 心跳 | Heartbeat ----
+
+// 心跳请求：周期上报在线状态、待处理告警数与已应用策略版本
+// [EN] Heartbeat request: periodically reports presence, pending alert count and applied policy version
+message HeartbeatRequest {
+  string agent_id = 1;               // 上报的 Agent | [EN] Reporting agent
+  uint32 alert_count = 2;            // Agent 本地累计告警数 | [EN] Local cumulative alert count
+  uint64 policy_version = 3;         // 当前已应用的策略版本，0 表示未应用 | [EN] Applied policy version, 0 when none
+}
+
+// 心跳响应：只回 Master 时间，策略更新通过 PolicyUpdate 主动推送
+// [EN] Heartbeat response: returns only Master time; policy changes are pushed via PolicyUpdate
+message HeartbeatResponse {
+  int64 server_time_unix = 1;        // Master 时间 Unix 秒 | [EN] Master time in Unix seconds
+}
+
+// ---- 告警 | Alert ----
+
+// 单条告警：Agent 本地检测与处置后封装的待上报项，alert_uuid 幂等键支持重传
+// [EN] One alert wrapped by the agent after local detection and response; alert_uuid is the idempotency key
+// for retransmission
+message AlertItem {
+  string alert_uuid = 1;             // Agent 生成的唯一标识，重传时保持不变 | [EN] Agent-generated unique id, stable across retries
+  Severity severity = 2;             // 严重级别 | [EN] Severity
+  string category = 3;               // 告警分类（文件 / 进程 / 网络等）| [EN] Category such as file, process or network
+  string title = 4;                  // 告警标题 | [EN] Alert title
+  string detail = 5;                 // 告警详情，含进程与操作线索 | [EN] Details including process and action clues
+  int64 occurred_at_unix = 6;        // 发生时间 Unix 秒，重传时保持原值 | [EN] Occurrence time in Unix seconds, preserved on retry
+  string dedup_key = 7;              // 去重键，同一事件的重复上报据此合并 | [EN] Dedup key used to merge repeated reports
+  string auto_action = 8;            // 本地自动处置结果摘要 | [EN] Summary of local automatic response actions
+  repeated string attack = 9;        // MITRE ATT&CK 技术编号（如 T1490 / T1486）| [EN] MITRE ATT&CK technique IDs
+}
+
+// 告警批次：一次上行携带多条告警，单条重试不会影响批次语义
+// [EN] Alert batch: carries multiple alerts in one frame; per-item retries keep batch semantics
+message AlertBatch {
+  string agent_id = 1;               // 上报的 Agent | [EN] Reporting agent
+  repeated AlertItem alerts = 2;     // 本批告警，按发生时间升序 | [EN] Alerts in this batch, oldest first
+  uint64 batch_seq = 3;              // outbox 批次序号，供排障与确认 | [EN] Outbox batch sequence for tracing and acknowledgement
+}
+
+// ---- outbox 确认 | OutboxAck ----
+
+// outbox 确认：Master 成功入库后按 UUID 确认，Agent 据此清理本地队列；重复项同样确认
+// [EN] Outbox acknowledgement: after persisting, the Master acks by UUID so the agent can drop local
+// queue rows; duplicates are acknowledged too
+message OutboxAck {
+  string agent_id = 1;                  // 确认的 Agent | [EN] Acknowledged agent
+  repeated string alert_uuids = 2;      // 已入库或已去重的告警标识 | [EN] Alert ids persisted or deduplicated
+  repeated string audit_uuids = 3;      // 已归并的审计标识 | [EN] Audit ids merged
+  repeated string command_ids = 4;      // 已处理结果的命令标识 | [EN] Command ids whose results were handled
+  int64 server_time_unix = 5;           // Master 时间 Unix 秒 | [EN] Master time in Unix seconds
+}
+
+// ---- 命令结果 | CommandResult ----
+
+// 处置命令执行结果：Agent 去重、TTL 与本地护栏校验后回传，nonce 原样带回
+// [EN] Command execution result: sent after the agent's dedup, TTL and local guardrail checks, echoing the nonce
+message CommandResult {
+  string command_id = 1;                // 对应命令标识 | [EN] Command identifier
+  string agent_id = 2;                  // 执行的 Agent | [EN] Executing agent
+  bool success = 3;                     // 是否执行成功 | [EN] Whether execution succeeded
+  string result = 4;                    // 成功摘要 | [EN] Success summary
+  string error = 5;                     // 失败原因 | [EN] Failure reason
+  string nonce = 6;                     // 原样带回的一次性 nonce | [EN] Echoed one-time nonce
+  int64 executed_at_unix = 7;           // 执行时间 Unix 秒 | [EN] Execution time in Unix seconds
+}
+
+// ---- 审计补传 | AgentAuditBatch ----
+
+// Agent 审计补传批次：离线写入 SQLite outbox 的本地审计，恢复后按批上行并由 Master 去重归并
+// [EN] Agent audit batch: local audit entries buffered in the SQLite outbox while offline, uploaded after
+// recovery and deduplicated into the Master chain
+message AgentAuditBatch {
+  string agent_id = 1;                  // 上报的 Agent | [EN] Reporting agent
+  repeated AgentAuditItem items = 2;    // 本批审计条目 | [EN] Audit items in this batch
+}
+
+// ---- 策略回执 | PolicyAck ----
+
+// 策略应用回执：Agent 校验并热加载策略后回报结果，失败带原因
+// [EN] Policy application acknowledgement: the agent reports the result after validating and hot-reloading
+// the policy, with a reason on failure
+message PolicyAck {
+  string agent_id = 1;               // 回报的 Agent | [EN] Reporting agent
+  uint64 policy_version = 2;         // 回执对应的策略版本 | [EN] Policy version this acknowledgement refers to
+  bool success = 3;                  // 是否应用成功 | [EN] Whether the policy was applied
+  string error = 4;                  // 失败原因，成功时为空 | [EN] Failure reason, empty on success
+}
+
+// ---- 策略下发 | PolicyUpdate ----
+
+// 策略下发：内容带版本与摘要，Agent 按摘要判断是否需要热加载
+// [EN] Policy update: content carries a version and digest so the agent can decide whether to hot-reload
+message PolicyUpdate {
+  uint64 version = 1;                // 策略版本号 | [EN] Policy version
+  string content_hash = 2;           // 内容 SHA-256 摘要 | [EN] SHA-256 digest of the content
+  string content = 3;                // 策略原文（YAML）| [EN] Raw policy content, YAML
+}
+
+// ##############################################################################################################
+// ##  二、服务 | Services
+// ##  只放 RPC 声明与调用域说明，请求与响应消息留在上面的消息段
+// ##############################################################################################################
+
+//===========================  Agent 出站长连接 | agent_gateway  ==========================//
+
+// Agent 网关：Agent 主动建立的单条双向流，断线重连后由 Agent 续传未确认告警
+// [EN] Agent gateway: the single bidirectional stream initiated by the agent; after reconnecting, the agent
+// retransmits unacknowledged alerts
+service AgentGateway {
+  // 建立 Agent 长连接：首帧注册，此后双向收发心跳、告警批次、策略回执与策略更新；即使无上行流量，流也由
+  // 该 RPC 保持，Master 在流断开时按心跳超时离线处理
+  //
+  // [EN] Establish the agent stream: register as the first frame, then exchange heartbeats, alert batches,
+  // policy acknowledgements and policy updates bidirectionally. The RPC holds the stream even with no traffic;
+  // the Master treats a dropped stream as offline per heartbeat timeout
+  rpc Link(stream AgentHello) returns (stream MasterHello);
+}

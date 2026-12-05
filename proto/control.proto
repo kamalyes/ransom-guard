@@ -1,0 +1,324 @@
+syntax = "proto3";
+
+// RansomGuard ControlService 协议：Master 暴露给无状态 Control 的内部 gRPC 查询、策略/回滚/漂移、
+// Hunt、命令审批、审计与事件流接口
+// Control 不直连数据库，所有读写都收敛到这里；遵循 billing / access-control 的约定，本文件自上而下按
+// 「消息 → 服务」分段，枚举与跨服务复用的领域消息在 common.proto
+// 新增定义只加到对应段、对应模块的小标题下
+//
+// [EN] RansomGuard ControlService protocol: the internal gRPC interface the Master exposes to the stateless
+// Control edge for queries, policy publish/rollback/drift, hunts, command approval, audit and events. Control
+// never touches the database directly; all reads and writes converge here. Following the billing and
+// access-control conventions, this file is split into messages then services; enums and shared domain messages
+// live in common.proto. Add new definitions to the matching section under their module heading.
+
+package ransomguard.api;
+
+import "common.proto";
+
+// ##############################################################################################################
+// ##  一、消息 | Messages
+// ##  ControlService 的请求与响应；领域消息（AgentSummary / AlertSummary / PolicyVersion / Overview）复用 common.proto
+// ##############################################################################################################
+
+//===========================  Control 总览与事件流 | control_overview  ==========================//
+
+// 读取集群总览请求：无参数
+// [EN] Overview request: takes no parameters
+message GetOverviewRequest {}
+
+// 列出 Agent 请求：可按在线状态过滤
+// [EN] List agents request: optionally filtered by presence
+message ListAgentsRequest {
+  AgentStatus status = 1;  // 只返回该状态的 Agent；未指定表示全部 | [EN] Restrict to this status; unspecified returns all
+}
+
+// 列出 Agent 响应
+// [EN] List agents response
+message ListAgentsResponse {
+  repeated AgentSummary agents = 1;  // Agent 摘要列表 | [EN] Agent summaries
+}
+
+// 读取单个 Agent 请求
+// [EN] Single agent request
+message GetAgentRequest {
+  string agent_id = 1;  // 目标 Agent 标识 | [EN] Target agent identifier
+}
+
+// 列出告警请求：按 Agent、最低严重级别与处理状态过滤，按接收时间倒序返回
+// [EN] List alerts request: filters by agent, minimum severity and handling status; newest received first
+message ListAlertsRequest {
+  string agent_id = 1;      // 只看该 Agent，空表示全部 | [EN] Restrict to one agent; empty means all
+  Severity min_severity = 2; // 最低严重级别，未指定或 INFO 不设下限 | [EN] Minimum severity; unspecified or INFO means no floor
+  AlertStatus status = 3;   // 只看该处理状态，未指定表示全部 | [EN] Restrict to this status; unspecified returns all
+  uint32 limit = 4;         // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
+}
+
+// 列出告警响应
+// [EN] List alerts response
+message ListAlertsResponse {
+  repeated AlertSummary alerts = 1;  // 告警摘要列表 | [EN] Alert summaries
+}
+
+// 确认告警请求：按 alert_uuid 幂等确认，重复确认不报错
+// [EN] Acknowledge alert request: idempotent by alert_uuid; acknowledging twice is not an error
+message AckAlertRequest {
+  string alert_uuid = 1;  // 要确认的告警标识 | [EN] Alert identifier to acknowledge
+  string actor = 2;       // 确认人，由 Control 鉴权后透传并写入审计 | [EN] Actor set by the Control after authentication and recorded in audit
+}
+
+// 订阅事件流请求：无参数，Master 先推一条 overview 再持续推增量
+// [EN] Watch events request: takes no parameters; the Master sends one overview first, then incremental events
+message WatchEventsRequest {}
+
+// 事件流推送项：kind 决定哪个字段有效，其余字段留空
+// [EN] Event stream item: kind selects which field is set; the others stay empty
+message ControlEvent {
+  EventKind kind = 1;              // 事件类型 | [EN] Event kind
+  AgentSummary agent = 2;          // kind 为 AGENT 时有效 | [EN] Set when kind is AGENT
+  AlertSummary alert = 3;          // kind 为 ALERT 时有效 | [EN] Set when kind is ALERT
+  PolicyVersion policy = 4;        // kind 为 POLICY 时有效 | [EN] Set when kind is POLICY
+  Overview overview = 5;           // 总览快照，随事件刷新 | [EN] Overview snapshot refreshed with the event
+  HuntTask hunt = 6;               // kind 为 HUNT 时有效 | [EN] Set when kind is HUNT
+  CommandTask command = 7;         // kind 为 COMMAND 时有效 | [EN] Set when kind is COMMAND
+  AuditRecord audit = 8;           // kind 为 AUDIT 时有效 | [EN] Set when kind is AUDIT
+  HuntResultChunk hunt_result = 9; // kind 为 HUNT 且携带新结果分块时有效 | [EN] Set on HUNT events carrying a new result chunk
+}
+
+//===========================  Control 策略 | control_policy  ==========================//
+
+// 列出策略版本请求：无参数，返回全部历史版本（含非生效版本）
+// [EN] List policies request: takes no parameters; returns every version, inactive ones included
+message ListPoliciesRequest {}
+
+// 列出策略版本响应：按版本号倒序
+// [EN] List policies response, newest version first
+message ListPoliciesResponse {
+  repeated PolicyVersion policies = 1;  // 全部策略版本 | [EN] All policy versions
+}
+
+// 发布策略请求：内容非空时生成新版本并置为生效，旧版本保留用于回滚
+// [EN] Publish policy request: non-empty content creates a new active version; older versions stay for rollback
+message PublishPolicyRequest {
+  string content = 1;  // 策略原文（YAML）| [EN] Raw policy content, YAML
+  string actor = 2;    // 操作人，写入审计与版本记录 | [EN] Actor recorded in audit and version history
+}
+
+// 回滚策略请求：把旧版本重新置为生效并下发给在线 Agent
+// [EN] Rollback policy request: reactivates an older version and pushes it to online agents
+message RollbackPolicyRequest {
+  uint64 target_version = 1;  // 目标版本，0 表示当前生效版本的上一版 | [EN] Target version; 0 picks the version before the active one
+  string actor = 2;           // 操作人 | [EN] Actor
+}
+
+// 读取策略漂移请求：无参数
+// [EN] Policy drift request: takes no parameters
+message GetPolicyDriftRequest {}
+
+//===========================  Control Hunt | control_hunt  ==========================//
+
+// 创建 Hunt 请求：选择器为空时默认全部 Agent
+// [EN] Create hunt request: an empty selector defaults to every agent
+message CreateHuntRequest {
+  string query = 1;               // 本地检索关键字 | [EN] Keyword searched locally
+  HuntSelector selector = 2;      // 目标选择器 | [EN] Target selector
+  string actor = 3;               // 创建人 | [EN] Creator
+  int64 expires_at_unix = 4;      // 过期时间 Unix 秒，0 表示默认 1 小时 | [EN] Expiry in Unix seconds, 0 uses a one-hour default
+}
+
+// 列出 Hunt 请求：无参数，按创建时间倒序返回
+// [EN] List hunts request: takes no parameters; newest first
+message ListHuntsRequest {}
+
+// 列出 Hunt 响应
+// [EN] List hunts response
+message ListHuntsResponse {
+  repeated HuntTask hunts = 1;    // Hunt 任务列表 | [EN] Hunt tasks
+}
+
+// 读取单个 Hunt 请求
+// [EN] Get hunt request
+message GetHuntRequest {
+  string hunt_id = 1;             // Hunt 标识 | [EN] Hunt identifier
+}
+
+//===========================  Control 处置命令 | control_command  ==========================//
+
+// 创建处置命令请求：高风险命令默认进入待审批，auto_approve 时按策略自动放行
+// [EN] Create command request: high-risk commands wait for approval by default; auto_approve releases them
+// under policy
+message CreateCommandRequest {
+  string agent_id = 1;                  // 目标 Agent | [EN] Target agent
+  CommandKind kind = 2;                 // 命令类型 | [EN] Command kind
+  map<string, string> params = 3;       // 命令参数 | [EN] Command parameters
+  string reason = 4;                    // 申请理由 | [EN] Request reason
+  string actor = 5;                     // 申请人 | [EN] Requester
+  uint32 ttl_secs = 6;                  // 有效期秒数，0 使用默认 300 秒 | [EN] TTL in seconds; 0 uses the 300-second default
+  bool auto_approve = 7;                // 是否按策略自动放行 | [EN] Whether to auto-approve under policy
+}
+
+// 审批处置命令请求：approve=false 表示拒绝；审批人不能与申请人相同
+// [EN] Approve command request: approve=false rejects; the approver cannot be the requester
+message ApproveCommandRequest {
+  string command_id = 1;    // 命令标识 | [EN] Command identifier
+  string actor = 2;         // 审批人 | [EN] Approver
+  bool approve = 3;         // true 批准，false 拒绝 | [EN] True approves, false rejects
+  string reason = 4;        // 审批理由 | [EN] Approval reason
+}
+
+// 列出处置命令请求：按 Agent、状态与条数过滤，按创建时间倒序
+// [EN] List commands request: filters by agent, status and limit; newest first
+message ListCommandsRequest {
+  string agent_id = 1;       // 只看该 Agent，空表示全部 | [EN] Restrict to one agent; empty means all
+  CommandStatus status = 2;  // 只看该状态，未指定表示全部 | [EN] Restrict to this status; unspecified returns all
+  uint32 limit = 3;          // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
+}
+
+// 列出处置命令响应
+// [EN] List commands response
+message ListCommandsResponse {
+  repeated CommandTask commands = 1;  // 命令列表 | [EN] Commands
+}
+
+// 读取单个处置命令请求
+// [EN] Get command request
+message GetCommandRequest {
+  string command_id = 1;    // 命令标识 | [EN] Command identifier
+}
+
+//===========================  Control 审计 | control_audit  ==========================//
+
+// 查询审计记录请求：按操作者与动作过滤，按序号倒序返回最新记录
+// [EN] List audit request: filters by actor and action; newest sequence first
+message ListAuditRequest {
+  uint32 limit = 1;         // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
+  string actor = 2;         // 只看该操作者，空表示全部 | [EN] Restrict to one actor; empty means all
+  string action = 3;        // 只看该动作，空表示全部 | [EN] Restrict to one action; empty means all
+}
+
+// 查询审计记录响应
+// [EN] List audit response
+message ListAuditResponse {
+  repeated AuditRecord records = 1;  // 审计记录列表 | [EN] Audit records
+}
+
+//===========================  Control 保留策略 | control_retention  ==========================//
+
+// 读取保留策略状态请求：无参数
+// [EN] Get retention status request: takes no parameters
+message GetRetentionRequest {}
+
+// 手动触发保留清理请求：无参数，立即按当前策略清理并返回报告
+// [EN] Run retention sweep request: takes no parameters; sweeps immediately under the active policy and returns a report
+message RunRetentionRequest {}
+
+// ##############################################################################################################
+// ##  二、服务 | Services
+// ##  只放 RPC 声明与调用域说明，请求与响应消息留在上面的消息段
+// ##############################################################################################################
+
+//===========================  Control 内部查询与事件流 | control_service  ==========================//
+
+// Master 暴露给 Control 的内部接口：只走 gRPC，不挂 HTTP，由 Control 边缘统一鉴权后转发
+// [EN] Internal interface the Master exposes to Control: gRPC only, never HTTP; the Control edge authenticates
+// requests and forwards them
+service ControlService {
+  // ======== 总览与事件流 | overview_and_events ========
+
+  // 读取集群总览：Agent 与告警计数、按严重级别分布、生效策略版本
+  // [EN] Get the cluster overview: agent and alert counters, severity distribution and active policy version
+  rpc GetOverview(GetOverviewRequest) returns (Overview);
+
+  // 订阅增量事件流：连接后先推一条 overview 快照，随后按发生顺序推送 Agent、告警、策略与总览事件
+  // [EN] Watch incremental events: sends one overview snapshot on connect, then agent, alert, policy and overview
+  // events in occurrence order
+  rpc WatchEvents(WatchEventsRequest) returns (stream ControlEvent);
+
+  // ======== Agent 与告警 | agents_and_alerts ========
+
+  // 列出 Agent：可按在线状态过滤，供 Control 的 Agent 页与选择器使用
+  // [EN] List agents with an optional presence filter, used by the Control agent page and pickers
+  rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
+
+  // 读取单个 Agent 详情：摘要加最近告警
+  // [EN] Get one agent's detail: summary plus recent alerts
+  rpc GetAgent(GetAgentRequest) returns (AgentDetail);
+
+  // 列出告警：按 Agent、最低严重级别与处理状态过滤，按接收时间倒序
+  // [EN] List alerts filtered by agent, minimum severity and handling status, newest received first
+  rpc ListAlerts(ListAlertsRequest) returns (ListAlertsResponse);
+
+  // 确认告警：幂等标记为已确认并推送 ALERT 事件
+  // [EN] Acknowledge an alert: idempotently marks it acknowledged and emits an ALERT event
+  rpc AckAlert(AckAlertRequest) returns (AlertSummary);
+
+  // ======== 策略下发 | policies ========
+
+  // 列出策略版本：返回全部历史版本与当前生效版本
+  // [EN] List policy versions: every historical version plus the active one
+  rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
+
+  // 发布策略：生成新版本并立即置为生效，同时向在线 Agent 下发并推送 POLICY 事件
+  // [EN] Publish a policy: creates a new active version, pushes it to online agents and emits a POLICY event
+  rpc PublishPolicy(PublishPolicyRequest) returns (PolicyVersion);
+
+  // 回滚策略：把指定旧版本或上一版本重新置为生效并下发，写入审计与 POLICY 事件
+  // [EN] Roll back a policy: reactivates the requested or previous version, pushes it, audits it and emits
+  // a POLICY event
+  rpc RollbackPolicy(RollbackPolicyRequest) returns (PolicyVersion);
+
+  // 读取策略漂移：返回当前生效版本、已同步/等待/失败计数与每个 Agent 的明细
+  // [EN] Get policy drift: active version, in-sync/pending/failed counters and per-agent details
+  rpc GetPolicyDrift(GetPolicyDriftRequest) returns (PolicyDrift);
+
+  // ======== Hunt | hunts ========
+
+  // 创建 Hunt：按选择器计算目标并通过长连接下发，写入审计与 HUNT 事件
+  // [EN] Create a hunt: resolves targets from the selector, dispatches over live streams, audits and emits
+  // a HUNT event
+  rpc CreateHunt(CreateHuntRequest) returns (HuntTask);
+
+  // 列出 Hunt：按创建时间倒序返回进度与统计
+  // [EN] List hunts newest first with progress and counters
+  rpc ListHunts(ListHuntsRequest) returns (ListHuntsResponse);
+
+  // 读取 Hunt 详情：任务进度与全部分块结果
+  // [EN] Get one hunt's detail: progress plus every result chunk
+  rpc GetHunt(GetHuntRequest) returns (HuntDetail);
+
+  // ======== 处置命令与审批 | commands ========
+
+  // 创建处置命令：默认进入待审批，auto_approve 时直接放行；写入审计与 COMMAND 事件
+  // [EN] Create a response command: pending approval by default, released immediately when auto_approve is
+  // set; audits and emits a COMMAND event
+  rpc CreateCommand(CreateCommandRequest) returns (CommandTask);
+
+  // 审批处置命令：另一操作员批准或拒绝，记录审计与 COMMAND 事件
+  // [EN] Approve a response command: a second operator approves or rejects, auditing and emitting a COMMAND
+  // event
+  rpc ApproveCommand(ApproveCommandRequest) returns (CommandTask);
+
+  // 列出处置命令：按 Agent、状态过滤并按创建时间倒序
+  // [EN] List response commands filtered by agent and status, newest first
+  rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse);
+
+  // 读取单个处置命令：包含审批、TTL、下发与执行结果
+  // [EN] Get one response command with approval, TTL, dispatch and result fields
+  rpc GetCommand(GetCommandRequest) returns (CommandTask);
+
+  // ======== 审计 | audit ========
+
+  // 查询审计记录：返回 Master 审计哈希链中的最新记录，可按操作者与动作过滤
+  // [EN] List audit records from the Master hash chain, newest first, optionally filtered by actor and action
+  rpc ListAudit(ListAuditRequest) returns (ListAuditResponse);
+
+  // ======== 保留策略 | retention ========
+
+  // 读取保留策略状态：当前配置、最近一次清理报告与审计链锚点
+  // [EN] Get retention status: active policy, latest sweep report and the audit chain anchor
+  rpc GetRetention(GetRetentionRequest) returns (RetentionStatus);
+
+  // 手动触发保留清理：按当前策略立即清理历史数据并返回本次报告
+  // [EN] Run a retention sweep immediately under the active policy and return the report
+  rpc RunRetention(RunRetentionRequest) returns (RetentionReport);
+}

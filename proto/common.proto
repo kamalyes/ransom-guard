@@ -1,0 +1,359 @@
+syntax = "proto3";
+
+// RansomGuard 集群协议的公共定义：枚举与跨服务复用的消息
+// 遵循 billing / access-control 的约定，自上而下按「枚举 → 消息」分段：枚举不进消息段，消息不进服务段；
+// 新增定义只加到对应段、对应模块的小标题下
+//
+// [EN] Shared definitions for the RansomGuard cluster protocol: enums and messages reused across services.
+// Following the billing and access-control conventions, definitions are laid out in sections — enums first,
+// then messages; add new definitions to the matching section under their module heading.
+
+package ransomguard.api;
+
+// ##############################################################################################################
+// ##  一、枚举 | Enums
+// ##  只放顶层枚举；消息内部的嵌套枚举随消息走
+// ##############################################################################################################
+
+//===========================  共用 | common  ==========================//
+
+// ---- 严重级别 | Severity ----
+
+// 严重级别：与本地 `Severity` 一一对应，数值越大越严重，0 保留为未指定
+// [EN] Severity, aligned one-to-one with the local Severity type; higher is worse and 0 is reserved for unspecified
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
+  SEVERITY_INFO = 1;         // 提示 | [EN] Informational
+  SEVERITY_MEDIUM = 2;       // 中危 | [EN] Medium
+  SEVERITY_HIGH = 3;         // 高危 | [EN] High
+  SEVERITY_CRITICAL = 4;     // 严重：触发全屏红色预警 | [EN] Critical, triggers the full-screen red alert
+}
+
+// ---- Agent 状态 | AgentStatus ----
+
+// Agent 在线状态：由 Master 按最近心跳时间计算
+// [EN] Agent presence, derived by the Master from the latest heartbeat
+enum AgentStatus {
+  AGENT_STATUS_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
+  AGENT_STATUS_ONLINE = 1;       // 在线 | [EN] Online
+  AGENT_STATUS_OFFLINE = 2;      // 离线 | [EN] Offline
+}
+
+// ---- 告警状态 | AlertStatus ----
+
+// 告警处理状态
+// [EN] Alert handling status
+enum AlertStatus {
+  ALERT_STATUS_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
+  ALERT_STATUS_OPEN = 1;         // 待处理 | [EN] Open
+  ALERT_STATUS_ACKNOWLEDGED = 2; // 已确认 | [EN] Acknowledged
+}
+
+// ---- Control 事件类型 | EventKind ----
+
+// Control 事件流推送的增量事件类型，决定 ControlEvent 里哪个字段有效
+// [EN] Kind of incremental event pushed over the Control stream; selects which field of ControlEvent is set
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
+  EVENT_KIND_AGENT = 1;        // Agent 上下线或摘要变更，读 agent | [EN] Agent presence or summary change, read agent
+  EVENT_KIND_ALERT = 2;        // 新告警或告警状态变更，读 alert | [EN] New or updated alert, read alert
+  EVENT_KIND_POLICY = 3;       // 策略发布或回滚，读 policy | [EN] Policy published or rolled back, read policy
+  EVENT_KIND_OVERVIEW = 4;     // 集群总览刷新，读 overview | [EN] Overview refreshed, read overview
+  EVENT_KIND_HUNT = 5;         // Hunt 创建、进度或结果更新，读 hunt / hunt_result | [EN] Hunt created, progress or results changed, read hunt / hunt_result
+  EVENT_KIND_COMMAND = 6;      // 处置命令创建、审批、下发或结果更新，读 command | [EN] Command created, approved, dispatched or completed, read command
+  EVENT_KIND_AUDIT = 7;        // 新增审计记录，读 audit | [EN] New audit record, read audit
+}
+
+// ---- 策略同步状态 | PolicySyncState ----
+
+// 单个 Agent 相对当前生效策略的同步状态，用于漂移汇总
+// [EN] Per-agent synchronisation state against the active policy, used for drift reporting
+enum PolicySyncState {
+  POLICY_SYNC_STATE_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
+  POLICY_SYNC_STATE_IN_SYNC = 1;      // 已应用当前生效版本 | [EN] Active version applied
+  POLICY_SYNC_STATE_PENDING = 2;      // 尚未回报或仍在等待应用 | [EN] Not reported yet or still applying
+  POLICY_SYNC_STATE_FAILED = 3;       // 应用当前生效版本失败，带原因 | [EN] Failed to apply the active version, with reason
+}
+
+// ---- Hunt 状态 | HuntStatus ----
+
+// Hunt 任务生命周期状态
+// [EN] Hunt task lifecycle status
+enum HuntStatus {
+  HUNT_STATUS_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
+  HUNT_STATUS_PENDING = 1;      // 已创建，等待目标 Agent 执行 | [EN] Created, waiting for target agents
+  HUNT_STATUS_RUNNING = 2;      // 已有 Agent 回传结果，尚未全部完成 | [EN] Some agents reported, others still running
+  HUNT_STATUS_COMPLETED = 3;    // 全部目标 Agent 已完成 | [EN] All target agents completed
+  HUNT_STATUS_PARTIAL = 4;      // 到期时仅部分目标完成 | [EN] Only part of the targets completed before expiry
+  HUNT_STATUS_FAILED = 5;       // 全部目标执行失败 | [EN] Every target failed
+  HUNT_STATUS_EXPIRED = 6;      // 已过期，未完成的目标不再接收结果 | [EN] Expired; pending targets no longer accepted
+}
+
+// ---- 处置命令类型 | CommandKind ----
+
+// 远程处置命令类型：Agent 执行前必须经过本地护栏
+// [EN] Remote response command kind; the agent enforces local guardrails before execution
+enum CommandKind {
+  COMMAND_KIND_UNSPECIFIED = 0;        // 未指定 | [EN] Unspecified
+  COMMAND_KIND_KILL_PROCESS = 1;       // 结束进程，params 需 pid 与可选 expected_exe | [EN] Kill a process; params need pid and optional expected_exe
+  COMMAND_KIND_BLOCK_IP = 2;           // 封禁出站 IP，params 需 ip | [EN] Block an outbound IP; params need ip
+  COMMAND_KIND_COLLECT_FORENSICS = 3;  // 采集本地取证包，params 可选 label | [EN] Collect a local forensics bundle; params may carry label
+}
+
+// ---- 处置命令状态 | CommandStatus ----
+
+// 处置命令状态机：审批、下发、执行与终态
+// [EN] Command state machine covering approval, dispatch, execution and terminal states
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;        // 未指定 | [EN] Unspecified
+  COMMAND_STATUS_PENDING_APPROVAL = 1;   // 等待另一操作员审批 | [EN] Waiting for a second operator to approve
+  COMMAND_STATUS_APPROVED = 2;           // 已批准，等待下发 | [EN] Approved, waiting for dispatch
+  COMMAND_STATUS_SENT = 3;               // 已通过 Agent 长连接下发 | [EN] Dispatched over the agent stream
+  COMMAND_STATUS_SUCCEEDED = 4;          // Agent 执行成功 | [EN] Executed successfully on the agent
+  COMMAND_STATUS_FAILED = 5;             // Agent 执行失败或被本地护栏拒绝 | [EN] Failed or rejected by agent guardrails
+  COMMAND_STATUS_REJECTED = 6;           // 审批被拒绝 | [EN] Rejected during approval
+  COMMAND_STATUS_EXPIRED = 7;            // 超过 TTL 自动失效，不补发 | [EN] Expired by TTL and never redelivered
+}
+
+// ##############################################################################################################
+// ##  二、消息 | Messages
+// ##  只放跨服务复用的领域消息；请求与响应留在各自的协议文件里
+// ##############################################################################################################
+
+//===========================  共用 | common  ==========================//
+
+// ---- Agent | Agent ----
+
+// Agent 摘要：注册资料、在线状态、最近心跳与策略版本；列表与事件流都只带这一层
+// [EN] Agent summary: registration profile, presence, latest heartbeat and policy version; lists and streams
+// carry only this shape
+message AgentSummary {
+  string agent_id = 1;                    // Agent 唯一标识，注册后不变 | [EN] Stable agent identifier assigned at registration
+  string hostname = 2;                    // 主机名 | [EN] Hostname
+  string os = 3;                          // 操作系统（macos / windows / linux）| [EN] Operating system
+  string arch = 4;                        // CPU 架构（aarch64 / x86_64）| [EN] CPU architecture
+  string version = 5;                     // Agent 版本号 | [EN] Agent version
+  map<string, string> labels = 6;         // 自定义标签（环境、部门等）| [EN] Custom labels such as environment or team
+  AgentStatus status = 7;                 // 在线状态 | [EN] Presence status
+  int64 last_seen_unix = 8;               // 最近心跳 Unix 秒 | [EN] Latest heartbeat in Unix seconds
+  uint64 policy_version = 9;              // Agent 回报已应用的策略版本 | [EN] Policy version the agent reports as applied
+  uint32 alert_count = 10;                // 累计上报告警数 | [EN] Total alerts reported
+  int64 registered_at_unix = 11;          // 首次注册 Unix 秒 | [EN] First registration in Unix seconds
+}
+
+// Agent 详情：摘要加上最近告警，供单机下钻
+// [EN] Agent detail: the summary plus recent alerts for drilling into one host
+message AgentDetail {
+  AgentSummary summary = 1;               // Agent 摘要 | [EN] Agent summary
+  repeated AlertSummary recent_alerts = 2; // 最近告警，按时间倒序 | [EN] Recent alerts, newest first
+}
+
+// ---- 告警 | Alert ----
+
+// 告警摘要：Master 入库时由 AlertItem 补齐编号、接收时间与状态
+// [EN] Alert summary: the Master fills in the id, receive time and status when ingesting an AlertItem
+message AlertSummary {
+  string alert_uuid = 1;                  // 告警唯一标识，由 Agent 生成 | [EN] Alert identifier generated by the agent
+  string agent_id = 2;                    // 上报的 Agent | [EN] Reporting agent
+  Severity severity = 3;                  // 严重级别 | [EN] Severity
+  string category = 4;                    // 告警分类（文件 / 进程 / 网络等）| [EN] Category such as file, process or network
+  string title = 5;                       // 告警标题 | [EN] Alert title
+  string detail = 6;                      // 告警详情，含进程与操作线索 | [EN] Details including process and action clues
+  int64 occurred_at_unix = 7;             // Agent 侧发生时间 Unix 秒 | [EN] When it happened on the agent, Unix seconds
+  int64 received_at_unix = 8;             // Master 接收时间 Unix 秒 | [EN] When the Master received it, Unix seconds
+  AlertStatus status = 9;                 // 处理状态 | [EN] Handling status
+  string dedup_key = 10;                  // 去重键，同一事件的重复上报据此合并 | [EN] Dedup key used to merge repeated reports
+  string auto_action = 11;                // Agent 自动处置结果摘要 | [EN] Summary of automatic response actions
+  repeated string attack = 12;            // MITRE ATT&CK 技术编号（如 T1490 / T1486）| [EN] MITRE ATT&CK technique IDs
+}
+
+// ---- 策略 | Policy ----
+
+// 策略版本：每次发布生成新版本，active 标记当前生效版本；回滚即把旧版本重新置为 active
+// [EN] Policy version: each publish creates a new version, active marks the effective one; a rollback reactivates
+// an older version
+message PolicyVersion {
+  uint64 version = 1;                     // 从 1 递增的版本号 | [EN] Version number starting at 1
+  string content_hash = 2;                // 策略内容 SHA-256 摘要，Agent 据此判断是否需要重载 | [EN] SHA-256 of content so agents know whether to reload
+  string content = 3;                     // 策略原文（YAML）| [EN] Raw policy content, YAML
+  bool active = 4;                        // 是否为当前生效版本 | [EN] Whether this version is currently active
+  int64 created_at_unix = 5;              // 发布时间 Unix 秒 | [EN] Publish time in Unix seconds
+  string created_by = 6;                  // 发布人（操作审计用）| [EN] Publisher, for audit
+}
+
+// ---- 总览 | Overview ----
+
+// 集群总览：Control 首屏与 SSE overview 事件共用
+// [EN] Cluster overview shared by the Control landing page and SSE overview events
+message Overview {
+  uint32 total_agents = 1;                        // 已注册 Agent 总数 | [EN] Total registered agents
+  uint32 online_agents = 2;                       // 在线 Agent 数 | [EN] Online agents
+  uint32 total_alerts = 3;                        // 累计告警数 | [EN] Total alerts
+  uint32 open_alerts = 4;                         // 待处理告警数 | [EN] Open alerts
+  map<string, uint32> alerts_by_severity = 5;     // 严重级别名 → 告警数 | [EN] Severity name to alert count
+  uint64 active_policy_version = 6;               // 当前生效策略版本，无策略为 0 | [EN] Effective policy version, 0 when none
+  int64 updated_at_unix = 7;                      // 总览计算时间 Unix 秒 | [EN] When the overview was computed, Unix seconds
+}
+
+// ---- 策略漂移 | PolicyDrift ----
+
+// 单个 Agent 的策略同步状态：已应用版本、当前生效版本与最近失败原因
+// [EN] One agent's policy synchronisation state: applied version, active version and latest failure
+message PolicySyncStatus {
+  string agent_id = 1;                // Agent 唯一标识 | [EN] Agent identifier
+  uint64 applied_version = 2;         // Agent 回报已应用的版本，0 表示未应用 | [EN] Version the agent reports as applied, 0 when none
+  uint64 active_version = 3;          // Master 当前生效版本 | [EN] Currently active version on the Master
+  PolicySyncState state = 4;          // 同步状态 | [EN] Synchronisation state
+  string last_error = 5;              // 应用当前生效版本失败时的原因 | [EN] Failure reason when applying the active version failed
+  int64 reported_at_unix = 6;         // 最近一次策略回执时间 Unix 秒 | [EN] Last policy acknowledgement in Unix seconds
+}
+
+// 策略漂移汇总：当前生效版本、各状态 Agent 计数与明细
+// [EN] Policy drift summary: active version, per-state counts and per-agent details
+message PolicyDrift {
+  uint64 active_version = 1;                    // 当前生效策略版本，无策略为 0 | [EN] Active policy version, 0 when none
+  uint32 in_sync = 2;                           // 已同步 Agent 数 | [EN] Agents in sync
+  uint32 pending = 3;                           // 等待应用 Agent 数 | [EN] Agents pending
+  uint32 failed = 4;                            // 应用失败 Agent 数 | [EN] Agents failed
+  repeated PolicySyncStatus agents = 5;         // 每个 Agent 的同步明细 | [EN] Per-agent synchronisation details
+}
+
+// ---- Hunt | Hunt ----
+
+// Hunt 目标选择器：全部、按标签或指定 Agent；未指定任何条件时视为全部
+// [EN] Hunt target selector: all agents, by labels or explicit ids; an empty selector means all agents
+message HuntSelector {
+  bool target_all = 1;                    // 选择全部 Agent | [EN] Select every agent
+  map<string, string> labels = 2;         // 标签全部匹配才命中 | [EN] Every label must match
+  repeated string agent_ids = 3;          // 指定 Agent 标识列表 | [EN] Explicit agent identifiers
+}
+
+// Hunt 任务：查询关键字、选择器、进度与结果统计
+// [EN] Hunt task: query keyword, selector, progress and result counters
+message HuntTask {
+  string hunt_id = 1;                     // Hunt 唯一标识 | [EN] Hunt identifier
+  string query = 2;                       // 本地检索关键字 | [EN] Keyword searched locally
+  HuntSelector selector = 3;              // 目标选择器 | [EN] Target selector
+  HuntStatus status = 4;                  // 任务状态 | [EN] Task status
+  string created_by = 5;                  // 创建人 | [EN] Creator
+  int64 created_at_unix = 6;              // 创建时间 Unix 秒 | [EN] Creation time in Unix seconds
+  int64 expires_at_unix = 7;              // 过期时间 Unix 秒，0 表示使用默认 TTL | [EN] Expiry in Unix seconds, 0 uses default TTL
+  uint32 total_targets = 8;               // 目标 Agent 总数 | [EN] Total target agents
+  uint32 completed_targets = 9;           // 已完成 Agent 数 | [EN] Completed target agents
+  uint32 result_count = 10;               // 已回传命中条数 | [EN] Total result items received
+}
+
+// Hunt 单条命中：类型、标题、详情与可扩展字段
+// [EN] One hunt hit: kind, title, detail and extensible fields
+message HuntResultItem {
+  string kind = 1;                        // 命中类型（process / connection / service / event / alert / ioc）| [EN] Hit kind
+  string title = 2;                       // 展示标题 | [EN] Display title
+  string detail = 3;                      // 命中详情 | [EN] Hit details
+  map<string, string> fields = 4;         // 结构化字段，便于导出 | [EN] Structured fields for export
+}
+
+// Hunt 结果分块：Agent 按 seq 分块回传，done 标记最后一块
+// [EN] Hunt result chunk: the agent streams chunks ordered by seq; done marks the last chunk
+message HuntResultChunk {
+  string hunt_id = 1;                     // 所属 Hunt | [EN] Owning hunt
+  string agent_id = 2;                    // 回传的 Agent | [EN] Reporting agent
+  uint64 seq = 3;                         // 分块序号，从 0 开始 | [EN] Chunk sequence starting at 0
+  bool done = 4;                          // 是否为最后一块 | [EN] Whether this is the final chunk
+  uint32 total = 5;                       // 本 Agent 命中总数 | [EN] Total hits on this agent
+  bool truncated = 6;                     // 是否因上限被截断 | [EN] Whether hits were truncated by the cap
+  repeated HuntResultItem items = 7;      // 本块命中项 | [EN] Items in this chunk
+  string error = 8;                       // 执行失败原因，成功时为空 | [EN] Execution error, empty on success
+  int64 reported_at_unix = 9;             // 回传时间 Unix 秒 | [EN] Report time in Unix seconds
+}
+
+// Hunt 详情：任务进度与全部分块结果
+// [EN] Hunt detail: task progress plus every result chunk
+message HuntDetail {
+  HuntTask hunt = 1;                      // Hunt 任务 | [EN] Hunt task
+  repeated HuntResultChunk results = 2;   // 结果分块，按 Agent 与 seq 排序 | [EN] Result chunks ordered by agent and seq
+}
+
+// ---- 处置命令 | Command ----
+
+// 处置命令：目标 Agent、类型、参数、审批信息、TTL、一次性 nonce 与执行结果
+// [EN] Response command: target agent, kind, params, approval metadata, TTL, one-time nonce and result
+message CommandTask {
+  string command_id = 1;                  // 命令唯一标识 | [EN] Command identifier
+  string agent_id = 2;                    // 目标 Agent | [EN] Target agent
+  CommandKind kind = 3;                   // 命令类型 | [EN] Command kind
+  map<string, string> params = 4;         // 命令参数（pid / expected_exe / ip / label）| [EN] Command parameters
+  CommandStatus status = 5;               // 命令状态 | [EN] Command status
+  string requested_by = 6;                // 申请人 | [EN] Requester
+  string approved_by = 7;                 // 审批人或 auto | [EN] Approver or auto
+  string reason = 8;                      // 申请或审批理由 | [EN] Request or approval reason
+  string nonce = 9;                       // 一次性 nonce，Agent 去重与防重放 | [EN] One-time nonce for dedup and replay protection
+  int64 created_at_unix = 10;             // 创建时间 Unix 秒 | [EN] Creation time in Unix seconds
+  int64 approved_at_unix = 11;            // 审批时间 Unix 秒 | [EN] Approval time in Unix seconds
+  int64 expires_at_unix = 12;             // 过期时间 Unix 秒，到期不补发 | [EN] Expiry in Unix seconds; expired commands are never redelivered
+  int64 sent_at_unix = 13;                // 下发给 Agent 的时间 Unix 秒 | [EN] Dispatch time in Unix seconds
+  int64 completed_at_unix = 14;           // 执行完成时间 Unix 秒 | [EN] Completion time in Unix seconds
+  string result = 15;                     // 执行成功摘要 | [EN] Success summary
+  string error = 16;                      // 失败或被拒绝原因 | [EN] Failure or rejection reason
+}
+
+// ---- 审计 | Audit ----
+
+// 审计记录：Master 审计哈希链中的一条记录，hash 覆盖上一条 hash
+// [EN] Audit record in the Master hash chain; hash covers the previous record's hash
+message AuditRecord {
+  uint64 seq = 1;                         // 从 1 递增的序号 | [EN] Sequence starting at 1
+  string actor = 2;                       // 操作者或 agent:<id> | [EN] Actor or agent:<id>
+  string action = 3;                      // 动作标识（policy.publish / command.approve 等）| [EN] Action key
+  string target = 4;                      // 操作对象 | [EN] Target
+  string detail = 5;                      // 详情 | [EN] Details
+  int64 at_unix = 6;                      // 记录时间 Unix 秒 | [EN] Record time in Unix seconds
+  string prev_hash = 7;                   // 上一条记录哈希 | [EN] Previous record hash
+  string hash = 8;                        // 本条记录哈希 | [EN] This record's hash
+}
+
+// Agent 本地审计项：离线缓存后补传，Master 按 audit_uuid 去重并归并进审计链
+// [EN] Agent-local audit item cached offline and uploaded later; the Master dedups by audit_uuid and merges it into the chain
+message AgentAuditItem {
+  string audit_uuid = 1;                  // Agent 生成的审计唯一标识 | [EN] Agent-generated audit identifier
+  string action = 2;                      // 动作标识 | [EN] Action key
+  string detail = 3;                      // 审计详情 | [EN] Audit details
+  int64 occurred_at_unix = 4;             // 端侧发生时间 Unix 秒 | [EN] Occurrence time in Unix seconds
+}
+
+// ---- 保留策略 | Retention ----
+
+// 保留策略配置：按天清理各类历史数据，0 表示永久保留；interval_secs 为后台清理周期
+// [EN] Retention policy: per-category age limits in days, 0 keeps forever; interval_secs is the background sweep period
+message RetentionPolicyConfig {
+  uint32 alerts_days = 1;                 // 告警保留天数，0 表示不清理 | [EN] Alert retention days, 0 disables cleanup
+  uint32 audit_days = 2;                  // 审计保留天数，0 表示不清理 | [EN] Audit retention days, 0 disables cleanup
+  uint32 commands_days = 3;               // 终态命令保留天数，0 表示不清理 | [EN] Terminal command retention days, 0 disables cleanup
+  uint32 hunts_days = 4;                  // 已结束 Hunt 与结果保留天数，0 表示不清理 | [EN] Finished hunt and result retention days, 0 disables cleanup
+  uint32 interval_secs = 5;               // 后台清理周期秒数，0 表示仅手动触发 | [EN] Background sweep interval in seconds, 0 means manual only
+}
+
+// 保留清理报告：本次清理删除计数、剩余计数与审计锚点
+// [EN] Retention sweep report: deleted and remaining counters plus the audit anchor
+message RetentionReport {
+  int64 ran_at_unix = 1;                  // 清理时间 Unix 秒 | [EN] Sweep time in Unix seconds
+  uint32 alerts_deleted = 2;              // 删除告警数 | [EN] Alerts deleted
+  uint32 commands_deleted = 3;            // 删除终态命令数 | [EN] Terminal commands deleted
+  uint32 hunts_deleted = 4;               // 删除 Hunt 数 | [EN] Hunts deleted
+  uint32 hunt_results_deleted = 5;        // 删除 Hunt 结果分块数 | [EN] Hunt result chunks deleted
+  uint32 audit_deleted = 6;               // 删除审计记录数 | [EN] Audit records deleted
+  uint64 audit_anchor_seq = 7;            // 已清理审计的最后序号 | [EN] Last sequence pruned from the audit chain
+  string audit_anchor_hash = 8;           // 已清理审计的最后哈希 | [EN] Last hash pruned from the audit chain
+  uint32 remaining_alerts = 9;            // 剩余告警数 | [EN] Remaining alerts
+  uint32 remaining_commands = 10;         // 剩余命令数 | [EN] Remaining commands
+  uint32 remaining_hunts = 11;            // 剩余 Hunt 数 | [EN] Remaining hunts
+  uint32 remaining_audits = 12;           // 剩余审计记录数 | [EN] Remaining audit records
+}
+
+// 保留策略状态：当前配置、最近一次清理报告与审计链锚点
+// [EN] Retention status: active policy, latest sweep report and the audit chain anchor
+message RetentionStatus {
+  RetentionPolicyConfig policy = 1;       // 当前保留策略 | [EN] Active retention policy
+  RetentionReport last_run = 2;           // 最近一次清理报告，未执行时为空 | [EN] Latest sweep report, absent before the first sweep
+  uint64 audit_anchor_seq = 3;            // 审计链锚点序号，0 表示尚未清理 | [EN] Audit anchor sequence, 0 when nothing pruned
+  string audit_anchor_hash = 4;           // 审计链锚点哈希 | [EN] Audit anchor hash
+}
