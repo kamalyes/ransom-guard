@@ -1,0 +1,35 @@
+//! 领域数据模型与共享状态 / Domain models and shared state
+//!
+//! 一实体/属性一文件；调用方通过 `crate::model::*` 使用
+
+pub mod alert;
+pub mod canary;
+pub mod check;
+pub mod code_sig;
+pub mod connection;
+pub mod decision;
+pub mod event;
+pub mod flow;
+pub mod process;
+pub mod risk;
+pub mod service;
+pub mod settings;
+pub mod severity;
+pub mod shared;
+pub mod snapshot;
+
+pub use alert::Alert;
+pub use canary::CanaryInfo;
+pub use check::{CheckItem, SystemPosture};
+pub use code_sig::CodeSignature;
+pub use connection::ConnInfo;
+pub use decision::Decision;
+pub use event::EventInfo;
+pub use flow::{FlowChain, FlowEdge, FlowKind, FlowNode};
+pub use process::ProcInfo;
+pub use risk::refresh_risk;
+pub use service::ServiceInfo;
+pub use settings::Settings;
+pub use severity::Severity;
+pub use shared::Shared;
+pub use snapshot::Snapshot;

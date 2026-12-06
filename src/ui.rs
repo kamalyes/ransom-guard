@@ -1,0 +1,6783 @@
+pub mod remote;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Rounding, Stroke};
+
+pub mod theme;
+
+use self::theme::*;
+use crate::config::{audit_path, config_path, sanitize_settings, save_settings};
+use crate::core::audit::export_alerts;
+use crate::core::intel;
+use crate::core::license;
+use crate::core::memscan;
+use crate::core::notify;
+use crate::core::respond::bouncer;
+use crate::core::selfprotect;
+use crate::core::respond::guard::validate_ip;
+use crate::core::util::text::truncate;
+use crate::model::*;
+use crate::platform;
+
+// 深色石板风：低饱和蓝黑底 + 细描边 + 彩色只用于状态与关键操作
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotifyPreviewChannel {
+    DingTalk,
+    WeCom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Flow,
+    Alerts,
+    Checks,
+    Canaries,
+    Process,
+    Network,
+    Response,
+    Settings,
+}
+
+enum UiAction {
+    Ack(u64),
+    Unack(u64),
+    Kill(u32),
+    Block(String),
+    Unblock(u64),
+}
+
+/// 设置页可批量编辑的列表字段
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListField {
+    Blacklist,
+    WatchDirs,
+    WatchExts,
+}
+
+impl ListField {
+    fn title(self) -> &'static str {
+        match self {
+            ListField::Blacklist => "C2 黑名单 IP",
+            ListField::WatchDirs => "文件监控目录",
+            ListField::WatchExts => "勒索后缀与突发检测",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            ListField::Blacklist => "每行一个 IP；保存时非法地址会自动移除",
+            ListField::WatchDirs => "每行一个目录；修改后需重启程序生效",
+            ListField::WatchExts => "每行一个后缀；修改后需重启程序生效",
+        }
+    }
+}
+
+/// 批量编辑弹窗状态
+struct ListModal {
+    field: ListField,
+    buffer: String,
+}
+
+#[derive(Clone, Debug)]
+enum ConfirmAction {
+    Kill { pid: u32, name: String },
+    Block { ip: String },
+    Unblock { id: u64, target: String },
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    created: Instant,
+}
+
+/// 文档截图自动化：仅在设置 RANSOM_GUARD_DOC_SHOTS=<目录> 时启用，逐页截图 / 录制动画帧后自动退出
+struct DocShots {
+    dir: std::path::PathBuf,
+    index: usize,
+    wait_frames: u32,
+    pending: Option<usize>,
+    gif_frame: usize,
+    next_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum ShotKind {
+    Png,
+    Gif { frames: usize, interval_ms: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct ShotScene {
+    name: &'static str,
+    kind: ShotKind,
+}
+
+const DOC_SHOT_SCENES: [ShotScene; 9] = [
+    ShotScene { name: "01-overview", kind: ShotKind::Png },
+    ShotScene { name: "02-flow", kind: ShotKind::Png },
+    ShotScene { name: "03-alerts", kind: ShotKind::Png },
+    ShotScene { name: "04-checks", kind: ShotKind::Png },
+    ShotScene { name: "05-settings", kind: ShotKind::Png },
+    ShotScene { name: "06-canaries", kind: ShotKind::Png },
+    ShotScene {
+        name: "demo-bigscreen",
+        kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
+    },
+    ShotScene {
+        name: "demo-lockdown",
+        kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
+    },
+    ShotScene {
+        name: "demo-pet-egg",
+        kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
+    },
+];
+
+/// 从共享状态克隆出的只读 UI 数据，避免渲染时长时间持锁
+struct Data {
+    alerts: Vec<Alert>,
+    procs: Vec<ProcInfo>,
+    conns: Vec<ConnInfo>,
+    danger: HashMap<u32, String>,
+    risk: u8,
+    history: Vec<u8>,
+    last_scan: String,
+    scan_count: u64,
+    file_rate: usize,
+    file_total: u64,
+    file_suspicious: u64,
+    last_file_hit: String,
+    auto_log: Vec<String>,
+    unacked: usize,
+    blacklist: Vec<String>,
+    demo: bool,
+    collect_error: String,
+    collect_warning: String,
+    watcher_status: String,
+    canary_count: usize,
+    canaries: Vec<CanaryInfo>,
+    checks: Vec<CheckItem>,
+    posture: Option<SystemPosture>,
+    posture_at: String,
+    posture_error: String,
+    flow_chains: Vec<FlowChain>,
+    decisions: Vec<Decision>,
+}
+
+pub struct RansomGuardApp {
+    shared: Arc<Mutex<Shared>>,
+    tab: Tab,
+    proc_filter: String,
+    alert_filter: Option<Severity>,
+    settings_draft: Settings,
+    blacklist_text: String,
+    dirs_text: String,
+    exts_text: String,
+    confirm: Option<ConfirmAction>,
+    toast: Option<Toast>,
+    /// 全屏敌情锁定已确认过的严重告警最大 ID，出现更新的严重告警会再次锁定
+    lock_cleared_for: u64,
+    /// 是否处于实时大屏模式（隐藏侧栏与顶栏，全窗口态势展示）
+    big_screen: bool,
+    /// 大屏小守卫彩蛋到期时间（点击顶栏小守卫触发暴走动画）
+    big_pet_egg_until: Option<Instant>,
+    /// 列表批量编辑弹窗
+    list_modal: Option<ListModal>,
+    /// 三个列表的单条添加快捷输入
+    blacklist_add: String,
+    dirs_add: String,
+    exts_add: String,
+    /// 告警通知机器人模板预览开关与当前预览通道
+    notify_preview_open: bool,
+    notify_preview_channel: NotifyPreviewChannel,
+    /// 蜜罐诱饵列表搜索与筛选
+    canary_search: String,
+    canary_only_alert: bool,
+    /// 可选：文档截图自动化状态
+    doc_shots: Option<DocShots>,
+}
+
+impl RansomGuardApp {
+    fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Mutex<Shared>>) -> Self {
+        let settings = shared.lock().unwrap().settings.clone();
+        theme::set_kind(theme::ThemeKind::from_id(&settings.theme));
+        install_style(&cc.egui_ctx);
+        let max_existing_alert_id = shared
+            .lock()
+            .unwrap()
+            .alerts
+            .iter()
+            .map(|a| a.id)
+            .max()
+            .unwrap_or(0);
+        let blacklist_text = settings.blacklist.join(", ");
+        let dirs_text = settings.watch_dirs.join(", ");
+        let exts_text = settings.watch_exts.join(", ");
+        let mut app = Self {
+            shared,
+            tab: Tab::Overview,
+            proc_filter: String::new(),
+            alert_filter: None,
+            settings_draft: settings,
+            blacklist_text,
+            dirs_text,
+            exts_text,
+            confirm: None,
+            toast: None,
+            lock_cleared_for: max_existing_alert_id,
+            big_screen: false,
+            big_pet_egg_until: None,
+            list_modal: None,
+            blacklist_add: String::new(),
+            dirs_add: String::new(),
+            exts_add: String::new(),
+            notify_preview_open: false,
+            notify_preview_channel: NotifyPreviewChannel::DingTalk,
+            canary_search: String::new(),
+            canary_only_alert: false,
+            doc_shots: None,
+        };
+        if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            app.doc_shots = Some(DocShots {
+                dir,
+                index: 0,
+                wait_frames: 70,
+                pending: None,
+                gif_frame: 0,
+                next_at: Instant::now(),
+            });
+            app.doc_shot_apply(0);
+        }
+        app
+    }
+
+    fn doc_shot_apply(&mut self, idx: usize) {
+        self.big_screen = false;
+        self.big_pet_egg_until = None;
+        self.settings_draft.shield_enabled = true;
+        // 默认抑制全屏锁定，避免普通页面截图被遮挡；锁定场景再单独打开
+        self.lock_cleared_for = u64::MAX;
+        self.tab = match idx {
+            1 => Tab::Flow,
+            2 => Tab::Alerts,
+            3 => Tab::Checks,
+            4 => Tab::Settings,
+            5 => Tab::Canaries,
+            _ => Tab::Overview,
+        };
+        match idx {
+            6 => {
+                self.big_screen = true;
+            }
+            7 => {
+                self.lock_cleared_for = 0;
+            }
+            8 => {
+                // 彩蛋截图：关闭大屏红色预警分支，让暴走彩蛋遮罩可展示
+                self.settings_draft.shield_enabled = false;
+                self.big_screen = true;
+                self.big_pet_egg_until = Some(Instant::now() + Duration::from_secs(120));
+            }
+            _ => {}
+        }
+    }
+
+    fn doc_shots_step(&mut self, ctx: &egui::Context) {
+        ctx.request_repaint();
+        // 截图模式强制保持场景状态，避免真实输入事件（鼠标/滚轮）干扰画面
+        if let Some(idx) = self.doc_shots.as_ref().map(|s| s.index) {
+            self.doc_shot_apply(idx);
+        }
+        // 读取上一帧截图结果
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = captured {
+            let mut finished = false;
+            let mut next_idx = None;
+            let mut error = None;
+            if let Some(shots) = &mut self.doc_shots {
+                if let Some(frame_no) = shots.pending.take() {
+                    let scene = DOC_SHOT_SCENES[shots.index];
+                    match scene.kind {
+                        ShotKind::Png => {
+                            let path = shots.dir.join(format!("{}.png", scene.name));
+                            if let Err(e) = save_color_image_png(&path, &image) {
+                                error = Some(format!("保存截图失败 {}: {e}", path.display()));
+                            } else {
+                                println!("截图已保存 {}", path.display());
+                            }
+                            shots.index += 1;
+                            shots.gif_frame = 0;
+                            if shots.index >= DOC_SHOT_SCENES.len() {
+                                finished = true;
+                            } else {
+                                shots.wait_frames = 42;
+                                shots.next_at = Instant::now();
+                                next_idx = Some(shots.index);
+                            }
+                        }
+                        ShotKind::Gif { frames, interval_ms } => {
+                            let frame_dir = shots.dir.join("frames").join(scene.name);
+                            let _ = std::fs::create_dir_all(&frame_dir);
+                            let path = frame_dir.join(format!("f{frame_no:02}.png"));
+                            if let Err(e) = save_color_image_png(&path, &image) {
+                                error = Some(format!("保存动画帧失败 {}: {e}", path.display()));
+                            }
+                            if frame_no + 1 >= frames {
+                                println!(
+                                    "动画帧已保存 {}（{} 帧）",
+                                    frame_dir.display(),
+                                    frames
+                                );
+                                shots.index += 1;
+                                shots.gif_frame = 0;
+                                if shots.index >= DOC_SHOT_SCENES.len() {
+                                    finished = true;
+                                } else {
+                                    shots.wait_frames = 42;
+                                    shots.next_at = Instant::now();
+                                    next_idx = Some(shots.index);
+                                }
+                            } else {
+                                shots.gif_frame = frame_no + 1;
+                                shots.next_at = Instant::now()
+                                    + Duration::from_millis(interval_ms);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(e) = error {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            if finished {
+                println!("截图自动化完成");
+                std::process::exit(0);
+            }
+            if let Some(idx) = next_idx {
+                self.doc_shot_apply(idx);
+            }
+            return;
+        }
+        // 等待场景稳定后发起截图请求（Png 单帧 / Gif 逐帧）
+        let now = Instant::now();
+        let mut request = false;
+        if let Some(shots) = &mut self.doc_shots {
+            if shots.pending.is_none() {
+                if shots.wait_frames == 0 {
+                    if now >= shots.next_at {
+                        let scene = DOC_SHOT_SCENES[shots.index];
+                        let frame_no = match scene.kind {
+                            ShotKind::Png => 0,
+                            ShotKind::Gif { .. } => shots.gif_frame,
+                        };
+                        shots.pending = Some(frame_no);
+                        request = true;
+                    }
+                } else {
+                    shots.wait_frames -= 1;
+                }
+            }
+        }
+        if request {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+    }
+
+    fn enter_big_screen(&mut self, ctx: &egui::Context) {
+        self.big_screen = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+    }
+
+    fn exit_big_screen(&mut self, ctx: &egui::Context) {
+        if self.big_screen {
+            self.big_screen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error,
+            created: Instant::now(),
+        });
+    }
+
+    fn snapshot(&self) -> Data {
+        let g = self.shared.lock().unwrap();
+        let unacked = g
+            .alerts
+            .iter()
+            .filter(|a| !a.acknowledged && (a.severity == Severity::Critical || a.severity == Severity::High))
+            .count();
+        Data {
+            alerts: g.alerts.clone(),
+            procs: g.procs.clone(),
+            conns: g.conns.clone(),
+            danger: g.danger_reason.clone(),
+            risk: g.risk,
+            history: g.history.clone(),
+            last_scan: g.last_scan.clone(),
+            scan_count: g.scan_count,
+            file_rate: g.file_rate,
+            file_total: g.file_total,
+            file_suspicious: g.file_suspicious,
+            last_file_hit: g.last_file_hit.clone(),
+            auto_log: g.auto_log.clone(),
+            unacked,
+            blacklist: g.settings.blacklist.clone(),
+            demo: g.settings.demo,
+            collect_error: g.collect_error.clone(),
+            collect_warning: g.collect_warning.clone(),
+            watcher_status: g.watcher_status.clone(),
+            canary_count: g.canary_count,
+            canaries: g.canaries.clone(),
+            checks: g.checks.clone(),
+            posture: g.posture.clone(),
+            posture_at: g.posture_at.clone(),
+            posture_error: g.posture_error.clone(),
+            flow_chains: g.flow_chains.clone(),
+            decisions: g.decisions.clone(),
+        }
+    }
+
+    fn apply_actions(&mut self, actions: Vec<UiAction>) {
+        for act in actions {
+            match act {
+                UiAction::Ack(id) => {
+                    let mut g = self.shared.lock().unwrap();
+                    let title = g
+                        .alerts
+                        .iter()
+                        .find(|x| x.id == id)
+                        .map(|a| a.title.clone())
+                        .unwrap_or_default();
+                    g.set_alert_ack(id, true);
+                    refresh_risk(&mut g);
+                    drop(g);
+                    self.show_toast(format!("已标记为已处理：{}", truncate(&title, 28)), false);
+                }
+                UiAction::Unack(id) => {
+                    let mut g = self.shared.lock().unwrap();
+                    g.set_alert_ack(id, false);
+                    refresh_risk(&mut g);
+                    drop(g);
+                    self.show_toast("已恢复为待处理状态", false);
+                }
+                UiAction::Kill(pid) => {
+                    let (demo, expected) = {
+                        let g = self.shared.lock().unwrap();
+                        (
+                            g.settings.demo,
+                            g.procs
+                                .iter()
+                                .find(|p| p.process_id == pid)
+                                .and_then(|p| p.executable_path.clone()),
+                        )
+                    };
+                    let (msg, err) = if demo {
+                        (
+                            format!("演示模式已跳过结束进程 PID {pid}"),
+                            false,
+                        )
+                    } else {
+                        match platform::kill_process(pid, expected.as_deref()) {
+                            Ok(m) => (format!("手动处置: {m}"), false),
+                            Err(e) => (format!("结束进程失败 PID {pid}: {e}"), true),
+                        }
+                    };
+                    self.shared.lock().unwrap().log(msg.clone());
+                    self.show_toast(msg, err);
+                }
+                UiAction::Block(ip) => {
+                    let settings = self.shared.lock().unwrap().settings.clone();
+                    let (msg, err) = if settings.demo {
+                        let msg = format!("演示模式已跳过封禁 IP {ip}");
+                        self.shared.lock().unwrap().log(msg.clone());
+                        (msg, false)
+                    } else {
+                        match bouncer::enforce_block(&self.shared, &settings, &ip, "手动封禁", None) {
+                            Ok(m) => (format!("手动处置: {m}"), false),
+                            Err(e) => {
+                                let msg = format!("封禁 IP {ip} 失败: {e}");
+                                self.shared.lock().unwrap().log(msg.clone());
+                                (msg, true)
+                            }
+                        }
+                    };
+                    self.show_toast(msg, err);
+                }
+                UiAction::Unblock(id) => {
+                    let settings = self.shared.lock().unwrap().settings.clone();
+                    let (msg, err) = match bouncer::revoke(&self.shared, &settings, id) {
+                        Ok(m) => (format!("已解除封禁: {m}"), false),
+                        Err(e) => {
+                            let msg = format!("解除封禁失败: {e}");
+                            self.shared.lock().unwrap().log(msg.clone());
+                            (msg, true)
+                        }
+                    };
+                    self.show_toast(msg, err);
+                }
+            }
+        }
+    }
+
+    fn tab_overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, d: &Data) {
+        if d.unacked > 0 {
+            let t = ctx.input(|i| i.time) as f32;
+            let pulse = ((t * 5.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let col = mix(c_red(), c_accent(), pulse);
+            let resp = egui::Frame::none()
+                .fill(with_alpha(col, 34))
+                .rounding(Rounding::same(10.0))
+                .stroke(Stroke::new(1.0_f32, col))
+                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    let w = ui.available_width();
+                    ui.set_width(w);
+                    ui.horizontal(|ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 5.0, col);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "有 {} 条高危告警待处理，建议立即核查",
+                                d.unacked
+                            ))
+                            .size(14.0)
+                            .strong()
+                            .color(col),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("前往处理 →").size(12.0).strong().color(c_text()),
+                                    )
+                                    .fill(with_alpha(col, 55))
+                                    .stroke(Stroke::new(1.0_f32, with_alpha(col, 130)))
+                                    .rounding(Rounding::same(7.0)),
+                                )
+                                .clicked()
+                            {
+                                self.tab = Tab::Alerts;
+                            }
+                        });
+                    });
+                });
+            let click = resp.response.interact(egui::Sense::click());
+            hover_hint(ui, &click, 10.0);
+            if click.clicked() {
+                self.tab = Tab::Alerts;
+            }
+            ui.add_space(10.0);
+        }
+
+        if !d.collect_error.is_empty() {
+            let resp = egui::Frame::none()
+                .fill(with_alpha(c_red(), 28))
+                .rounding(Rounding::same(10.0))
+                .stroke(Stroke::new(1.0_f32, with_alpha(c_red(), 160)))
+                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("采集中断：{}（请检查权限或系统服务）", d.collect_error))
+                                .size(12.5)
+                                .strong()
+                                .color(c_red()),
+                        );
+                    });
+                });
+            let click = resp.response.interact(egui::Sense::click());
+            hover_hint(ui, &click, 10.0);
+            if click.clicked() {
+                self.tab = Tab::Checks;
+            }
+            ui.add_space(10.0);
+        }
+
+        ui.columns(4, |cols| {
+            if clickable_card_h(&mut cols[0], "综合风险分", 190.0, |ui| {
+                draw_gauge(ui, d.risk);
+            }) {
+                self.tab = Tab::Alerts;
+            }
+            if stat_card(
+                &mut cols[1],
+                format!("{}", d.procs.len()),
+                "监控进程",
+                c_blue(),
+                format!("已扫描 {} 轮", d.scan_count),
+                190.0,
+            ) {
+                self.tab = Tab::Process;
+            }
+            if stat_card(
+                &mut cols[2],
+                format!("{}", d.conns.len()),
+                "活跃连接",
+                c_yellow(),
+                format!("C2 黑名单 {} 个", d.blacklist.len()),
+                190.0,
+            ) {
+                self.tab = Tab::Network;
+            }
+            if stat_card(
+                &mut cols[3],
+                format!("{}", d.alerts.len()),
+                "告警总数",
+                c_accent(),
+                format!("高危待处理 {}", d.unacked),
+                190.0,
+            ) {
+                self.tab = Tab::Alerts;
+            }
+        });
+        ui.add_space(10.0);
+
+        // 小守卫心情：参照 go-stress 的 CRT 机器人宠物，按风险/告警/防护状态切换表情
+        let crit_unacked = d
+            .alerts
+            .iter()
+            .filter(|a| !a.acknowledged && a.severity == Severity::Critical)
+            .count();
+        let mood = if !self.settings_draft.shield_enabled {
+            PetMood::Sleep
+        } else if crit_unacked > 0 || d.risk >= 85 {
+            PetMood::Rage
+        } else if d.unacked > 0 || d.risk >= 50 || !d.collect_error.is_empty() {
+            PetMood::Worried
+        } else if d.scan_count == 0 || d.risk >= 20 {
+            PetMood::Watch
+        } else {
+            PetMood::Happy
+        };
+        if clickable_card(ui, "小守卫心情", |ui| {
+            ui.horizontal(|ui| {
+                draw_pet(ui, mood, ctx);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(mood.title())
+                            .size(17.0)
+                            .strong()
+                            .color(mood.color()),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(mood.line())
+                            .size(12.5)
+                            .color(c_text()),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "风险分 {} · 待处理告警 {} · 自检项 {} · 已扫描 {} 轮",
+                            d.risk,
+                            d.unacked,
+                            d.checks.len(),
+                            d.scan_count
+                        ))
+                        .size(11.5)
+                        .color(c_muted()),
+                    );
+                });
+            });
+        }) {
+            self.tab = Tab::Alerts;
+        }
+        ui.add_space(10.0);
+
+        // 下方两张卡片统一下最小高度，并约束告警条目为紧凑单行，保证底部严格对齐
+        const BOTTOM_CARD_H: f32 = 236.0;
+        ui.columns(2, |cols| {
+            if clickable_card_h(&mut cols[0], "最新告警", BOTTOM_CARD_H, |ui| {
+                if d.alerts.is_empty() {
+                    ui.label(
+                        RichText::new("当前没有告警，实时监控进行中")
+                            .size(13.0)
+                            .color(c_muted()),
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for a in d.alerts.iter().take(3) {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(a.severity.label())
+                                    .size(11.0)
+                                    .strong()
+                                    .color(severity_color(a.severity)),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}  {}", a.time, a.title))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if a.acknowledged { c_muted() } else { c_text() }),
+                                )
+                                .truncate(true),
+                            );
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate(&a.detail, 96))
+                                    .size(11.0)
+                                    .color(c_muted()),
+                            )
+                            .truncate(true),
+                        );
+                        ui.add_space(2.0);
+                    }
+                });
+            }) {
+                self.tab = Tab::Alerts;
+            }
+            if clickable_card_h(&mut cols[1], "风险趋势 / 文件扰动", BOTTOM_CARD_H, |ui| {
+                draw_sparkline(ui, &d.history);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("近 10 秒文件事件: {}", d.file_rate))
+                            .size(12.0)
+                            .strong()
+                            .color(if d.file_rate >= 40 { c_red() } else { c_text() }),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "累计 {} · 勒索后缀命中 {}",
+                                d.file_total, d.file_suspicious
+                            ))
+                            .size(12.0)
+                            .color(c_muted()),
+                        )
+                        .truncate(true),
+                    );
+                });
+                if !d.last_file_hit.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "最近命中: {}",
+                                truncate(&d.last_file_hit, 100)
+                            ))
+                            .size(11.0)
+                            .color(c_accent()),
+                        )
+                        .truncate(true),
+                    );
+                }
+            }) {
+                self.tab = Tab::Flow;
+            }
+        });
+        ui.add_space(10.0);
+
+        card(ui, "防护能力", |ui| {
+            for line in [
+                "• 进程行为：伪装程序、临时目录执行、IIS→MSBuild 异常链、macOS 临时/共享目录执行",
+                "• 命令行：删除卷影/备份、清除日志、停止数据库服务、编码 PowerShell、下载执行载荷",
+                "• 防御规避：关闭 Defender / 防火墙 / SIP / Gatekeeper、删除快照或 USN 日志",
+                "• 持久化：可疑服务（7045）、服务从可疑路径加载、launchd LaunchAgents/Daemons 变更",
+                "• 网络外联：C2 黑名单命中、可疑程序 443 外联，可自动结束进程树并封禁出站 IP",
+                "• 文件防护：诱饵蜜罐、勒索后缀监控、10 秒批量改名突发检测；处置前校验进程镜像防误杀",
+            ] {
+                ui.label(RichText::new(line).size(12.5).color(c_text()));
+            }
+        });
+        ui.add_space(10.0);
+        if clickable_card(ui, "运行状态", |ui| {
+            let health = [
+                ("运行平台", platform_label().to_string()),
+                (
+                    "最近扫描",
+                    if d.last_scan.is_empty() {
+                        "—".to_string()
+                    } else {
+                        d.last_scan.clone()
+                    },
+                ),
+                (
+                    "文件监控",
+                    if d.watcher_status.is_empty() {
+                        "未启动".to_string()
+                    } else {
+                        d.watcher_status.clone()
+                    },
+                ),
+                ("蜜罐诱饵", format!("{} 个", d.canary_count)),
+                (
+                    "采集状态",
+                    if d.collect_error.is_empty() {
+                        if d.collect_warning.is_empty() {
+                            "正常".to_string()
+                        } else {
+                            format!("部分异常：{}", d.collect_warning)
+                        }
+                    } else {
+                        format!("中断：{}", d.collect_error)
+                    },
+                ),
+                ("审计日志", audit_path().display().to_string()),
+                ("规则库", {
+                    let rs = crate::core::detect::registry::status();
+                    if rs.rules_count == 0 {
+                        "未加载（请确认程序同目录存在 rules/ 目录）".to_string()
+                    } else {
+                        format!(
+                            "{} 条 / {} 个文件{}{}",
+                            rs.rules_count,
+                            rs.files_loaded,
+                            rs.dir
+                                .as_ref()
+                                .map(|d| format!(" · {}", d.display()))
+                                .unwrap_or_default(),
+                            if rs.errors.is_empty() {
+                                String::new()
+                            } else {
+                                format!("（{} 条规则解析警告）", rs.errors.len())
+                            }
+                        )
+                    }
+                }),
+            ];
+            for (k, v) in health {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).size(12.0).strong().color(c_muted()));
+                    ui.label(RichText::new(v).size(12.0).color(c_text()));
+                });
+                ui.add_space(2.0);
+            }
+        }) {
+            self.tab = Tab::Settings;
+        }
+    }
+
+    fn tab_alerts(&mut self, ui: &mut egui::Ui, d: &Data, actions: &mut Vec<UiAction>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("告警中心").size(20.0).strong());
+            ui.label(
+                RichText::new(format!("共 {} 条", d.alerts.len()))
+                    .size(12.0)
+                    .color(c_muted()),
+            );
+            ui.add_space(10.0);
+            let filters: [(Option<Severity>, &str); 5] = [
+                (None, "全部"),
+                (Some(Severity::Critical), "严重"),
+                (Some(Severity::High), "高危"),
+                (Some(Severity::Medium), "中危"),
+                (Some(Severity::Info), "提示"),
+            ];
+            for (f, label) in filters {
+                let selected = self.alert_filter == f;
+                if ui
+                    .selectable_label(selected, RichText::new(label).size(13.0))
+                    .clicked()
+                {
+                    self.alert_filter = f;
+                }
+            }
+            if ui
+                .add_enabled(
+                    !d.alerts.is_empty(),
+                    egui::Button::new(RichText::new("导出 JSON").size(12.0))
+                        .rounding(Rounding::same(6.0)),
+                )
+                .on_hover_text("将全部告警导出为 JSON 文件")
+                .clicked()
+            {
+                let (msg, err) = match export_alerts(&d.alerts) {
+                    Ok(p) => (
+                        format!("已导出 {} 条告警 → {}", d.alerts.len(), p.display()),
+                        false,
+                    ),
+                    Err(e) => (format!("导出告警失败：{e}"), true),
+                };
+                self.shared.lock().unwrap().log(msg.clone());
+                self.show_toast(msg, err);
+            }
+        });
+        ui.add_space(8.0);
+        {
+                let mut shown = 0;
+                for a in &d.alerts {
+                    if let Some(f) = self.alert_filter {
+                        if a.severity != f {
+                            continue;
+                        }
+                    }
+                    alert_row(ui, a, actions, &mut self.confirm);
+                    shown += 1;
+                    if shown >= 200 {
+                        break;
+                    }
+                }
+                if shown == 0 {
+                    let empty = if d.alerts.is_empty() {
+                        "暂无告警，实时防护持续运行中"
+                    } else {
+                        "当前筛选条件下没有告警"
+                    };
+                    ui.label(RichText::new(empty).size(13.0).color(c_muted()));
+                }
+        }
+    }
+
+    fn tab_process(&mut self, ui: &mut egui::Ui, d: &Data) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("进程监控").size(20.0).strong());
+            ui.label(
+                RichText::new(format!("共 {} 个", d.procs.len()))
+                    .size(12.0)
+                    .color(c_muted()),
+            );
+            ui.add_space(10.0);
+            text_input(
+                ui,
+                &mut self.proc_filter,
+                "搜索进程名称 / 路径 / 命令行",
+                280.0,
+            );
+        });
+        ui.add_space(12.0);
+        let filter = self.proc_filter.trim().to_ascii_lowercase();
+        let mut shown_count = 0usize;
+        let mut copied_item: Option<String> = None;
+        {
+                egui::Grid::new("proc_grid")
+                    .num_columns(5)
+                    .spacing(egui::vec2(14.0, 10.0))
+                    .show(ui, |ui| {
+                        for head in ["PID", "进程", "父 PID", "路径 / 命令行", "风险判定"] {
+                            ui.label(RichText::new(head).size(12.0).strong().color(c_muted()));
+                        }
+                        ui.end_row();
+                        let mut count = 0;
+                        for p in &d.procs {
+                            let path = p.executable_path.clone().unwrap_or_default();
+                            let cmd = p.command_line.clone().unwrap_or_default();
+                            if !filter.is_empty() {
+                                let hay = format!("{} {} {}", p.name, path, cmd).to_ascii_lowercase();
+                                if !hay.contains(&filter) {
+                                    continue;
+                                }
+                            }
+                            let reason = d.danger.get(&p.process_id);
+                            let col = if reason.is_some() { c_red() } else { c_text() };
+                            ui.label(
+                                RichText::new(format!("{}", p.process_id))
+                                    .size(12.0)
+                                    .color(col),
+                            );
+                            ui.label(RichText::new(&p.name).size(12.0).strong().color(col));
+                            ui.label(
+                                RichText::new(format!("{}", p.parent_process_id))
+                                    .size(12.0)
+                                    .color(c_muted()),
+                            );
+                            let full = format!("{} | {}", path, cmd);
+                            if copyable_label(
+                                ui,
+                                &full,
+                                &truncate(&full, 120),
+                                11.0,
+                                c_muted(),
+                            ) {
+                                copied_item = Some(full);
+                            }
+                            match reason {
+                                Some(r) => {
+                                    ui.label(RichText::new(r).size(11.0).strong().color(c_red()));
+                                }
+                                None => {
+                                    ui.label(RichText::new("未命中").size(11.0).color(c_green()));
+                                }
+                            }
+                            ui.end_row();
+                            count += 1;
+                            shown_count += 1;
+                            if count >= 300 {
+                                break;
+                            }
+                        }
+                    });
+                if shown_count == 0 {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("没有匹配的进程，试试更换关键词")
+                            .size(13.0)
+                            .color(c_muted()),
+                    );
+                }
+        }
+        if let Some(t) = copied_item {
+            self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
+        }
+    }
+
+    fn tab_network(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let confirm = &mut self.confirm;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("网络连接").size(20.0).strong());
+            ui.label(
+                RichText::new(format!("{} 条活跃连接", d.conns.len()))
+                    .size(12.0)
+                    .color(c_muted()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("命中 C2 黑名单的连接会优先显示在顶部")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(8.0);
+        let procs: HashMap<u32, &ProcInfo> = d.procs.iter().map(|p| (p.process_id, p)).collect();
+        let mut shown_count = 0usize;
+        let mut copied_item: Option<String> = None;
+        {
+                egui::Grid::new("net_grid")
+                    .num_columns(5)
+                    .spacing(egui::vec2(12.0, 6.0))
+                    .show(ui, |ui| {
+                        for head in ["本地地址", "远程地址", "端口", "进程", "操作"] {
+                            ui.label(RichText::new(head).size(12.0).strong().color(c_muted()));
+                        }
+                        ui.end_row();
+                        let mut sorted: Vec<&ConnInfo> = d.conns.iter().collect();
+                        sorted.sort_by_key(|c| {
+                            if d.blacklist.iter().any(|b| b == &c.remote_address) {
+                                0
+                            } else {
+                                1
+                            }
+                        });
+                        let mut count = 0;
+                        for c in sorted {
+                            let blocked = d.blacklist.iter().any(|b| b == &c.remote_address);
+                            let col = if blocked { c_red() } else { c_text() };
+                            let pname = procs
+                                .get(&c.owning_process)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| "?".into());
+                            let local_txt = format!(
+                                "{}:{}",
+                                c.local_address, c.local_port
+                            );
+                            if copyable_label(ui, &local_txt, &local_txt, 12.0, c_muted()) {
+                                copied_item = Some(local_txt);
+                            }
+                            let remote_txt = if blocked {
+                                format!("{} · 黑名单", c.remote_address)
+                            } else {
+                                c.remote_address.clone()
+                            };
+                            if copyable_label(
+                                ui,
+                                &c.remote_address,
+                                &remote_txt,
+                                12.0,
+                                col,
+                            ) {
+                                copied_item = Some(c.remote_address.clone());
+                            }
+                            ui.label(
+                                RichText::new(format!("{}", c.remote_port))
+                                    .size(12.0)
+                                    .color(col),
+                            );
+                            let proc_txt = format!("{} (PID {})", pname, c.owning_process);
+                            if copyable_label(
+                                ui,
+                                &proc_txt,
+                                &proc_txt,
+                                12.0,
+                                if blocked { c_red() } else { c_text() },
+                            ) {
+                                copied_item = Some(proc_txt);
+                            }
+                            if validate_ip(&c.remote_address).is_ok() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("封禁出站").size(11.0).color(c_text()),
+                                        )
+                                        .fill(c_accent_dim())
+                                        .rounding(Rounding::same(6.0)),
+                                    )
+                                    .on_hover_text("阻断该 IP 的出站连接（需管理员 / root 权限）")
+                                    .clicked()
+                                {
+                                    *confirm = Some(ConfirmAction::Block {
+                                        ip: c.remote_address.clone(),
+                                    });
+                                }
+                            } else {
+                                ui.label(RichText::new("—").size(11.0).color(c_muted()));
+                            }
+                            ui.end_row();
+                            count += 1;
+                            shown_count += 1;
+                            if count >= 200 {
+                                break;
+                            }
+                        }
+                    });
+                if shown_count == 0 {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("当前没有活跃网络连接")
+                            .size(13.0)
+                            .color(c_muted()),
+                    );
+                }
+        }
+        if let Some(t) = copied_item {
+            self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
+        }
+    }
+
+    fn tab_flow(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, d: &Data) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("事件流向").size(20.0).strong());
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("事件 A → 事件 B → 事件 C 关联流水线（同进程 / 父子进程树 / 同源 IP / 时间相邻）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(8.0);
+
+        let suspicious = d
+            .flow_chains
+            .iter()
+            .filter(|c| c.severity.weight() >= Severity::High.weight())
+            .count();
+        card(ui, "关联分析概览", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("疑似同一操作链 {} 条", d.flow_chains.len()))
+                        .size(14.0)
+                        .strong()
+                        .color(if suspicious > 0 { c_red() } else { c_blue() }),
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(format!(
+                        "其中高危/严重 {} 条 · 最近告警 {} 条",
+                        suspicious,
+                        d.alerts.len()
+                    ))
+                    .size(12.0)
+                    .color(c_muted()),
+                );
+            });
+            ui.label(
+                RichText::new("关联规则：同 PID（2 小时内）、父子/同进程树（1 小时内）、同源 IP（30 分钟内）、无 PID 文件事件 60 秒内自动串联")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(10.0);
+
+        if d.flow_chains.is_empty() {
+            card(ui, "流向图", |ui| {
+                ui.label(
+                    RichText::new("暂未发现可关联的多事件操作链；当告警在进程、持久化、网络、文件中连续出现时会自动成链")
+                        .size(13.0)
+                        .color(c_muted()),
+                );
+            });
+            return;
+        }
+
+        for chain in &d.flow_chains {
+            let col = severity_color(chain.severity);
+            egui::Frame::none()
+                .fill(c_card())
+                .rounding(Rounding::same(12.0))
+                .stroke(Stroke::new(1.0_f32, with_alpha(col, 130)))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(chain.severity.label())
+                                .size(11.5)
+                                .strong()
+                                .color(col),
+                        );
+                        ui.label(
+                            RichText::new(&chain.title)
+                                .size(13.5)
+                                .strong()
+                                .color(c_text()),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("{} 个事件", chain.total_events))
+                                .size(11.0)
+                                .color(c_muted()),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(&chain.reason)
+                                .size(11.0)
+                                .color(c_muted()),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    draw_flow_chain(ui, ctx, chain);
+                    ui.add_space(8.0);
+                });
+            ui.add_space(10.0);
+        }
+
+        card(ui, "如何看流向图", |ui| {
+            for line in [
+                "节点颜色表示严重级别：红=严重，黄=高危，蓝=中危，灰=提示；标签为事件类型（进程/持久化/网络/文件/自检）",
+                "箭头标签表示关联依据：同进程、父子/同进程树、同源 IP、时间相邻；流动光点表示事件推进方向与实时态势",
+                "典型勒索链：Web 进程异常 → 创建计划任务/服务持久化 → 内存加载加密器 → 蜜罐/业务文件被修改或外联 C2",
+                "建议按链从右向左排查：先处理最右侧落地行为，再回溯入口进程与持久化项，并导出告警与取证包",
+            ] {
+                ui.label(RichText::new(format!("• {line}")).size(11.5).color(c_muted()));
+            }
+        });
+    }
+
+    fn tab_checks(&mut self, ui: &mut egui::Ui, d: &Data) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("安全自检").size(20.0).strong());
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("CVE / 补丁 / 暴露面 / 防护状态基线自检，每 5 分钟自动刷新")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(8.0);
+
+        if !d.posture_error.is_empty() {
+            egui::Frame::none()
+                .fill(with_alpha(c_yellow(), 26))
+                .rounding(Rounding::same(10.0))
+                .stroke(Stroke::new(1.0_f32, with_alpha(c_yellow(), 150)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!("安全基线采集异常：{}", d.posture_error))
+                                .size(12.5)
+                                .color(c_yellow()),
+                        );
+                    });
+                    ui.add_space(8.0);
+                });
+            ui.add_space(10.0);
+        }
+
+        if let Some(p) = &d.posture {
+            card(ui, "主机基线", |ui| {
+                let hotfix = if p.last_hotfix_id.is_empty() && p.last_hotfix_date.is_empty() {
+                    "未获取到最近补丁记录".to_string()
+                } else {
+                    format!(
+                        "{} {}（近 90 天 {} 个）",
+                        if p.last_hotfix_id.is_empty() { "-" } else { &p.last_hotfix_id },
+                        if p.last_hotfix_date.is_empty() { "-" } else { &p.last_hotfix_date },
+                        p.hotfix_recent_90d
+                    )
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}（Build {}）",
+                        p.os_name, p.os_version, p.os_build
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(c_text()),
+                );
+                ui.label(RichText::new(format!("最近补丁：{hotfix}")).size(12.0).color(c_muted()));
+                if p.os_build.is_empty() && p.os_name.is_empty() {
+                    ui.label(
+                        RichText::new("当前环境尚未采集到完整基线信息")
+                            .size(12.0)
+                            .color(c_muted()),
+                    );
+                }
+                if !p.listening_ports.is_empty() {
+                    let ports = p
+                        .listening_ports
+                        .iter()
+                        .take(24)
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(
+                        RichText::new(format!(
+                            "监听端口：{}{}",
+                            ports,
+                            if p.listening_ports.len() > 24 { " …" } else { "" }
+                        ))
+                        .size(11.5)
+                        .color(c_muted()),
+                    );
+                }
+                if !d.posture_at.is_empty() {
+                    ui.label(
+                        RichText::new(format!("最近自检时间：{}", d.posture_at))
+                            .size(11.0)
+                            .color(c_muted()),
+                    );
+                }
+            });
+            ui.add_space(10.0);
+        }
+
+        let critical = d
+            .checks
+            .iter()
+            .filter(|c| c.severity == Severity::Critical)
+            .count();
+        let high = d
+            .checks
+            .iter()
+            .filter(|c| c.severity == Severity::High)
+            .count();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "自检项 {} 项（严重 {} · 高危 {}）",
+                    d.checks.len(),
+                    critical,
+                    high
+                ))
+                .size(13.0)
+                .strong()
+                .color(if critical > 0 {
+                    c_red()
+                } else if high > 0 {
+                    c_yellow()
+                } else {
+                    c_green()
+                }),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("严重/高危项会同步进入告警中心并影响综合风险分")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(8.0);
+
+        if d.checks.is_empty() {
+            card(ui, "自检结果", |ui| {
+                ui.label(
+                    RichText::new("未发现明显安全基线风险，继续保持补丁更新与暴露面收敛")
+                        .size(13.0)
+                        .color(c_green()),
+                );
+            });
+            return;
+        }
+
+        let mut items = d.checks.clone();
+        items.sort_by_key(|c| std::cmp::Reverse(c.severity.weight()));
+        for c in &items {
+            let col = severity_color(c.severity);
+            let resp = egui::Frame::none()
+                .fill(c_card())
+                .rounding(Rounding::same(10.0))
+                .stroke(Stroke::new(1.0_f32, with_alpha(col, 130)))
+                .show(ui, |ui| {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(c.severity.label())
+                                .size(11.0)
+                                .strong()
+                                .color(col),
+                        );
+                        ui.label(
+                            RichText::new(format!("[{}]", c.category))
+                                .size(11.0)
+                                .color(c_muted()),
+                        );
+                        ui.label(
+                            RichText::new(&c.title)
+                                .size(13.5)
+                                .strong()
+                                .color(c_text()),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - 12.0).max(200.0));
+                            ui.label(
+                                RichText::new(&c.detail)
+                                    .size(12.0)
+                                    .color(c_muted()),
+                            );
+                            ui.label(
+                                RichText::new(format!("建议：{}", c.advice))
+                                    .size(12.0)
+                                    .color(c_blue()),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                });
+            let click = resp.response.interact(egui::Sense::click());
+            hover_hint(ui, &click, 10.0);
+            if click.clicked() {
+                self.tab = Tab::Alerts;
+            }
+            ui.add_space(8.0);
+        }
+    }
+
+    fn tab_canaries(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let dirs_count = {
+            let mut dirs: Vec<&str> = Vec::new();
+            for c in &d.canaries {
+                if !dirs.contains(&c.dir.as_str()) {
+                    dirs.push(c.dir.as_str());
+                }
+            }
+            dirs.len()
+        };
+        let armed = d.canaries.iter().filter(|c| c.state == "已布防").count();
+        let abnormal = d.canaries.iter().filter(|c| c.is_alert()).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("蜜罐诱饵").size(20.0).strong());
+            ui.label(
+                RichText::new(format!(
+                    "共 {} 个 · {} 个监控目录 · 根目录 {} 个 + 隐藏子目录 {}×{} 个",
+                    d.canaries.len(),
+                    dirs_count,
+                    crate::constants::canary::ROOT_CANARY_EXTS.len(),
+                    crate::constants::canary::CANARY_SUBDIRS.len(),
+                    crate::constants::canary::NESTED_CANARY_EXTS.len(),
+                ))
+                .size(12.0)
+                .color(c_muted()),
+            );
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "每个监控目录自动部署随机化诱饵：文件被访问 / 修改 / 改名 / 删除即记录攻击进程并触发严重告警；双击卡片可复制完整路径",
+            )
+            .size(11.5)
+            .color(c_muted()),
+        );
+        ui.add_space(10.0);
+
+        ui.columns(4, |cols| {
+            let _ = stat_card(
+                &mut cols[0],
+                format!("{}", d.canaries.len()),
+                "诱饵总数",
+                c_accent(),
+                format!("{} 个监控目录", dirs_count),
+                118.0,
+            );
+            let _ = stat_card(
+                &mut cols[1],
+                format!("{}", armed),
+                "已布防",
+                c_green(),
+                "内容哈希校验通过".to_string(),
+                118.0,
+            );
+            let _ = stat_card(
+                &mut cols[2],
+                format!("{}", abnormal),
+                "异常诱饵",
+                if abnormal > 0 { c_red() } else { c_green() },
+                if abnormal > 0 {
+                    "被访问 / 篡改 / 删除".to_string()
+                } else {
+                    "全部完好".to_string()
+                },
+                118.0,
+            );
+            let _ = stat_card(
+                &mut cols[3],
+                format!(
+                    "{}",
+                    crate::constants::canary::ROOT_CANARY_EXTS.len()
+                        + crate::constants::canary::NESTED_CANARY_EXTS.len()
+                            * crate::constants::canary::CANARY_SUBDIRS.len()
+                ),
+                "单目录布防",
+                c_blue(),
+                format!(
+                    "根目录 + {} 个隐藏子目录",
+                    crate::constants::canary::CANARY_SUBDIRS.len()
+                ),
+                118.0,
+            );
+        });
+        ui.add_space(10.0);
+
+        // 工具栏：搜索、仅看异常、重新部署
+        let mut redeploy = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let resp = text_input(ui, &mut self.canary_search, "搜索文件名、目录或进程", 300.0);
+            let _ = resp;
+            let alert_label = if abnormal > 0 {
+                format!("仅看异常 ({abnormal})")
+            } else {
+                "仅看异常".to_string()
+            };
+            if ui
+                .selectable_label(
+                    self.canary_only_alert,
+                    RichText::new(alert_label).size(12.5).color(if self.canary_only_alert {
+                        c_accent()
+                    } else {
+                        c_muted()
+                    }),
+                )
+                .clicked()
+            {
+                self.canary_only_alert = !self.canary_only_alert;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("重新部署诱饵").size(12.5).color(c_text()),
+                        )
+                        .fill(c_card2())
+                        .stroke(Stroke::new(1.0_f32, c_border()))
+                        .rounding(Rounding::same(8.0))
+                        .min_size(egui::vec2(0.0, 34.0)),
+                    )
+                    .on_hover_text("重写全部诱饵内容并恢复为已布防状态")
+                    .clicked()
+                {
+                    redeploy = true;
+                }
+            });
+        });
+        if redeploy {
+            let dirs = self
+                .shared
+                .lock()
+                .unwrap()
+                .settings
+                .watch_dirs
+                .clone();
+            let (count, list) = if d.demo {
+                let list = crate::core::collect::demo::demo_canaries(&dirs);
+                (list.len(), list)
+            } else {
+                let count = crate::core::watch::canary::redeploy_canaries(&dirs);
+                let list = crate::core::watch::canary::list_canaries(&dirs);
+                (count, list)
+            };
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.canaries = list;
+                s.canary_count = count;
+                if !d.demo {
+                    s.log(format!("已重新部署蜜罐诱饵: {count} 个"));
+                }
+            }
+            self.show_toast(format!("已重新部署 {count} 个诱饵"), false);
+        }
+        ui.add_space(8.0);
+
+        if d.canaries.is_empty() {
+            card(ui, "尚未部署诱饵", |ui| {
+                ui.label(
+                    RichText::new(if d.demo {
+                        "演示模式未生成诱饵，请确认防护设置中的监控目录非空"
+                    } else {
+                        "文件监控尚未启动或没有可用监控目录，请在「防护设置」中添加监控目录"
+                    })
+                    .size(13.0)
+                    .color(c_muted()),
+                );
+            });
+            return;
+        }
+
+        // 蜜罐访问与攻击溯源：按最近时间倒序展示被访问/篡改的诱饵与对应进程
+        let mut hits: Vec<&CanaryInfo> = d.canaries.iter().filter(|c| c.hit_count > 0).collect();
+        hits.sort_by(|a, b| b.last_time.cmp(&a.last_time));
+        let trace_title = if hits.is_empty() {
+            "蜜罐访问与攻击溯源".to_string()
+        } else {
+            format!("蜜罐访问与攻击溯源 · {} 条记录", hits.len())
+        };
+        card(ui, &trace_title, |ui| {
+            if hits.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "暂未发现诱饵被访问或篡改；接入 --esf-feed 事件流可精确记录攻击进程 PID 与命令行",
+                    )
+                    .size(12.5)
+                    .color(c_muted()),
+                );
+                return;
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for c in hits.iter().take(30) {
+                    let col = match c.state.as_str() {
+                        "已被篡改" | "已被删除" | "攻击已拦截" => c_red(),
+                        "访问触发" => c_yellow(),
+                        _ => c_accent(),
+                    };
+                    let action = if c.last_action.is_empty() {
+                        c.state.as_str()
+                    } else {
+                        c.last_action.as_str()
+                    };
+                    let proc = c.attacker_label();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(c.short_time()).size(11.0).color(c_muted()));
+                        ui.label(RichText::new(action).size(11.0).strong().color(col));
+                        ui.label(RichText::new(&proc).size(11.5).strong().color(c_text()));
+                        let rest = format!(
+                            "诱饵 {} · {}{}",
+                            c.name,
+                            c.state,
+                            if c.last_process_detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {}", clean_process_detail(&c.last_process_detail, 64))
+                            }
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(rest).size(11.0).color(c_muted()))
+                                .truncate(true),
+                        )
+                        .on_hover_ui(|ui| canary_trace_tooltip(ui, c, action, &proc));
+                    });
+                }
+                if hits.len() > 30 {
+                    ui.label(
+                        RichText::new(format!("仅显示最近 30 / {} 条记录", hits.len()))
+                            .size(11.0)
+                            .color(c_muted()),
+                    );
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        let q = self.canary_search.trim().to_lowercase();
+        let mut groups: Vec<(String, Vec<&CanaryInfo>)> = Vec::new();
+        for c in &d.canaries {
+            if self.canary_only_alert && !c.is_alert() {
+                continue;
+            }
+            if !q.is_empty()
+                && !c.name.to_lowercase().contains(&q)
+                && !c.dir.to_lowercase().contains(&q)
+                && !c.path.to_lowercase().contains(&q)
+                && !c.last_process.to_lowercase().contains(&q)
+                && !c.last_process_detail.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == c.dir) {
+                g.1.push(c);
+            } else {
+                groups.push((c.dir.clone(), vec![c]));
+            }
+        }
+        if groups.is_empty() {
+            card(ui, "筛选结果", |ui| {
+                ui.label(
+                    RichText::new("没有匹配的诱饵，调整搜索关键字或关闭「仅看异常」")
+                        .size(13.0)
+                        .color(c_muted()),
+                );
+            });
+            return;
+        }
+
+        let mut copied: Option<String> = None;
+        for (dir, items) in &groups {
+            let abnormal_n = items.iter().filter(|c| c.is_alert()).count();
+            let title = if abnormal_n > 0 {
+                format!("{} · {} 个诱饵 · {} 异常", dir, items.len(), abnormal_n)
+            } else {
+                format!("{} · {} 个诱饵", dir, items.len())
+            };
+            card(ui, &title, |ui| {
+                let avail = ui.available_width().max(240.0);
+                let gap = 10.0_f32;
+                let min_tile = 250.0_f32;
+                let cols = (((avail + gap) / (min_tile + gap)).floor() as usize).max(1);
+                let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(160.0);
+                for chunk in items.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for info in chunk {
+                            if canary_tile(ui, info, tile_w) {
+                                copied = Some(info.path.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            });
+            ui.add_space(8.0);
+        }
+        if let Some(path) = copied {
+            ui.output_mut(|o| o.copied_text = path.clone());
+            self.show_toast(format!("已复制诱饵路径：{}", truncate(&path, 40)), false);
+        }
+    }
+
+    fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("响应记录").size(20.0).strong());
+            ui.label(
+                RichText::new(format!("共 {} 条", d.auto_log.len()))
+                    .size(12.0)
+                    .color(c_muted()),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("自动处置与手动操作结果，最新在前")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(8.0);
+        let now = chrono::Local::now().timestamp();
+        let active: Vec<&Decision> = d.decisions.iter().filter(|x| x.active).collect();
+        if !active.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "生效中的封禁决策（{} 条，TTL 到期自动解除）",
+                    active.len()
+                ))
+                .size(12.5)
+                .strong()
+                .color(c_accent()),
+            );
+            ui.add_space(4.0);
+            for dec in active {
+                egui::Frame::none()
+                    .fill(c_card())
+                    .rounding(Rounding::same(8.0))
+                    .stroke(Stroke::new(1.0_f32, c_border()))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&dec.target)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(c_text()),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "剩余 {} 秒 · {} · 原因: {}",
+                                    dec.remaining_secs(now),
+                                    bouncer::format_ttl(dec.remaining_secs(now) as u64),
+                                    truncate(&dec.reason, 40)
+                                ))
+                                .size(11.0)
+                                .color(c_muted()),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("解除封禁").size(11.0))
+                                        .rounding(Rounding::same(6.0)),
+                                )
+                                .on_hover_text("立即解除该 IP 封禁（需二次确认）")
+                                .clicked()
+                            {
+                                self.confirm = Some(ConfirmAction::Unblock {
+                                    id: dec.id,
+                                    target: dec.target.clone(),
+                                });
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+            ui.add_space(6.0);
+        }
+        {
+                for line in d.auto_log.iter().rev().take(200) {
+                    ui.label(RichText::new(line).size(12.0).color(c_text()));
+                }
+                if d.auto_log.is_empty() {
+                    ui.label(
+                        RichText::new("暂无响应记录，触发自动处置或手动操作后会显示在这里")
+                            .size(13.0)
+                            .color(c_muted()),
+                    );
+                }
+        }
+    }
+
+    /// 列表批量编辑弹窗：支持按行/逗号批量粘贴，保存时自动去重
+    fn draw_list_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.list_modal.take() else {
+            return;
+        };
+        // 半透明遮罩，避免误点底层设置项
+        egui::Area::new(egui::Id::new("list_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let rect = ctx.screen_rect();
+                ui.allocate_rect(rect, egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::same(0.0),
+                    Color32::from_rgba_unmultiplied(3, 6, 14, 180),
+                );
+            });
+        let title = format!("批量编辑 · {}", modal.field.title());
+        let hint = modal.field.hint();
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("list_bulk_editor")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(540.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(c_card())
+                    .rounding(Rounding::same(14.0))
+                    .stroke(Stroke::new(1.0_f32, c_border()))
+                    .inner_margin(egui::Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(504.0);
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 13.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, Rounding::same(2.0), c_accent());
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(&title).size(14.0).strong().color(c_text()));
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new(hint).size(11.5).color(c_muted()));
+                ui.add_space(10.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut modal.buffer)
+                        .desired_rows(10)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::same(10.0))
+                        .font(FontId::proportional(13.0))
+                        .hint_text(
+                            RichText::new("每行一项，也支持逗号分隔粘贴")
+                                .size(12.5)
+                                .color(c_muted()),
+                        ),
+                );
+                ui.add_space(10.0);
+                let count = split_list(&modal.buffer).len();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("将保存 {} 项（自动去重并忽略空行）", count))
+                            .size(11.5)
+                            .color(c_muted()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("保存")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(7, 15, 29)),
+                                )
+                                .fill(c_accent())
+                                .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("取消").size(12.5).color(c_muted()))
+                                    .fill(c_card2())
+                                    .stroke(Stroke::new(1.0_f32, c_border()))
+                                    .rounding(Rounding::same(8.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if save {
+            let items = split_list(&modal.buffer);
+            let joined = items.join(", ");
+            match modal.field {
+                ListField::Blacklist => self.blacklist_text = joined,
+                ListField::WatchDirs => self.dirs_text = joined,
+                ListField::WatchExts => self.exts_text = joined,
+            }
+            self.list_modal = None;
+            self.show_toast(
+                format!("已更新 {} 共 {} 项，记得点击保存并应用", modal.field.title(), items.len()),
+                false,
+            );
+        } else if cancel {
+            self.list_modal = None;
+        } else {
+            self.list_modal = Some(modal);
+        }
+    }
+
+    fn tab_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("防护设置").size(20.0).strong());
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("填写即生效；保存后写入配置文件")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(10.0);
+        card(ui, "核心防护", |ui| {
+            ui.checkbox(
+                &mut self.settings_draft.shield_enabled,
+                "启用实时防护（关闭后仅预警，不自动处置）",
+            );
+            let shield = self.settings_draft.shield_enabled;
+            ui.add_enabled_ui(shield, |ui| {
+                ui.checkbox(
+                    &mut self.settings_draft.auto_kill,
+                    "严重告警自动结束进程（执行前校验进程镜像与系统关键进程）",
+                );
+                ui.checkbox(
+                    &mut self.settings_draft.auto_block_ip,
+                    "严重告警自动封禁 C2 出站 IP（需管理员 / root 权限）",
+                );
+                ui.checkbox(
+                    &mut self.settings_draft.auto_forensics,
+                    "严重告警自动采集现场与进程内存（在自动处置前转储，保存到数据目录 forensics/）",
+                );
+            });
+            ui.label(
+                RichText::new("自动处置仅作用于严重级别告警；高危告警需在告警中心人工确认")
+                    .size(11.0)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            ui.checkbox(
+                &mut self.settings_draft.demo,
+                "演示模式（仅展示模拟数据，不执行真实处置、不写审计）",
+            );
+        });
+        ui.add_space(10.0);
+        let mut theme_toast: Option<String> = None;
+        card(ui, "外观主题色", |ui| {
+            ui.label(
+                RichText::new("点击主题卡片即时切换配色；点击「保存并应用」写入配置持久化，顶栏也提供快捷切换")
+                    .size(11.0)
+                    .color(c_muted()),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                let current = theme::ThemeKind::from_id(&self.settings_draft.theme);
+                for kind in theme::ThemeKind::ALL {
+                    let pal = kind.palette();
+                    let selected = current == kind;
+                    let frame = egui::Frame::none()
+                        .fill(pal.card)
+                        .stroke(Stroke::new(
+                            if selected { 1.8_f32 } else { 1.0_f32 },
+                            if selected { pal.accent } else { pal.border },
+                        ))
+                        .rounding(Rounding::same(9.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0));
+                    let resp = frame
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for col in [pal.accent, pal.green, pal.red] {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(11.0, 11.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(r.center(), 4.0, col);
+                                }
+                                ui.label(RichText::new(kind.label()).size(11.5).color(pal.text));
+                                if selected {
+                                    ui.label(RichText::new("当前").size(10.0).color(pal.accent));
+                                }
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.hovered() {
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() && !selected {
+                        theme::set_kind(kind);
+                        apply_theme(ui.ctx());
+                        self.settings_draft.theme = kind.id().to_string();
+                        theme_toast = Some(format!("已切换主题：{}（保存配置后持久化）", kind.label()));
+                    }
+                }
+            });
+        });
+        if let Some(msg) = theme_toast {
+            self.show_toast(msg, false);
+        }
+        ui.add_space(10.0);
+        let mut notify_toast: Option<(String, bool)> = None;
+        card(ui, "告警通知推送（钉钉 / 企业微信）", |ui| {
+            ui.checkbox(
+                &mut self.settings_draft.notify_enabled,
+                "启用高危/严重告警推送（新告警产生时异步发送，演示/体检模式不发送）",
+            );
+            ui.add_space(2.0);
+            ui.checkbox(
+                &mut self.settings_draft.notify_intel_sync,
+                "威胁情报同步发现新增 IOC 时推送摘要（情报命中仍会即时生成严重告警并推送）",
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("钉钉机器人 Webhook（需在机器人安全设置里添加关键词 RansomGuard）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            text_input(
+                ui,
+                &mut self.settings_draft.dingtalk_webhook,
+                "https://oapi.dingtalk.com/robot/send?access_token=...",
+                f32::INFINITY,
+            );
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("企业微信群机器人 Webhook")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            text_input(
+                ui,
+                &mut self.settings_draft.wecom_webhook,
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
+                f32::INFINITY,
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("测试钉钉").clicked() {
+                    match notify::send_test(&self.settings_draft, "dingtalk") {
+                        Ok(m) => notify_toast = Some((m, false)),
+                        Err(e) => notify_toast = Some((format!("钉钉测试失败: {e}"), true)),
+                    }
+                }
+                if ui.button("测试企业微信").clicked() {
+                    match notify::send_test(&self.settings_draft, "wecom") {
+                        Ok(m) => notify_toast = Some((m, false)),
+                        Err(e) => notify_toast = Some((format!("企业微信测试失败: {e}"), true)),
+                    }
+                }
+                ui.label(
+                    RichText::new("测试按钮直接读取当前输入框内容")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if self.notify_preview_open {
+                                "收起模板预览"
+                            } else {
+                                "预览模板"
+                            })
+                            .size(11.5),
+                        )
+                        .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("按当前消息模板与示例告警渲染，仅本地预览不发送网络请求")
+                    .clicked()
+                {
+                    self.notify_preview_open = !self.notify_preview_open;
+                }
+                ui.label(
+                    RichText::new("机器人消息模板预览（仅本地渲染，不发送）")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            });
+            if self.notify_preview_open {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ding_sel = self.notify_preview_channel == NotifyPreviewChannel::DingTalk;
+                    if ui
+                        .selectable_label(
+                            ding_sel,
+                            RichText::new("钉钉机器人").size(11.5).strong(),
+                        )
+                        .clicked()
+                    {
+                        self.notify_preview_channel = NotifyPreviewChannel::DingTalk;
+                    }
+                    let wecom_sel = self.notify_preview_channel == NotifyPreviewChannel::WeCom;
+                    if ui
+                        .selectable_label(
+                            wecom_sel,
+                            RichText::new("企业微信群机器人").size(11.5).strong(),
+                        )
+                        .clicked()
+                    {
+                        self.notify_preview_channel = NotifyPreviewChannel::WeCom;
+                    }
+                    ui.label(
+                        RichText::new("示例告警：严重 / 文件 / T1486")
+                            .size(11.0)
+                            .color(c_muted()),
+                    );
+                });
+                let alert = notify::preview_alert();
+                let (channel_name, markdown) = match self.notify_preview_channel {
+                    NotifyPreviewChannel::DingTalk => {
+                        ("钉钉 Markdown 消息", notify::render_dingtalk(&alert))
+                    }
+                    NotifyPreviewChannel::WeCom => {
+                        ("企业微信 Markdown 消息", notify::render_wecom(&alert))
+                    }
+                };
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("消息预览 · {channel_name}"))
+                        .size(11.5)
+                        .strong()
+                        .color(c_muted()),
+                );
+                ui.add_space(4.0);
+                egui::Frame::none()
+                    .fill(c_panel())
+                    .rounding(Rounding::same(10.0))
+                    .stroke(Stroke::new(1.0_f32, c_border()))
+                    .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_width(w);
+                            notify_markdown_preview(ui, &markdown);
+                        });
+                    });
+            }
+        });
+        if let Some((msg, err)) = notify_toast {
+            self.show_toast(msg, err);
+        }
+        ui.add_space(10.0);
+        let machine_code = license::current_machine_code();
+        let license_result = if self.settings_draft.license_code.trim().is_empty() {
+            None
+        } else {
+            Some(license::verify_code(&self.settings_draft.license_code))
+        };
+        let license_ok = matches!(license_result, Some(Ok(_)));
+        let demo_mode = self.shared.lock().unwrap().settings.demo;
+        let installed_path = selfprotect::is_installed_location();
+        let mut prot_toast: Option<(String, bool)> = None;
+        card(ui, "自我防护与授权激活", |ui| {
+            let mut want = self.settings_draft.self_protect;
+            if ui
+                .checkbox(
+                    &mut want,
+                    "启用自我防护（禁止其它应用删除 / 卸载 / 篡改程序与自启配置）",
+                )
+                .changed()
+            {
+                if want {
+                    self.settings_draft.self_protect = true;
+                    prot_toast = Some(("已启用自我防护，保存配置后生效".into(), false));
+                } else if license_ok {
+                    self.settings_draft.self_protect = false;
+                    match selfprotect::remove_protection() {
+                        Ok(_) => {
+                            prot_toast =
+                                Some(("已关闭自我防护并解除文件保护，保存配置后生效".into(), false))
+                        }
+                        Err(e) => {
+                            prot_toast = Some((format!("已关闭开关，但解除文件保护失败: {e}"), true))
+                        }
+                    }
+                } else if !installed_path && !demo_mode {
+                    self.settings_draft.self_protect = false;
+                    prot_toast = Some(("当前为开发路径，已直接关闭自我防护".into(), false));
+                } else {
+                    prot_toast = Some(("关闭自我防护需要先激活本机有效授权码".into(), true));
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("当前状态").size(11.5).color(c_muted()));
+                let st = selfprotect::status_text(self.settings_draft.self_protect, demo_mode);
+                let color = if self.settings_draft.self_protect {
+                    c_green()
+                } else {
+                    c_muted()
+                };
+                ui.label(RichText::new(st).size(11.5).color(color));
+            });
+            ui.label(
+                RichText::new(
+                    "macOS 对程序包与 LaunchDaemon 使用不可变标记，Windows 对安装目录添加拒绝删除 ACL；另有 watchdog / 计划任务自动恢复，关闭自我防护与卸载脚本均需授权码",
+                )
+                .size(11.0)
+                .color(c_muted()),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("本机机器码").size(11.5).color(c_muted()));
+                ui.label(RichText::new(&machine_code).monospace().size(12.5).color(c_text()));
+                if ui.button("复制机器码").clicked() {
+                    ui.output_mut(|o| o.copied_text = machine_code.clone());
+                    prot_toast = Some((format!("已复制机器码：{machine_code}"), false));
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("授权状态").size(11.5).color(c_muted()));
+            match &license_result {
+                None => {
+                    ui.label(
+                        RichText::new(
+                            "未激活（基础防护功能可直接使用；激活后可管理授权与关闭自我防护）",
+                        )
+                        .size(11.5)
+                        .color(c_muted()),
+                    );
+                }
+                Some(Ok(info)) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} · {}",
+                            info.kind_label(),
+                            info.edition_label(),
+                            info.expires_label()
+                        ))
+                        .size(12.0)
+                        .color(c_green()),
+                    );
+                    let mut extra = Vec::new();
+                    if !info.holder.is_empty() {
+                        extra.push(format!("持有人 {}", info.holder));
+                    }
+                    if !info.serial.is_empty() {
+                        extra.push(format!("编号 {}", info.serial));
+                    }
+                    extra.push(format!("绑定机器 {}", info.machine));
+                    ui.label(RichText::new(extra.join(" · ")).size(11.0).color(c_muted()));
+                }
+                Some(Err(e)) => {
+                    ui.label(
+                        RichText::new(format!("授权无效：{e}"))
+                            .size(11.5)
+                            .color(c_red()),
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("授权码（RG1.xxx.xxx，离线 Ed25519 签名，绑定机器码与有效期）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.settings_draft.license_code)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .margin(egui::Margin::symmetric(12.0, 10.0))
+                    .font(FontId::monospace(12.5))
+                    .hint_text(
+                        RichText::new("粘贴授权码 RG1.xxx.xxx").size(12.5).color(c_muted()),
+                    ),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("校验并激活").clicked() {
+                    let code = self.settings_draft.license_code.trim().to_string();
+                    if code.is_empty() {
+                        prot_toast = Some(("请先粘贴授权码".into(), true));
+                    } else {
+                        match license::verify_code(&code) {
+                            Ok(info) => {
+                                self.settings_draft.license_code = code;
+                                prot_toast = Some((
+                                    format!(
+                                        "授权校验通过：{} · {}，保存配置后生效",
+                                        info.kind_label(),
+                                        info.expires_label()
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                prot_toast = Some((format!("授权校验失败：{e}"), true));
+                            }
+                        }
+                    }
+                }
+                if ui.button("清除授权").clicked() {
+                    self.settings_draft.license_code.clear();
+                    prot_toast = Some(("已清除授权码，保存配置后生效".into(), false));
+                }
+                ui.label(
+                    RichText::new("卸载 / 关闭自我防护均校验本机有效授权码")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "签发授权码：ransom-guard --gen-license --machine <机器码> --kind license|uninstall --days 365（私钥由 --license-keygen 生成并妥善保管）",
+                )
+                .size(11.0)
+                .color(c_muted()),
+            );
+        });
+        if let Some((msg, err)) = prot_toast {
+            self.show_toast(msg, err);
+        }
+        ui.add_space(10.0);
+        let (intel_status, intel_sources, esf_status) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.intel_status.clone(),
+                s.intel.sources.clone(),
+                s.esf_stats.summary(),
+            )
+        };
+        let shared_handle = self.shared.clone();
+        let mut intel_toast: Option<(String, bool)> = None;
+        card(ui, "云端威胁情报、内存扫描与文件驱动拦截", |ui| {
+            ui.checkbox(
+                &mut self.settings_draft.intel_enabled,
+                "启用云端威胁情报（多源 IOC 匹配 + VirusTotal / AbuseIPDB 在线信誉查询）",
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("内置情报源（勾选后按间隔自动同步；命中情报会生成严重告警并触发钉钉 / 企业微信通知）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            ui.columns(2, |cols| {
+                cols[0].checkbox(
+                    &mut self.settings_draft.intel_source_malwarebazaar,
+                    "MalwareBazaar（样本哈希）",
+                );
+                cols[0].checkbox(
+                    &mut self.settings_draft.intel_source_threatfox,
+                    "ThreatFox（C2 / 载荷 IOC）",
+                );
+                cols[0].checkbox(
+                    &mut self.settings_draft.intel_source_urlhaus,
+                    "URLhaus（恶意 URL）",
+                );
+                cols[1].checkbox(
+                    &mut self.settings_draft.intel_source_tweetfeed,
+                    "TweetFeed（X/Twitter 实时 IOC）",
+                );
+                cols[1].checkbox(
+                    &mut self.settings_draft.intel_source_threatfeeds,
+                    "ThreatFeeds.io（免费源聚合）",
+                );
+            });
+            field_hint(
+                ui,
+                "MalwareBazaar / ThreatFox / URLhaus 需 abuse.ch Auth-Key（在 https://auth.abuse.ch/ 免费申请，三源共用）",
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("abuse.ch Auth-Key（粘贴后保存配置，未填写时自动跳过三个 abuse.ch 源）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            text_input(
+                ui,
+                &mut self.settings_draft.abusech_auth_key,
+                "粘贴 abuse.ch Auth-Key",
+                f32::INFINITY,
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("情报自动刷新间隔（小时，1–72）")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.settings_draft.intel_refresh_hours)
+                        .clamp_range(1..=72)
+                        .speed(1.0),
+                );
+                ui.label(
+                    RichText::new("保存配置后后台自动按新间隔同步")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("自定义 IOC 订阅源（可选；HTTP(S) URL、file:// 或本地绝对路径；JSON / CSV / 纯文本）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            text_input(
+                ui,
+                &mut self.settings_draft.intel_feed_url,
+                "https://example.com/iocs.json 或 /path/to/iocs.txt",
+                f32::INFINITY,
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("VirusTotal API Key（可选，用于 IP / 文件哈希信誉查询）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            text_input(
+                ui,
+                &mut self.settings_draft.virustotal_api_key,
+                "VirusTotal API Key",
+                f32::INFINITY,
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("AbuseIPDB API Key（可选，用于 IP 信誉查询）")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(2.0);
+            text_input(
+                ui,
+                &mut self.settings_draft.abuseipdb_api_key,
+                "AbuseIPDB API Key",
+                f32::INFINITY,
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("情报状态：{intel_status}"))
+                    .size(11.0)
+                    .color(c_muted()),
+            );
+            if !intel_sources.is_empty() {
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for src in intel_sources.iter().take(8) {
+                        let col = match src.status.as_str() {
+                            "成功" => c_green(),
+                            "跳过" => c_yellow(),
+                            _ => c_red(),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} · {}", src.name, src.status))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(col),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} IOC · {}",
+                                        src.count, src.detail
+                                    ))
+                                    .size(11.0)
+                                    .color(c_muted()),
+                                )
+                                .truncate(true),
+                            );
+                        });
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("同步威胁情报").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("按当前输入框配置同步全部已启用情报源并写入数据目录 intel.json")
+                    .clicked()
+                {
+                    let shared = shared_handle.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = intel::sync_and_report(&shared) {
+                            if let Ok(mut s) = shared.lock() {
+                                s.log(format!("威胁情报同步失败: {e}"));
+                            }
+                        }
+                    });
+                    intel_toast = Some(("已开始同步威胁情报，结果见响应记录".into(), false));
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("扫描取证转储").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("扫描数据目录 forensics/ 下的 .dmp / .txt / .raw / .bin 转储")
+                    .clicked()
+                {
+                    let shared = shared_handle.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = memscan::scan_forensics_dir(&shared, None) {
+                            if let Ok(mut s) = shared.lock() {
+                                s.log(format!("转储扫描失败: {e}"));
+                            }
+                        }
+                    });
+                    intel_toast = Some(("已开始扫描取证转储".into(), false));
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("扫描危险进程内存").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("立即扫描当前被标记为危险的进程内存（Windows / macOS 尽力而为）")
+                    .clicked()
+                {
+                    match memscan::scan_danger_now(&shared_handle) {
+                        Ok(m) => intel_toast = Some((m, false)),
+                        Err(e) => intel_toast = Some((e, true)),
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut self.settings_draft.memscan_enabled,
+                "启用内存扫描（危险进程实时内存扫描 + 取证转储自动扫描）",
+            );
+            ui.checkbox(
+                &mut self.settings_draft.file_guard_enabled,
+                "启用 ESF AUTH 文件驱动拦截（诱饵与勒索后缀写入/改名/删除返回 deny）",
+            );
+            ui.checkbox(
+                &mut self.settings_draft.exec_guard_enabled,
+                "启用 ESF AUTH_EXEC 执行拦截（按代码签名策略返回 allow / deny）",
+            );
+            ui.label(
+                RichText::new(format!("ESF 事件流：{esf_status}"))
+                    .size(11.0)
+                    .color(c_muted()),
+            );
+            field_hint(
+                ui,
+                "原生 ESF 需 Apple 特批 entitlement；通过 --esf-feed 接入外部已授权客户端后，AUTH 决策经 --esf-response 返回并由内核强制执行",
+            );
+        });
+        if let Some((msg, err)) = intel_toast {
+            self.show_toast(msg, err);
+        }
+        ui.add_space(10.0);
+        let mut open_modal: Option<ListModal> = None;
+        if let Some(t) = settings_list_card(
+            ui,
+            "C2 黑名单 IP",
+            "多个 IP 可用逗号或换行分隔；非法地址保存时会自动移除",
+            "输入 IP 后回车或点击添加",
+            c_blue(),
+            &mut self.blacklist_text,
+            &mut self.blacklist_add,
+            &mut open_modal,
+            ListField::Blacklist,
+        ) {
+            self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
+        }
+        ui.add_space(10.0);
+        let dirs_hint = if cfg!(windows) {
+            r"C:\ 或 D:\ 等目录"
+        } else {
+            "/Users/you/Documents 等目录"
+        };
+        if let Some(t) = settings_list_card(
+            ui,
+            "文件监控目录",
+            "修改后需重启程序生效；支持粘贴逗号分隔的多个目录",
+            dirs_hint,
+            c_accent(),
+            &mut self.dirs_text,
+            &mut self.dirs_add,
+            &mut open_modal,
+            ListField::WatchDirs,
+        ) {
+            self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
+        }
+        ui.add_space(10.0);
+        if let Some(t) = settings_list_card(
+            ui,
+            "勒索后缀与突发检测",
+            "修改后需重启程序生效；支持粘贴逗号分隔的多个后缀",
+            ".locked 或 .encrypted 等后缀",
+            c_red(),
+            &mut self.exts_text,
+            &mut self.exts_add,
+            &mut open_modal,
+            ListField::WatchExts,
+        ) {
+            self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
+        }
+        if let Some(m) = open_modal {
+            self.list_modal = Some(m);
+        }
+        ui.add_space(10.0);
+        card(ui, "突发检测与封禁策略", |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.settings_draft.burst_threshold, 5..=300)
+                    .text("10 秒内文件事件突发阈值"),
+            );
+            field_hint(ui, "阈值越小越敏感，修改后需重启程序生效");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("出站 IP 封禁 TTL（秒，60–86400，到期自动解除）")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.settings_draft.block_ttl_secs)
+                        .clamp_range(60..=86400)
+                        .speed(60.0),
+                );
+            });
+        });
+        ui.add_space(10.0);
+        let (sqlite_now, sqlite_path) = {
+            let g = self.shared.lock().unwrap();
+            (g.sqlite_status.clone(), crate::core::store::events_db_path())
+        };
+        let mut store_toast: Option<(String, bool)> = None;
+        card(ui, "事件存储（SQLite）", |ui| {
+            ui.checkbox(
+                &mut self.settings_draft.sqlite_enabled,
+                "启用 SQLite 事件存储（告警与自动处置结果写入 events.db，重启后恢复最近告警）",
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("当前状态").size(11.5).color(c_muted()));
+                let col = if sqlite_now.starts_with("已启用") {
+                    c_green()
+                } else if sqlite_now.contains("失败") || sqlite_now.contains("不可用") {
+                    c_red()
+                } else {
+                    c_muted()
+                };
+                ui.label(RichText::new(&sqlite_now).size(11.5).color(col));
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("数据库文件").size(11.5).color(c_muted()));
+                let path_text = sqlite_path.display().to_string();
+                if copyable_label(ui, &path_text, &path_text, 11.5, c_text()) {
+                    store_toast = Some((format!("已复制数据库路径：{path_text}"), false));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("事件保留天数（1–365，启动与手动清理时删除过期告警）")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.settings_draft.event_retention_days)
+                        .clamp_range(1..=365)
+                        .speed(1.0),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("立即清理过期事件").size(11.5))
+                            .rounding(Rounding::same(7.0)),
+                    )
+                    .clicked()
+                {
+                    let res = self.shared.lock().unwrap().prune_event_store();
+                    match res {
+                        Ok((removed, count)) => {
+                            store_toast = Some((
+                                format!("已清理 {removed} 条过期事件，当前保留 {count} 条告警"),
+                                false,
+                            ))
+                        }
+                        Err(e) => store_toast = Some((format!("清理失败：{e}"), true)),
+                    }
+                }
+                ui.label(
+                    RichText::new("启用/关闭数据库需重启程序生效；保存配置后按新保留天数在下次启动清理")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            });
+        });
+        if let Some((msg, err)) = store_toast {
+            self.show_toast(msg, err);
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("保存并应用").size(13.0).strong())
+                        .fill(c_accent())
+                        .rounding(Rounding::same(8.0)),
+                )
+                .on_hover_text("写入本地配置文件；监控目录、后缀、突发阈值与 SQLite 开关需重启后生效")
+                .clicked()
+            {
+                let mut clean = self.settings_draft.clone();
+                let warnings = sanitize_settings(&mut clean);
+                match save_settings(&clean) {
+                    Ok(()) => {
+                        self.settings_draft = clean.clone();
+                        self.blacklist_text = clean.blacklist.join(", ");
+                        self.dirs_text = clean.watch_dirs.join(", ");
+                        self.exts_text = clean.watch_exts.join(", ");
+                        theme::set_kind(theme::ThemeKind::from_id(&clean.theme));
+                        apply_theme(ui.ctx());
+                        self.shared.lock().unwrap().settings = clean;
+                        let msg = format!(
+                            "配置已保存 → {}{}",
+                            config_path().display(),
+                            if warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!("（{}）", warnings.join("；"))
+                            }
+                        );
+                        self.shared.lock().unwrap().log(msg.clone());
+                        self.show_toast(msg, false);
+                    }
+                    Err(e) => {
+                        let msg = format!("保存配置失败：{e}");
+                        self.shared.lock().unwrap().log(msg.clone());
+                        self.show_toast(msg, true);
+                    }
+                }
+            }
+        });
+        ui.add_space(12.0);
+        let mut copied_item: Option<String> = None;
+        card(ui, "运行信息", |ui| {
+            let rows = [
+                ("当前版本", format!("v{}", env!("CARGO_PKG_VERSION"))),
+                ("运行平台", platform_label().to_string()),
+                ("运行状态", "运行中".to_string()),
+                ("开发者", "kamalyes · mryu168@163.com".to_string()),
+                ("配置文件", config_path().display().to_string()),
+                ("审计日志", audit_path().display().to_string()),
+            ];
+            for (k, v) in rows {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).size(12.0).strong().color(c_muted()));
+                    if k == "运行状态" {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.0, c_green());
+                    }
+                    if (k == "配置文件" || k == "审计日志")
+                        && copyable_label(ui, &v, &v, 12.0, c_text())
+                    {
+                        copied_item = Some(v.clone());
+                    } else if k != "配置文件" && k != "审计日志" {
+                        ui.label(RichText::new(&v).size(12.0).color(c_text()));
+                    }
+                });
+                ui.add_space(2.0);
+            }
+        });
+        if let Some(t) = copied_item {
+            self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
+        }
+        self.draw_list_modal(ui.ctx());
+
+        self.settings_draft.blacklist = split_list(&self.blacklist_text);
+        self.settings_draft.watch_dirs = split_list(&self.dirs_text);
+        self.settings_draft.watch_exts = split_list(&self.exts_text);
+    }
+}
+
+/// 界面定时重绘间隔：Windows 使用 Mesa 软件 OpenGL，降低频率以节省 CPU；macOS 保持流畅
+#[cfg(target_os = "windows")]
+const UI_REPAINT_MS: u64 = 1000;
+#[cfg(not(target_os = "windows"))]
+const UI_REPAINT_MS: u64 = 250;
+
+impl eframe::App for RansomGuardApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 支持 ⌘Q / Ctrl+Q 退出，避免 macOS 上缺少退出入口
+        let quit_shortcut = ctx.input(|i| {
+            i.key_pressed(egui::Key::Q)
+                && (i.modifiers.command || i.modifiers.mac_cmd || i.modifiers.ctrl)
+        });
+        if quit_shortcut {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.doc_shots.is_some() {
+            self.doc_shots_step(ctx);
+        }
+        let _ = self.draw_with_scroll_metrics(ctx);
+    }
+}
+
+fn save_color_image_png(
+    path: &std::path::Path,
+    image: &egui::ColorImage,
+) -> Result<(), String> {
+    let [w, h] = image.size;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for px in &image.pixels {
+        rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+    }
+    writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+struct BigNode {
+    title: String,
+    sub: String,
+    color: Color32,
+    tab: Tab,
+    rect: egui::Rect,
+}
+
+impl RansomGuardApp {
+    /// 实时大屏：全窗口展示事件吞吐、防护管线拓扑、风险热力与实时事件
+    fn draw_big_screen(
+        &mut self,
+        ctx: &egui::Context,
+        d: &Data,
+    ) -> (egui::Id, egui::Vec2, egui::Rect, f32) {
+        ctx.request_repaint_after(Duration::from_millis(90));
+        let t = ctx.input(|i| i.time) as f32;
+        let mut jump: Option<Tab> = None;
+        let mut exit = false;
+        let mut pet_click = false;
+        let mut egg_clear = false;
+        let crit_unacked = d
+            .alerts
+            .iter()
+            .filter(|a| !a.acknowledged && a.severity == Severity::Critical)
+            .count();
+        let danger = crit_unacked > 0 && self.settings_draft.shield_enabled;
+        let egg_active = self
+            .big_pet_egg_until
+            .is_some_and(|until| Instant::now() < until);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(c_bg()))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let p = ui.painter_at(rect);
+                draw_big_bg(&p, rect, t);
+
+                let pad = 16.0;
+                let head = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + pad, rect.top() + 10.0),
+                    egui::pos2(rect.right() - pad, rect.top() + 58.0),
+                );
+                let badge = egui::Rect::from_min_size(
+                    egui::pos2(head.left(), head.top() + 9.0),
+                    egui::vec2(30.0, 30.0),
+                );
+                p.rect_filled(badge, Rounding::same(9.0), c_accent());
+                p.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    "RG",
+                    FontId::proportional(12.5),
+                    Color32::from_rgb(7, 15, 29),
+                );
+                p.text(
+                    egui::pos2(head.left() + 40.0, head.top() + 13.0),
+                    Align2::LEFT_CENTER,
+                    "实时大屏",
+                    FontId::proportional(18.0),
+                    c_text(),
+                );
+                let live = ((t * 3.2).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                let lc = egui::pos2(head.left() + 132.0, head.top() + 13.0);
+                p.circle_filled(lc, 3.6, c_green());
+                p.circle_stroke(
+                    lc,
+                    4.0 + live * 5.0,
+                    Stroke::new(1.0_f32, with_alpha(c_green(), (140.0 * (1.0 - live)) as u8)),
+                );
+                p.text(
+                    egui::pos2(lc.x + 9.0, lc.y),
+                    Align2::LEFT_CENTER,
+                    "实时",
+                    FontId::proportional(11.0),
+                    c_green(),
+                );
+                p.text(
+                    egui::pos2(head.left() + 40.0, head.top() + 35.0),
+                    Align2::LEFT_CENTER,
+                    "RansomGuard EDR · 事件吞吐 / 关联流水线 / 风险热力 / 实时事件",
+                    FontId::proportional(10.5),
+                    c_muted(),
+                );
+
+                let exit_rect = egui::Rect::from_min_size(
+                    egui::pos2(head.right() - 92.0, head.top() + 7.0),
+                    egui::vec2(92.0, 28.0),
+                );
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                p.text(
+                    egui::pos2(exit_rect.left() - 14.0, head.top() + 21.0),
+                    Align2::RIGHT_CENTER,
+                    format!("快照 {now}  ·  统计窗口 10 秒"),
+                    FontId::proportional(11.0),
+                    c_muted(),
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(rect.left() + pad, head.bottom() + 2.0),
+                        egui::pos2(rect.right() - pad, head.bottom() + 2.0),
+                    ],
+                    Stroke::new(1.0_f32, c_border()),
+                );
+                if ui
+                    .put(
+                        exit_rect,
+                        egui::Button::new(RichText::new("退出大屏").size(11.5).color(c_text()))
+                            .fill(c_card2())
+                            .stroke(Stroke::new(1.0_f32, c_border()))
+                            .rounding(Rounding::same(8.0)),
+                    )
+                    .on_hover_text("退出大屏并恢复窗口模式（Esc）")
+                    .clicked()
+                {
+                    exit = true;
+                }
+
+                // 小守卫彩蛋：常驻顶栏，点击触发暴走动画
+                let pet_mood = if crit_unacked > 0 {
+                    PetMood::Rage
+                } else if d.unacked > 0 {
+                    PetMood::Worried
+                } else if d.risk > 0 {
+                    PetMood::Watch
+                } else {
+                    PetMood::Happy
+                };
+                let pet_x = (head.left() + 462.0).min(exit_rect.left() - 250.0);
+                if pet_x > head.left() + 330.0 {
+                    let pet_rect = egui::Rect::from_min_size(
+                        egui::pos2(pet_x, head.top() + 1.0),
+                        egui::vec2(44.0, 50.0),
+                    );
+                    paint_pet(&p, pet_rect, pet_mood, t);
+                    let pet_r = ui
+                        .interact(
+                            pet_rect.expand(4.0),
+                            ui.make_persistent_id("big_pet_egg"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("小守卫彩蛋：点我试试");
+                    if pet_r.hovered() {
+                        p.rect_stroke(
+                            pet_rect.expand(4.0),
+                            Rounding::same(10.0),
+                            Stroke::new(1.0_f32, with_alpha(pet_mood.color(), 180)),
+                        );
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                    }
+                    if pet_r.clicked() {
+                        pet_click = true;
+                    }
+                }
+
+                // 红色预警横幅：存在未处理的严重告警时展示
+                let alert_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + pad, head.bottom() + 10.0),
+                    egui::pos2(rect.right() - pad, head.bottom() + 46.0),
+                );
+                if danger {
+                    let pulse = ((t * 4.5).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                    p.rect_filled(
+                        alert_rect,
+                        Rounding::same(10.0),
+                        Color32::from_rgba_unmultiplied(120, 18, 26, (150.0 + pulse * 60.0) as u8),
+                    );
+                    p.rect_stroke(
+                        alert_rect,
+                        Rounding::same(10.0),
+                        Stroke::new(
+                            1.2_f32,
+                            with_alpha(c_red(), (170.0 + pulse * 80.0) as u8),
+                        ),
+                    );
+                    let dot = egui::pos2(alert_rect.left() + 22.0, alert_rect.center().y);
+                    p.circle_filled(dot, 4.5, with_alpha(c_red(), (150.0 + pulse * 100.0) as u8));
+                    p.circle_stroke(
+                        dot,
+                        4.5 + pulse * 5.0,
+                        Stroke::new(1.0_f32, with_alpha(c_red(), (140.0 * (1.0 - pulse)) as u8)),
+                    );
+                    p.text(
+                        egui::pos2(alert_rect.left() + 38.0, alert_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!(
+                            "红色预警 · 检测到 {crit_unacked} 条严重威胁，自动取证与处置已触发"
+                        ),
+                        FontId::proportional(12.5),
+                        Color32::from_rgb(255, 235, 235),
+                    );
+                    p.text(
+                        egui::pos2(alert_rect.right() - 16.0, alert_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        "前往告警中心 →",
+                        FontId::proportional(11.5),
+                        c_red(),
+                    );
+                    let click = ui.interact(
+                        alert_rect,
+                        ui.make_persistent_id("big_alert_banner"),
+                        egui::Sense::click(),
+                    );
+                    if click.hovered() {
+                        p.rect_stroke(
+                            alert_rect,
+                            Rounding::same(10.0),
+                            Stroke::new(1.4_f32, c_red()),
+                        );
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                    }
+                    if click.clicked() {
+                        jump = Some(Tab::Alerts);
+                    }
+                }
+
+                let body_top = if danger {
+                    alert_rect.bottom() + 10.0
+                } else {
+                    head.bottom() + 14.0
+                };
+                let body = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + pad, body_top),
+                    egui::pos2(rect.right() - pad, rect.bottom() - pad),
+                );
+                let gap = 12.0;
+                let left_w = (body.width() * 0.21).clamp(200.0, 260.0);
+                let right_w = (body.width() * 0.23).clamp(220.0, 300.0);
+                let left = egui::Rect::from_min_size(body.min, egui::vec2(left_w, body.height()));
+                let center = egui::Rect::from_min_max(
+                    egui::pos2(left.right() + gap, body.top()),
+                    egui::pos2(body.right() - right_w - gap, body.bottom()),
+                );
+                let right = egui::Rect::from_min_max(
+                    egui::pos2(center.right() + gap, body.top()),
+                    body.max,
+                );
+
+                // 左侧：事件吞吐 / 防护管线 / 综合风险
+                let lh = (left.height() - gap * 2.0).max(120.0);
+                let h1 = lh * 0.34;
+                let h2 = lh * 0.36;
+                let h3 = lh - h1 - h2;
+                let p1 = egui::Rect::from_min_size(left.min, egui::vec2(left.width(), h1));
+                let p2 = egui::Rect::from_min_size(
+                    egui::pos2(left.left(), p1.bottom() + gap),
+                    egui::vec2(left.width(), h2),
+                );
+                let p3 = egui::Rect::from_min_size(
+                    egui::pos2(left.left(), p2.bottom() + gap),
+                    egui::vec2(left.width(), h3),
+                );
+                draw_big_panel(&p, p1, "事件吞吐");
+                draw_big_panel(&p, p2, "防护管线");
+                draw_big_panel(&p, p3, "综合风险");
+
+                let i1 = big_inner(p1);
+                ui.allocate_ui_at_rect(i1, |ui| {
+                    ui.set_width(i1.width());
+                    ui.vertical(|ui| {
+                        let rate = d.file_rate as f32 / 10.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{rate:.1}"))
+                                    .size(30.0)
+                                    .strong()
+                                    .color(c_accent()),
+                            );
+                            ui.vertical(|ui| {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("事件/秒").size(10.5).color(c_muted()));
+                                ui.label(RichText::new("文件监控吞吐").size(10.5).color(c_muted()));
+                            });
+                        });
+                        ui.add_space(4.0);
+                        for (k, v, c) in [
+                            ("累计事件", d.file_total.to_string(), c_text()),
+                            (
+                                "勒索后缀命中",
+                                d.file_suspicious.to_string(),
+                                if d.file_suspicious > 0 { c_red() } else { c_text() },
+                            ),
+                            ("监控进程", d.procs.len().to_string(), c_text()),
+                            ("活跃连接", d.conns.len().to_string(), c_text()),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(k).size(11.0).color(c_muted()));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(v).size(11.5).strong().color(c));
+                                });
+                            });
+                        }
+                    });
+                });
+
+                let rules_count = crate::core::detect::registry::status().rules_count;
+                let i2 = big_inner(p2);
+                ui.allocate_ui_at_rect(i2, |ui| {
+                    ui.set_width(i2.width());
+                    let sev_hi = d
+                        .checks
+                        .iter()
+                        .filter(|c| matches!(c.severity, Severity::Critical | Severity::High))
+                        .count();
+                    let rows: Vec<(Color32, &str, String, Option<Tab>)> = vec![
+                        (
+                            if self.settings_draft.shield_enabled { c_green() } else { c_red() },
+                            "实时防护",
+                            if self.settings_draft.shield_enabled {
+                                "运行中".to_string()
+                            } else {
+                                "已暂停".to_string()
+                            },
+                            None,
+                        ),
+                        (
+                            if d.collect_error.is_empty() { c_green() } else { c_red() },
+                            "采集状态",
+                            if d.collect_error.is_empty() {
+                                if d.collect_warning.is_empty() {
+                                    "正常".to_string()
+                                } else {
+                                    "部分异常".to_string()
+                                }
+                            } else {
+                                "中断".to_string()
+                            },
+                            None,
+                        ),
+                        (c_blue(), "规则库", format!("{rules_count} 条"), None),
+                        (
+                            c_accent(),
+                            "蜜罐诱饵",
+                            format!("{} 个", d.canary_count),
+                            Some(Tab::Canaries),
+                        ),
+                        (
+                            if sev_hi > 0 { c_yellow() } else { c_green() },
+                            "安全自检",
+                            format!(
+                                "{} 项{}",
+                                d.checks.len(),
+                                if sev_hi > 0 {
+                                    format!(" · 异常 {sev_hi}")
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            Some(Tab::Checks),
+                        ),
+                        (
+                            if d.watcher_status.is_empty() { c_muted() } else { c_green() },
+                            "文件监控",
+                            if d.watcher_status.is_empty() {
+                                "未启动".to_string()
+                            } else {
+                                "监听中".to_string()
+                            },
+                            None,
+                        ),
+                    ];
+                    for (c, k, v, target) in rows {
+                        let row = ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::vec2(8.0, 8.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(r.center(), 3.5, c);
+                            ui.label(RichText::new(k).size(11.0).color(c_muted()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(v).size(11.0).strong().color(c_text()));
+                            });
+                        });
+                        if let Some(tab) = target {
+                            let r = row
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_text("点击跳转对应页面");
+                            if r.hovered() {
+                                ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                            }
+                            if r.clicked() {
+                                jump = Some(tab);
+                            }
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+
+                let i3 = big_inner(p3);
+                ui.allocate_ui_at_rect(i3, |ui| {
+                    ui.set_width(i3.width());
+                    draw_gauge(ui, d.risk);
+                });
+
+                // 中间：事件关联流水线拓扑
+                draw_big_panel(&p, center, "事件关联流水线");
+                p.text(
+                    egui::pos2(center.right() - 16.0, center.top() + 21.0),
+                    Align2::RIGHT_CENTER,
+                    "点击节点跳转对应页面",
+                    FontId::proportional(10.5),
+                    c_muted(),
+                );
+                let c_inner = egui::Rect::from_min_max(
+                    egui::pos2(center.left() + 16.0, center.top() + 40.0),
+                    egui::pos2(center.right() - 16.0, center.bottom() - 30.0),
+                );
+                // 点阵背景
+                let gstep = 26.0;
+                let mut gx = c_inner.left();
+                while gx < c_inner.right() {
+                    let mut gy = c_inner.top();
+                    while gy < c_inner.bottom() {
+                        p.circle_filled(
+                            egui::pos2(gx, gy),
+                            1.0,
+                            with_alpha(c_border(), 120),
+                        );
+                        gy += gstep;
+                    }
+                    gx += gstep;
+                }
+
+                let node_w = (c_inner.width() * 0.255).clamp(126.0, 190.0);
+                let node_h = 46.0_f32;
+                let lx = c_inner.left();
+                let mx = c_inner.center().x - node_w * 0.5;
+                let rx = c_inner.right() - node_w;
+                let place = |count: usize, x: f32| -> Vec<egui::Rect> {
+                    (0..count)
+                        .map(|i| {
+                            let slot = c_inner.height() / count as f32;
+                            let cy = c_inner.top() + slot * (i as f32 + 0.5);
+                            egui::Rect::from_min_size(
+                                egui::pos2(x, cy - node_h * 0.5),
+                                egui::vec2(node_w, node_h),
+                            )
+                        })
+                        .collect()
+                };
+                let src_rects = place(4, lx);
+                let mid_rects = place(3, mx);
+                let dst_rects = place(2, rx);
+                let chain_risk = d
+                    .flow_chains
+                    .iter()
+                    .any(|c| c.severity.weight() >= Severity::High.weight());
+                let sources = [
+                    ("进程监控", format!("{} 个进程", d.procs.len()), c_blue(), Tab::Process),
+                    ("网络连接", format!("{} 条活跃", d.conns.len()), c_yellow(), Tab::Network),
+                    (
+                        "蜜罐诱饵",
+                        format!("{} 个诱饵 · {} 文件事件", d.canary_count, d.file_total),
+                        c_accent(),
+                        Tab::Canaries,
+                    ),
+                    (
+                        "安全自检",
+                        format!("{} 项基线", d.checks.len()),
+                        if d.checks
+                            .iter()
+                            .any(|c| matches!(c.severity, Severity::Critical | Severity::High))
+                        {
+                            c_yellow()
+                        } else {
+                            c_green()
+                        },
+                        Tab::Checks,
+                    ),
+                ];
+                let mids = [
+                    ("规则引擎", format!("{rules_count} 条规则"), c_accent(), Tab::Flow),
+                    (
+                        "事件关联",
+                        format!("{} 条操作链", d.flow_chains.len()),
+                        if chain_risk { c_red() } else { c_blue() },
+                        Tab::Flow,
+                    ),
+                    (
+                        "自动响应",
+                        format!(
+                            "{} 条生效决策",
+                            d.decisions.iter().filter(|x| x.active).count()
+                        ),
+                        c_red(),
+                        Tab::Response,
+                    ),
+                ];
+                let dsts = [
+                    (
+                        "告警中心",
+                        format!("{} 条 · 待处理 {}", d.alerts.len(), d.unacked),
+                        if d.unacked > 0 { c_red() } else { c_green() },
+                        Tab::Alerts,
+                    ),
+                    (
+                        "取证与通知",
+                        "内存取证 + Webhook 推送".to_string(),
+                        c_blue(),
+                        Tab::Settings,
+                    ),
+                ];
+                let mut nodes: Vec<BigNode> = Vec::new();
+                for (i, (title, sub, color, tab)) in sources.iter().enumerate() {
+                    nodes.push(BigNode {
+                        title: title.to_string(),
+                        sub: sub.clone(),
+                        color: *color,
+                        tab: *tab,
+                        rect: src_rects[i],
+                    });
+                }
+                for (i, (title, sub, color, tab)) in mids.iter().enumerate() {
+                    nodes.push(BigNode {
+                        title: title.to_string(),
+                        sub: sub.clone(),
+                        color: *color,
+                        tab: *tab,
+                        rect: mid_rects[i],
+                    });
+                }
+                for (i, (title, sub, color, tab)) in dsts.iter().enumerate() {
+                    nodes.push(BigNode {
+                        title: title.to_string(),
+                        sub: sub.clone(),
+                        color: *color,
+                        tab: *tab,
+                        rect: dst_rects[i],
+                    });
+                }
+
+                // 连线与流动光点
+                let bez = |u: f32, a: egui::Pos2, b: egui::Pos2, c1: egui::Pos2, c2: egui::Pos2| {
+                    let v = 1.0 - u;
+                    let x = v * v * v * a.x
+                        + 3.0 * v * v * u * c1.x
+                        + 3.0 * v * u * u * c2.x
+                        + u * u * u * b.x;
+                    let y = v * v * v * a.y
+                        + 3.0 * v * v * u * c1.y
+                        + 3.0 * v * u * u * c2.y
+                        + u * u * u * b.y;
+                    egui::pos2(x, y)
+                };
+                let mut edges: Vec<(egui::Rect, egui::Rect, Color32)> = Vec::new();
+                for (si, mi) in [(0usize, 0usize), (1, 1), (2, 1), (3, 2)] {
+                    edges.push((src_rects[si], mid_rects[mi], mids[mi].2));
+                }
+                for (mi, di) in [(0usize, 0usize), (1, 0), (2, 0), (2, 1)] {
+                    edges.push((mid_rects[mi], dst_rects[di], dsts[di].2));
+                }
+                for (k, (from, to, col)) in edges.iter().enumerate() {
+                    let a = egui::pos2(from.right(), from.center().y);
+                    let b = egui::pos2(to.left(), to.center().y);
+                    let dx = (b.x - a.x).abs().max(30.0);
+                    let c1 = egui::pos2(a.x + dx * 0.5, a.y);
+                    let c2 = egui::pos2(b.x - dx * 0.5, b.y);
+                    let pts: Vec<egui::Pos2> = (0..=24)
+                        .map(|s| bez(s as f32 / 24.0, a, b, c1, c2))
+                        .collect();
+                    p.add(egui::Shape::line(
+                        pts,
+                        Stroke::new(1.2_f32, with_alpha(*col, 90)),
+                    ));
+                    let u = (t * 0.32 + k as f32 * 0.17).fract();
+                    let dot = bez(u, a, b, c1, c2);
+                    p.circle_filled(dot, 3.0, Color32::WHITE);
+                    p.circle_filled(dot, 1.6, *col);
+                    p.circle_filled(b, 2.4, with_alpha(*col, 200));
+                }
+
+                // 节点卡片与点击跳转
+                for node in &nodes {
+                    draw_big_node(&p, node.rect, &node.title, &node.sub, node.color, t);
+                    let resp = ui.interact(
+                        node.rect,
+                        ui.make_persistent_id(("big_node", node.title.as_str())),
+                        egui::Sense::click(),
+                    );
+                    if resp.hovered() {
+                        p.rect_stroke(
+                            node.rect,
+                            Rounding::same(10.0),
+                            Stroke::new(1.2_f32, with_alpha(node.color, 240)),
+                        );
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        jump = Some(node.tab);
+                    }
+                }
+                p.text(
+                    egui::pos2(center.center().x, center.bottom() - 15.0),
+                    Align2::CENTER_CENTER,
+                    "关联规则：同 PID 2 小时 · 父子进程树 1 小时 · 同源 IP 30 分钟 · 文件事件 60 秒",
+                    FontId::proportional(10.0),
+                    c_muted(),
+                );
+
+                // 右侧：风险热力 + 实时事件
+                let rh = (right.height() - gap).max(160.0);
+                let rh1 = rh * 0.45;
+                let rh2 = rh - rh1;
+                let p4 = egui::Rect::from_min_size(right.min, egui::vec2(right.width(), rh1));
+                let p5 = egui::Rect::from_min_size(
+                    egui::pos2(right.left(), p4.bottom() + gap),
+                    egui::vec2(right.width(), rh2),
+                );
+                draw_big_panel(&p, p4, "风险与扰动热力");
+                draw_big_panel(&p, p5, "实时事件");
+                p.text(
+                    egui::pos2(p4.right() - 16.0, p4.top() + 21.0),
+                    Align2::RIGHT_CENTER,
+                    format!("{} 个采样点", d.history.len()),
+                    FontId::proportional(10.5),
+                    c_muted(),
+                );
+
+                let heat = |v: u8| -> Color32 {
+                    if v >= 60 {
+                        c_red()
+                    } else if v >= 35 {
+                        c_accent()
+                    } else if v >= 15 {
+                        c_yellow()
+                    } else if v > 0 {
+                        Color32::from_rgb(45, 110, 100)
+                    } else {
+                        c_card2()
+                    }
+                };
+                let i4 = big_inner(p4);
+                let cols = 12usize;
+                let rows = 5usize;
+                let cgap = 4.0_f32;
+                let legend_h = 26.0_f32;
+                let cw = ((i4.width() - cgap * (cols as f32 - 1.0)) / cols as f32)
+                    .min(
+                        (i4.height() - legend_h - cgap * (rows as f32 - 1.0)) / rows as f32,
+                    )
+                    .max(6.0);
+                let start = egui::pos2(i4.left(), i4.top() + 2.0);
+                for idx in 0..(cols * rows) {
+                    let v = d.history.get(idx).copied().unwrap_or(0);
+                    let r = idx / cols;
+                    let c = idx % cols;
+                    let cr = egui::Rect::from_min_size(
+                        start
+                            + egui::vec2(
+                                c as f32 * (cw + cgap),
+                                r as f32 * (cw + cgap),
+                            ),
+                        egui::vec2(cw, cw),
+                    );
+                    p.rect_filled(cr, Rounding::same(3.0), heat(v));
+                    if v >= 60 {
+                        let a = ((t * 4.0).sin() * 0.5 + 0.5) * 120.0 + 70.0;
+                        p.rect_stroke(
+                            cr,
+                            Rounding::same(3.0),
+                            Stroke::new(1.0_f32, with_alpha(c_red(), a as u8)),
+                        );
+                    }
+                }
+                let ly = start.y + rows as f32 * (cw + cgap) + 6.0;
+                let mut lx = i4.left();
+                for (v, lab) in [(0u8, "安全"), (15u8, "注意"), (35u8, "危险"), (60u8, "紧急")] {
+                    p.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(lx, ly), egui::vec2(9.0, 9.0)),
+                        Rounding::same(2.0),
+                        heat(v),
+                    );
+                    p.text(
+                        egui::pos2(lx + 13.0, ly + 4.5),
+                        Align2::LEFT_CENTER,
+                        lab,
+                        FontId::proportional(9.5),
+                        c_muted(),
+                    );
+                    lx += 56.0;
+                }
+                let heat_resp = ui.interact(
+                    p4,
+                    ui.make_persistent_id("big_heat_panel"),
+                    egui::Sense::click(),
+                );
+                hover_hint(ui, &heat_resp, 14.0);
+                if heat_resp.clicked() {
+                    jump = Some(Tab::Flow);
+                }
+
+                let i5 = big_inner(p5);
+                ui.allocate_ui_at_rect(i5, |ui| {
+                    ui.set_width(i5.width());
+                    let max_rows = ((i5.height() / 22.0).floor() as usize).max(1);
+                    let mut shown = 0usize;
+                    for a in d.alerts.iter().take(max_rows) {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::vec2(8.0, 8.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter()
+                                .circle_filled(r.center(), 3.2, severity_color(a.severity));
+                            ui.label(RichText::new(a.time.as_str()).size(10.5).color(c_muted()));
+                            ui.label(
+                                RichText::new(fit_text_width(
+                                    &a.title,
+                                    (i5.width() - 96.0).max(80.0),
+                                    11.5,
+                                ))
+                                .size(11.5)
+                                .color(if a.acknowledged { c_muted() } else { c_text() }),
+                            );
+                        });
+                        shown += 1;
+                    }
+                    if shown == 0 {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("暂无告警，实时防护运行平稳").size(11.5).color(c_muted()));
+                    }
+                });
+                let ev_resp = ui.interact(
+                    p5,
+                    ui.make_persistent_id("big_event_panel"),
+                    egui::Sense::click(),
+                );
+                hover_hint(ui, &ev_resp, 14.0);
+                if ev_resp.clicked() {
+                    jump = Some(Tab::Alerts);
+                }
+
+                // 红色预警：边缘红光 + 巨型暴走小守卫
+                if danger {
+                    draw_big_alert_frame(&p, rect, t);
+                    let size = (center.width() * 0.30).clamp(150.0, 240.0);
+                    let pet_rect = egui::Rect::from_center_size(
+                        egui::pos2(
+                            center.center().x + center.width() * 0.16,
+                            center.center().y + center.height() * 0.10,
+                        ),
+                        egui::vec2(size, size * 1.16),
+                    );
+                    p.circle_filled(
+                        pet_rect.center(),
+                        size * 0.74,
+                        Color32::from_rgba_unmultiplied(120, 12, 20, 150),
+                    );
+                    draw_racy_pet(&p, pet_rect, t);
+                    p.text(
+                        egui::pos2(pet_rect.center().x, pet_rect.bottom() + 16.0),
+                        Align2::CENTER_CENTER,
+                        "发现严重威胁！！小守卫暴走中",
+                        FontId::proportional(13.0),
+                        c_red(),
+                    );
+                    let pet_r = ui.interact(
+                        pet_rect,
+                        ui.make_persistent_id("big_racy_pet"),
+                        egui::Sense::click(),
+                    );
+                    if pet_r.hovered() {
+                        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                    }
+                    if pet_r.clicked() {
+                        jump = Some(Tab::Alerts);
+                    }
+                } else if egg_active {
+                    // 宠物彩蛋：点击顶栏小守卫后触发短暂暴走动画
+                    p.rect_filled(
+                        rect,
+                        Rounding::same(0.0),
+                        Color32::from_rgba_unmultiplied(6, 8, 16, 175),
+                    );
+                    let size = (rect.height() * 0.58).clamp(220.0, 420.0);
+                    let pet_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.center().y - 10.0),
+                        egui::vec2(size, size * 1.16),
+                    );
+                    p.circle_filled(
+                        pet_rect.center(),
+                        size * 0.75,
+                        Color32::from_rgba_unmultiplied(120, 16, 26, 130),
+                    );
+                    draw_racy_pet(&p, pet_rect, t);
+                    let blink = ((t * 6.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                    p.text(
+                        egui::pos2(rect.center().x, pet_rect.bottom() + 18.0),
+                        Align2::CENTER_CENTER,
+                        "小守卫彩蛋 · 暴走模式启动！！",
+                        FontId::proportional(20.0),
+                        mix(c_yellow(), c_red(), blink),
+                    );
+                    p.text(
+                        egui::pos2(rect.center().x, pet_rect.bottom() + 44.0),
+                        Align2::CENTER_CENTER,
+                        "点击任意处关闭彩蛋",
+                        FontId::proportional(11.0),
+                        c_muted(),
+                    );
+                    let egg_r = ui.interact(
+                        rect,
+                        ui.make_persistent_id("big_egg_overlay"),
+                        egui::Sense::click(),
+                    );
+                    if egg_r.clicked() {
+                        egg_clear = true;
+                    }
+                }
+            });
+
+        if let Some(tab) = jump {
+            self.exit_big_screen(ctx);
+            self.tab = tab;
+        } else if exit {
+            self.exit_big_screen(ctx);
+        }
+        if pet_click {
+            self.big_pet_egg_until = Some(Instant::now() + Duration::from_secs(5));
+            ctx.request_repaint_after(Duration::from_millis(30));
+        } else if egg_clear {
+            self.big_pet_egg_until = None;
+        } else if self
+            .big_pet_egg_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.big_pet_egg_until = None;
+        }
+        (egui::Id::new("big_screen"), egui::vec2(0.0, 0.0), ctx.screen_rect(), 0.0)
+    }
+
+    /// 绘制主界面并返回主滚动区域指标（id、内容尺寸、视口区域、当前纵向偏移），供布局测试验证
+    fn draw_with_scroll_metrics(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (egui::Id, egui::Vec2, egui::Rect, f32) {
+        ctx.request_repaint_after(Duration::from_millis(UI_REPAINT_MS));
+
+        let d = self.snapshot();
+        let settings_now = self.shared.lock().unwrap().settings.clone();
+        if self.big_screen {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.exit_big_screen(ctx);
+            } else {
+                return self.draw_big_screen(ctx, &d);
+            }
+        }
+        let mut actions: Vec<UiAction> = Vec::new();
+
+        // 左侧导航
+        egui::SidePanel::left("nav")
+            .resizable(false)
+            .exact_width(212.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(c_panel())
+                    .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    brand(ui);
+                });
+                nav_section(ui, "监控中心");
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Overview,
+                    "总览",
+                    String::new(),
+                    "全局风险与防护运行状态",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Flow,
+                    "事件流向",
+                    if d.flow_chains.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}", d.flow_chains.len())
+                    },
+                    "事件关联流水线：疑似同一操作链流向图",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Alerts,
+                    "告警中心",
+                    if d.alerts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}", d.alerts.len())
+                    },
+                    "查看并处理检测到的威胁告警",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Checks,
+                    "安全自检",
+                    if d.checks.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "{}",
+                            d.checks
+                                .iter()
+                                .filter(|c| matches!(
+                                    c.severity,
+                                    Severity::Critical | Severity::High
+                                ))
+                                .count()
+                        )
+                    },
+                    "CVE / 补丁 / 暴露面 / 远程工具安全基线自检",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Canaries,
+                    "蜜罐诱饵",
+                    if d.canaries.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}", d.canaries.len())
+                    },
+                    "查看蜜罐诱饵文件与布防状态",
+                );
+                nav_section(ui, "终端");
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Process,
+                    "进程监控",
+                    format!("{}", d.procs.len()),
+                    "浏览当前进程与风险判定",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Network,
+                    "网络连接",
+                    format!("{}", d.conns.len()),
+                    "查看活跃连接并封禁可疑出站 IP",
+                );
+                nav_section(ui, "系统");
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Response,
+                    "响应记录",
+                    String::new(),
+                    "自动处置与手动操作日志",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Settings,
+                    "防护设置",
+                    String::new(),
+                    "策略、监控目录与后缀配置",
+                );
+            });
+
+        // 顶部状态栏
+        egui::TopBottomPanel::top("top")
+            .exact_height(64.0)
+            .frame(egui::Frame::none().fill(c_panel()))
+            .show(ctx, |ui| {
+                let r = ui.max_rect();
+                ui.painter().line_segment(
+                    [r.left_bottom(), r.right_bottom()],
+                    Stroke::new(1.0_f32, c_border()),
+                );
+                // 显式留出上下内边距，避免左上角标题贴顶
+                let content = egui::Rect::from_min_max(
+                    egui::pos2(r.left(), r.top() + 12.0),
+                    egui::pos2(r.right(), r.bottom() - 8.0),
+                );
+                ui.allocate_ui_at_rect(content, |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add_space(18.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("勒索防护预警中心")
+                                    .size(17.0)
+                                    .strong()
+                                    .color(c_text()),
+                            );
+                            ui.label(
+                                RichText::new("RansomGuard  /  实时防护控制台")
+                                    .size(10.5)
+                                    .color(c_muted()),
+                            );
+                        });
+                        ui.add_space(16.0);
+                        let (status_txt, status_col) = if d.risk >= 60 {
+                            ("紧急 · 发现高危威胁", c_red())
+                        } else if d.risk >= 25 {
+                            ("危险 · 请尽快核查", c_accent())
+                        } else if d.risk > 0 {
+                            ("注意 · 有待确认告警", c_yellow())
+                        } else {
+                            ("安全 · 实时防护中", c_green())
+                        };
+                        if chip_click(ui, status_txt, status_col) {
+                            self.tab = if d.risk > 0 {
+                                Tab::Alerts
+                            } else {
+                                Tab::Checks
+                            };
+                        }
+                        if d.demo && chip_click(ui, "演示模式", c_yellow()) {
+                            self.tab = Tab::Settings;
+                        }
+                        if !d.collect_error.is_empty() && chip_click(ui, "采集中断", c_red()) {
+                            self.tab = Tab::Checks;
+                        }
+                        if d.unacked > 0 {
+                            if chip_click(ui, &format!("高危待处理 {}", d.unacked), c_red()) {
+                                self.tab = Tab::Alerts;
+                            }
+                        } else if chip_click(ui, "引擎在线", c_green()) {
+                            self.tab = Tab::Checks;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(18.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("退出").size(11.5).color(c_muted()),
+                                    )
+                                    .fill(c_card())
+                                    .stroke(Stroke::new(1.0_f32, c_border()))
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .on_hover_text("退出 Ransom Guard（⌘Q / Ctrl+Q）")
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("大屏模式")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(c_accent()),
+                                    )
+                                    .fill(c_accent_dim())
+                                    .stroke(Stroke::new(1.0_f32, with_alpha(c_accent(), 170)))
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .on_hover_text("进入实时防护大屏（Esc 退出）")
+                                .clicked()
+                            {
+                                self.enter_big_screen(ctx);
+                            }
+                            ui.add_space(6.0);
+                            let cur_theme = theme::current_kind();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("主题 · {}", cur_theme.label()))
+                                            .size(11.5)
+                                            .color(c_text()),
+                                    )
+                                    .fill(c_card())
+                                    .stroke(Stroke::new(1.0_f32, c_border()))
+                                    .rounding(Rounding::same(8.0)),
+                                )
+                                .on_hover_text("点击切换主题配色（立即生效并保存）")
+                                .clicked()
+                            {
+                                let next = theme::next_kind();
+                                theme::set_kind(next);
+                                apply_theme(ctx);
+                                self.settings_draft.theme = next.id().to_string();
+                                let mut saved = self.shared.lock().unwrap().settings.clone();
+                                saved.theme = next.id().to_string();
+                                match save_settings(&saved) {
+                                    Ok(()) => {
+                                        self.shared.lock().unwrap().settings.theme =
+                                            saved.theme.clone();
+                                        self.show_toast(
+                                            format!("已切换主题：{}", next.label()),
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.show_toast(format!("主题已切换，但保存失败：{e}"), true);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+
+        // 主内容：整页统一滚动，避免各页内容被窗口高度截断
+        let mut scroll_metrics = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(c_bg()))
+            .show(ctx, |ui| {
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_source("main_scroll")
+                    .auto_shrink([false, false]);
+                if self.doc_shots.is_some() {
+                    // 文档截图固定从页面顶部展示
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                let out = scroll
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 14.0).max(200.0));
+                                match self.tab {
+                                    Tab::Overview => self.tab_overview(ui, ctx, &d),
+                                    Tab::Flow => self.tab_flow(ui, ctx, &d),
+                                    Tab::Alerts => self.tab_alerts(ui, &d, &mut actions),
+                                    Tab::Checks => self.tab_checks(ui, &d),
+                                    Tab::Canaries => self.tab_canaries(ui, &d),
+                                    Tab::Process => self.tab_process(ui, &d),
+                                    Tab::Network => self.tab_network(ui, &d),
+                                    Tab::Response => self.tab_response(ui, &d),
+                                    Tab::Settings => self.tab_settings(ui),
+                                }
+                            });
+                        });
+                        ui.add_space(14.0);
+                    });
+                scroll_metrics = Some((
+                    out.id,
+                    out.content_size,
+                    out.inner_rect,
+                    out.state.offset.y,
+                ));
+            });
+
+        // 敌情全屏锁定：存在未处理的严重（Critical）告警且防护开启时，强制红色应急预警
+        let crit_unacked: Vec<&Alert> = d
+            .alerts
+            .iter()
+            .filter(|a| !a.acknowledged && a.severity == Severity::Critical)
+            .collect();
+        let max_crit_id = crit_unacked.iter().map(|a| a.id).max().unwrap_or(0);
+        let lockdown = settings_now.shield_enabled
+            && !crit_unacked.is_empty()
+            && max_crit_id > self.lock_cleared_for;
+        if lockdown {
+            let mut ack_all = false;
+            let mut go_alerts = false;
+            let screen = ctx.screen_rect();
+            let t = ctx.input(|i| i.time) as f32;
+            egui::Area::new(egui::Id::new("lockdown"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .movable(false)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    let p = ui.painter_at(rect);
+                    draw_lockdown_bg(&p, rect, t);
+
+                    let top = rect.top() + 34.0;
+                    let bottom = rect.bottom() - 34.0;
+                    let title_h = (rect.width() / 15.0).clamp(34.0, 62.0);
+                    let blink = ((t * 6.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let title_col =
+                        mix(Color32::from_rgb(255, 240, 240), c_red(), 0.25 + blink * 0.35);
+                    let jitter = if ((t * 7.3) as i64) % 11 == 0 { 5.0 } else { 0.0 };
+                    let title_pos = egui::pos2(rect.center().x, top + title_h * 0.5);
+                    let title_font = FontId::proportional(title_h);
+                    p.text(
+                        title_pos + egui::vec2(-3.0 - jitter, 0.0),
+                        Align2::CENTER_CENTER,
+                        "敌情警报 · 全屏锁定",
+                        title_font.clone(),
+                        with_alpha(c_red(), 170),
+                    );
+                    p.text(
+                        title_pos + egui::vec2(3.0 + jitter, 0.0),
+                        Align2::CENTER_CENTER,
+                        "敌情警报 · 全屏锁定",
+                        title_font.clone(),
+                        with_alpha(c_blue(), 120),
+                    );
+                    p.text(
+                        title_pos,
+                        Align2::CENTER_CENTER,
+                        "敌情警报 · 全屏锁定",
+                        title_font,
+                        title_col,
+                    );
+                    p.text(
+                        egui::pos2(rect.center().x, top + title_h + 12.0),
+                        Align2::CENTER_CENTER,
+                        "CRITICAL THREAT LOCKDOWN · RANSOMGUARD 已接管终端 · 正在自动取证与处置",
+                        FontId::proportional(12.5),
+                        with_alpha(c_red(), 220),
+                    );
+
+                    // 巨人小守卫（左侧）
+                    let pet_w = (rect.width() * 0.34).clamp(200.0, 440.0);
+                    let pet_h = pet_w * 1.16;
+                    let zone_top = top + title_h + 34.0;
+                    let zone_bot = bottom - 8.0;
+                    let pet_rect = egui::Rect::from_center_size(
+                        egui::pos2(
+                            rect.left() + rect.width() * 0.24,
+                            (zone_top + zone_bot) * 0.5,
+                        ),
+                        egui::vec2(pet_w, pet_h),
+                    );
+                    draw_racy_pet(&p, pet_rect, t);
+
+                    // 右侧告警详情 + 操作按钮
+                    let panel_left = rect.left() + rect.width() * 0.44;
+                    let panel_rect = egui::Rect::from_min_max(
+                        egui::pos2(panel_left, zone_top + 4.0),
+                        egui::pos2(rect.right() - 44.0, zone_bot - 4.0),
+                    );
+                    ui.allocate_ui_at_rect(panel_rect, |ui| {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(30, 6, 12, 225))
+                            .rounding(Rounding::same(14.0))
+                            .stroke(Stroke::new(1.5_f32, with_alpha(c_red(), 200)))
+                            .inner_margin(egui::Margin::same(18.0))
+                            .show(ui, |ui| {
+                                ui.set_width((panel_rect.width() - 36.0).max(200.0));
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(9.0, 9.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(r.center(), 4.5, c_red());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "严重威胁 · {} 条待处理",
+                                            crit_unacked.len()
+                                        ))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(c_red()),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let lead = crit_unacked[0];
+                                ui.label(RichText::new(&lead.title).size(22.0).strong().color(c_text()));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(short_text(&lead.detail, 120))
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(226, 210, 214)),
+                                );
+                                ui.add_space(8.0);
+                                let mut meta = format!("{} · {}", lead.time, lead.category);
+                                if let Some(pid) = lead.pid {
+                                    meta.push_str(&format!(" · PID {pid}"));
+                                }
+                                if let Some(ip) = &lead.ip {
+                                    meta.push_str(&format!(" · IP {ip}"));
+                                }
+                                ui.label(RichText::new(meta).size(11.5).color(c_muted()));
+                                if !lead.attack.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for tag in &lead.attack {
+                                            chip(ui, tag, c_red());
+                                        }
+                                    });
+                                }
+                                if crit_unacked.len() > 1 {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "另有 {} 条严重告警待确认",
+                                            crit_unacked.len() - 1
+                                        ))
+                                        .size(11.5)
+                                        .color(c_muted()),
+                                    );
+                                }
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(
+                                        "自动处置已触发：内存取证 → 冻结可疑进程 → 封禁外联；确认后解除全屏锁定",
+                                    )
+                                    .size(11.5)
+                                    .color(c_yellow()),
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("已确认 · 解除锁定")
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(30, 6, 12)),
+                                            )
+                                            .fill(c_red())
+                                            .rounding(Rounding::same(8.0))
+                                            .min_size(egui::vec2(170.0, 34.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        ack_all = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("进入告警中心").size(13.0).color(c_text()),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(50, 16, 24, 220))
+                                            .stroke(Stroke::new(1.0_f32, with_alpha(c_red(), 180)))
+                                            .rounding(Rounding::same(8.0))
+                                            .min_size(egui::vec2(130.0, 34.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        go_alerts = true;
+                                    }
+                                });
+                            });
+                    });
+                });
+            if ack_all || go_alerts {
+                self.lock_cleared_for = max_crit_id;
+            }
+            if go_alerts {
+                self.tab = Tab::Alerts;
+            }
+            if ack_all {
+                for a in &crit_unacked {
+                    actions.push(UiAction::Ack(a.id));
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
+        // 手动处置二次确认（全屏遮罩，阻止误触后台）
+        if let Some(pending) = self.confirm.clone() {
+            let mut choice: Option<bool> = None;
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("confirm_modal"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .movable(false)
+                .show(ctx, |ui| {
+                    let (rect, backdrop) =
+                        ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        rect,
+                        Rounding::same(0.0),
+                        Color32::from_black_alpha(128),
+                    );
+                    if backdrop.clicked() {
+                        choice = Some(false);
+                    }
+                    let modal_w = 380.0;
+                    let modal_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            rect.center().x - modal_w / 2.0,
+                            rect.center().y - 105.0,
+                        ),
+                        egui::vec2(modal_w, 210.0),
+                    );
+                    ui.allocate_ui_at_rect(modal_rect, |ui| {
+                        egui::Frame::window(&ctx.style())
+                            .fill(c_card())
+                            .stroke(Stroke::new(1.0_f32, c_border()))
+                            .rounding(Rounding::same(12.0))
+                            .show(ui, |ui| {
+                                ui.set_width(modal_w - 24.0);
+                                ui.add_space(4.0);
+                                match &pending {
+                                    ConfirmAction::Kill { pid, name } => {
+                                        ui.label(
+                                            RichText::new("结束目标进程")
+                                                .size(15.0)
+                                                .strong()
+                                                .color(c_red()),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!("PID {} · {}", pid, name))
+                                                .size(12.5)
+                                                .color(c_text()),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "进程会被立即终止，未保存的数据可能丢失",
+                                            )
+                                            .size(11.5)
+                                            .color(c_muted()),
+                                        );
+                                    }
+                                    ConfirmAction::Block { ip } => {
+                                        ui.label(
+                                            RichText::new("封禁出站 IP")
+                                                .size(15.0)
+                                                .strong()
+                                                .color(c_accent()),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(ip).size(13.0).strong().color(c_text()),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "将阻断该 IP 的全部出站连接，需管理员 / root 权限",
+                                            )
+                                            .size(11.5)
+                                            .color(c_muted()),
+                                        );
+                                    }
+                                    ConfirmAction::Unblock { id, target } => {
+                                        ui.label(
+                                            RichText::new("解除 IP 封禁")
+                                                .size(15.0)
+                                                .strong()
+                                                .color(c_accent()),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!("#{id} · {target}"))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(c_text()),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "将立即删除对应防火墙/路由封禁规则，该 IP 可恢复外联",
+                                            )
+                                            .size(11.5)
+                                            .color(c_muted()),
+                                        );
+                                    }
+                                }
+                                if d.demo {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("当前为演示模式，确认后不会执行真实处置")
+                                            .size(11.5)
+                                            .color(c_yellow()),
+                                    );
+                                }
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("取消").size(12.5))
+                                                .rounding(Rounding::same(6.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        choice = Some(false);
+                                    }
+                                    let confirm_label = match &pending {
+                                        ConfirmAction::Kill { .. } => "确认结束",
+                                        ConfirmAction::Block { .. } => "确认封禁",
+                                        ConfirmAction::Unblock { .. } => "确认解除",
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(confirm_label)
+                                                    .size(12.5)
+                                                    .strong(),
+                                            )
+                                            .fill(c_accent())
+                                            .rounding(Rounding::same(6.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        choice = Some(true);
+                                    }
+                                });
+                            });
+                    });
+                });
+            if let Some(ok) = choice {
+                if let Some(p) = self.confirm.take() {
+                    if ok {
+                        match p {
+                            ConfirmAction::Kill { pid, .. } => actions.push(UiAction::Kill(pid)),
+                            ConfirmAction::Block { ip } => actions.push(UiAction::Block(ip)),
+                            ConfirmAction::Unblock { id, .. } => actions.push(UiAction::Unblock(id)),
+                        }
+                    }
+                }
+            }
+        }
+
+        // 应用手动操作
+        self.apply_actions(actions);
+
+        // 轻提示：操作结果 4 秒后自动消失
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.created.elapsed() > Duration::from_secs(4))
+        {
+            self.toast = None;
+        }
+        if let Some(t) = &self.toast {
+            let col = if t.error { c_red() } else { c_green() };
+            egui::Area::new(egui::Id::new("toast"))
+                .anchor(Align2::RIGHT_BOTTOM, [-18.0, -18.0])
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(c_card2())
+                        .stroke(Stroke::new(1.0_f32, with_alpha(col, 170)))
+                        .rounding(Rounding::same(10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(8.0, 8.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(r.center(), 4.0, col);
+                                ui.label(RichText::new(&t.text).size(12.5).color(c_text()));
+                                ui.add_space(10.0);
+                            });
+                        });
+                });
+            ctx.request_repaint_after(Duration::from_millis(UI_REPAINT_MS));
+        }
+
+        // 把设置草稿同步到共享状态
+        if self.settings_draft != settings_now {
+            let mut g = self.shared.lock().unwrap();
+            g.settings = self.settings_draft.clone();
+            if !g.settings.shield_enabled {
+                g.log("防护预警已暂停".to_string());
+            }
+        }
+
+        scroll_metrics.expect("central scroll area was not rendered")
+    }
+}
+
+/// 应用图标（运行时写入 macOS Dock / 窗口图标，与 AppIcon.icns 保持一致）
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/macos/icon.png"))
+        .unwrap_or_default()
+}
+
+pub fn run(shared: Arc<Mutex<Shared>>) -> Result<(), eframe::Error> {
+    let shot_mode = std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_some();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size(if shot_mode {
+            [1440.0, 900.0]
+        } else {
+            [1120.0, 700.0]
+        })
+        .with_min_inner_size([800.0, 500.0])
+        .with_maximized(!shot_mode && cfg!(target_os = "windows"))
+        .with_active(true)
+        .with_icon(app_icon())
+        .with_title("Ransom Guard · 勒索防护预警中心");
+    if shot_mode {
+        viewport = viewport.with_always_on_top();
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Ransom Guard",
+        options,
+        Box::new(move |cc| Box::new(RansomGuardApp::new(cc, shared))),
+    )
+}
+
+fn install_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\Deng.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                fam.insert(0, "cjk".to_owned());
+            }
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                fam.push("cjk".to_owned());
+            }
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+    apply_theme(ctx);
+}
+
+/// 按当前主题重建 egui 视觉样式（切换主题时即时调用）
+fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+    style.spacing.button_padding = egui::vec2(14.0, 8.0);
+    style.spacing.interact_size = egui::vec2(40.0, 32.0);
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    let mut v = if theme::current_kind().is_light() {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    v.dark_mode = !theme::current_kind().is_light();
+    v.override_text_color = Some(c_text());
+    v.panel_fill = c_bg();
+    v.window_fill = c_card();
+    v.extreme_bg_color = c_card2();
+    v.faint_bg_color = c_card();
+    v.window_rounding = Rounding::same(12.0);
+    v.menu_rounding = Rounding::same(10.0);
+    v.window_stroke = Stroke::new(1.0_f32, c_border());
+    v.selection.bg_fill = c_accent_dim();
+    v.selection.stroke = Stroke::new(1.0_f32, c_accent());
+    v.hyperlink_color = c_accent();
+    v.warn_fg_color = c_yellow();
+    v.error_fg_color = c_red();
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.rounding = Rounding::same(8.0);
+    }
+    v.widgets.noninteractive.bg_fill = c_card();
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c_border());
+    v.widgets.noninteractive.rounding = Rounding::same(8.0);
+    v.widgets.inactive.bg_fill = c_card2();
+    v.widgets.inactive.weak_bg_fill = c_card2();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, c_border());
+    v.widgets.hovered.bg_fill = c_card_hover();
+    v.widgets.hovered.weak_bg_fill = c_card_hover();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, with_alpha(c_accent(), 120));
+    v.widgets.active.bg_fill = c_accent_dim();
+    v.widgets.active.weak_bg_fill = c_accent_dim();
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, with_alpha(c_accent(), 200));
+    style.visuals = v;
+    ctx.set_style(style);
+}
+
+fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t) as u8 };
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+fn platform_label() -> &'static str {
+    match platform::platform_name() {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
+fn severity_color(s: Severity) -> Color32 {
+    match s {
+        Severity::Critical => c_red(),
+        Severity::High => c_accent(),
+        Severity::Medium => c_yellow(),
+        Severity::Info => c_blue(),
+    }
+}
+
+fn risk_color(r: u8) -> Color32 {
+    if r >= 60 {
+        c_red()
+    } else if r >= 25 {
+        c_accent()
+    } else if r > 0 {
+        c_yellow()
+    } else {
+        c_green()
+    }
+}
+
+fn short_text(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 按渲染宽度裁剪文本（中文按整字宽、ASCII 按约 0.58 字宽估算），超宽以省略号收尾
+fn fit_text_width(s: &str, max_w: f32, font_size: f32) -> String {
+    let budget = (max_w - font_size).max(0.0);
+    let mut w = 0.0_f32;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let cw = if ch.is_ascii() {
+            font_size * 0.58
+        } else {
+            font_size
+        };
+        if w + cw > budget {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+/// 绘制单条事件流向链：从左到右分层节点 + 贝塞尔连线 + 流动光点
+fn draw_flow_chain(ui: &mut egui::Ui, ctx: &egui::Context, chain: &FlowChain) {
+    let avail_w = ui.available_width().max(200.0);
+    let pad = 12.0_f32;
+    let usable_w = (avail_w - pad * 2.0).max(120.0);
+    let node_h = 74.0_f32;
+    let headroom = 36.0_f32;
+    let gap_x = 92.0_f32;
+    let n = chain.nodes.len().max(1);
+    let mut node_w = 176.0_f32;
+    let mut cols = ((usable_w + gap_x) / (node_w + gap_x)).floor() as usize;
+    if cols == 0 {
+        // 极窄窗口：单列且缩窄节点宽度，保证内容始终在卡片内
+        node_w = usable_w;
+        cols = 1;
+    } else if n <= 6 {
+        // 恰好能在一行放下时适当缩窄节点，避免不必要的换行
+        let needed = n as f32 * node_w + n.saturating_sub(1) as f32 * gap_x;
+        if needed > usable_w {
+            let shrink =
+                ((usable_w - n.saturating_sub(1) as f32 * gap_x) / n as f32).floor();
+            if shrink >= 132.0 {
+                node_w = shrink;
+                cols = n;
+            }
+        }
+    }
+    cols = cols.max(1);
+    let rows = n.div_ceil(cols);
+    let row_stride = headroom + node_h;
+    let wrap_gap = 48.0_f32;
+    let total_h = rows as f32 * row_stride
+        + rows.saturating_sub(1) as f32 * wrap_gap
+        + 10.0;
+    // 不再使用横向滚动：节点按可用宽度自动换行，避免向右溢出
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, total_h), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let t = ctx.input(|i| i.time) as f32;
+    let node_rect = |i: usize| -> egui::Rect {
+        let row = i / cols;
+        let col = i % cols;
+        let x = rect.min.x + pad + col as f32 * (node_w + gap_x);
+        let y = rect.min.y + row as f32 * (row_stride + wrap_gap) + headroom;
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(node_w, node_h))
+    };
+
+    // 连线与流动光点
+    for (i, edge) in chain.edges.iter().enumerate() {
+        if i + 1 >= chain.nodes.len() {
+            break;
+        }
+        let a = node_rect(i);
+        let b = node_rect(i + 1);
+        let col = severity_color(chain.severity);
+        let same_row = i / cols == (i + 1) / cols;
+        let pts: Vec<egui::Pos2>;
+        let label_pos: egui::Pos2;
+        let label_max_w: f32;
+        if same_row {
+            let start = egui::pos2(a.right(), a.center().y);
+            let end = egui::pos2(b.left() - 10.0, b.center().y);
+            let ctrl = egui::pos2((start.x + end.x) * 0.5, a.top() - 15.0);
+            pts = (0..=20)
+                .map(|k| {
+                    let u = k as f32 / 20.0;
+                    egui::pos2(
+                        (1.0 - u) * (1.0 - u) * start.x
+                            + 2.0 * (1.0 - u) * u * ctrl.x
+                            + u * u * end.x,
+                        (1.0 - u) * (1.0 - u) * start.y
+                            + 2.0 * (1.0 - u) * u * ctrl.y
+                            + u * u * end.y,
+                    )
+                })
+                .collect();
+            label_pos = egui::pos2((start.x + end.x) * 0.5, ctrl.y - 11.0);
+            label_max_w = gap_x - 16.0;
+        } else {
+            // 跨行：从上一行末尾节点底部沿行间空白走圆角折线到下一行首节点顶部，避免压住节点标签
+            let s = egui::pos2(a.center().x, a.bottom());
+            let e = egui::pos2(b.center().x, b.top() - 3.0);
+            let y = a.bottom() + 24.0;
+            let r = 10.0_f32.min(((s.x - e.x).abs() * 0.4).max(2.0));
+            let mut path: Vec<egui::Pos2> = Vec::new();
+            path.push(s);
+            path.push(egui::pos2(s.x, y - r));
+            // 第一个圆角：向下 → 向左
+            for k in 1..=6 {
+                let u = k as f32 / 6.0;
+                let v = 1.0 - u;
+                path.push(egui::pos2(
+                    v * v * s.x + 2.0 * v * u * s.x + u * u * (s.x - r),
+                    v * v * (y - r) + 2.0 * v * u * y + u * u * y,
+                ));
+            }
+            // 第二个圆角：向左 → 向下
+            for k in 0..=6 {
+                let u = k as f32 / 6.0;
+                let v = 1.0 - u;
+                path.push(egui::pos2(
+                    v * v * (e.x + r) + 2.0 * v * u * e.x + u * u * e.x,
+                    v * v * y + 2.0 * v * u * y + u * u * (y + r),
+                ));
+            }
+            path.push(e);
+            pts = path;
+            label_pos = egui::pos2((s.x + e.x) * 0.5, y - 10.0);
+            label_max_w = ((s.x - e.x).abs() * 0.8).max(80.0);
+        }
+        p.add(egui::Shape::line(
+            pts.clone(),
+            Stroke::new(1.8_f32, with_alpha(col, 190)),
+        ));
+        // 箭头
+        if pts.len() >= 2 {
+            let tip = *pts.last().unwrap();
+            let prev = pts[pts.len() - 2];
+            let dir = (tip - prev).normalized();
+            let normal = egui::vec2(-dir.y, dir.x);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    tip,
+                    tip - dir * 9.0 + normal * 4.0,
+                    tip - dir * 9.0 - normal * 4.0,
+                ],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        // 流动光点
+        let u = (t * 0.35 + i as f32 * 0.27).fract();
+        let k = ((u * (pts.len() - 1) as f32).round() as usize).min(pts.len() - 1);
+        let dot = pts[k];
+        p.circle_filled(dot, 3.0, Color32::WHITE);
+        p.circle_filled(dot, 1.6, col);
+        // 关系标签：放在节点上方空白区，避免压住节点边框
+        p.text(
+            label_pos,
+            Align2::CENTER_CENTER,
+            fit_text_width(&edge.label, label_max_w, 10.5),
+            FontId::proportional(10.5),
+            c_muted(),
+        );
+    }
+
+    // 节点卡片
+    for (i, node) in chain.nodes.iter().enumerate() {
+        let r = node_rect(i);
+        let col = severity_color(node.severity);
+        p.rect_filled(r, Rounding::same(9.0), Color32::from_rgb(15, 23, 42));
+        p.rect_stroke(
+            r,
+            Rounding::same(9.0),
+            Stroke::new(1.3_f32, with_alpha(col, 190)),
+        );
+        p.text(
+            egui::pos2(r.left() + 10.0, r.top() + 13.0),
+            Align2::LEFT_CENTER,
+            format!("[{}]", node.kind.label()),
+            FontId::proportional(10.0),
+            col,
+        );
+        p.text(
+            egui::pos2(r.right() - 8.0, r.top() + 13.0),
+            Align2::RIGHT_CENTER,
+            node.severity.label(),
+            FontId::proportional(9.5),
+            col,
+        );
+        p.text(
+            egui::pos2(r.left() + 10.0, r.top() + 38.0),
+            Align2::LEFT_CENTER,
+            fit_text_width(&node.label, node_w - 20.0, 12.0),
+            FontId::proportional(12.0),
+            c_text(),
+        );
+        p.text(
+            egui::pos2(r.left() + 10.0, r.top() + 58.0),
+            Align2::LEFT_CENTER,
+            fit_text_width(&node.sub, node_w - 20.0, 10.0),
+            FontId::proportional(10.0),
+            c_muted(),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PetMood {
+    Happy,
+    Watch,
+    Worried,
+    Rage,
+    Sleep,
+}
+
+impl PetMood {
+    fn title(self) -> &'static str {
+        match self {
+            PetMood::Happy => "安心巡逻中",
+            PetMood::Watch => "警戒观察中",
+            PetMood::Worried => "有点担心你",
+            PetMood::Rage => "发现严重威胁！",
+            PetMood::Sleep => "防护休息中",
+        }
+    }
+
+    fn line(self) -> &'static str {
+        match self {
+            PetMood::Happy => "一切正常，今天也是安全的一天～",
+            PetMood::Watch => "我在持续盯进程、网络和文件变化，有异常立刻叫你",
+            PetMood::Worried => "有风险还没处理，去告警中心 / 安全自检看一眼吧",
+            PetMood::Rage => "已触发应急响应！正在自动取证与处置，快去告警中心确认",
+            PetMood::Sleep => "防护已暂停，我先眯一会儿…记得重新开启实时防护",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            PetMood::Happy => c_green(),
+            PetMood::Watch => c_blue(),
+            PetMood::Worried => c_yellow(),
+            PetMood::Rage => c_red(),
+            PetMood::Sleep => c_muted(),
+        }
+    }
+}
+
+fn ellipse_pts(
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    n: usize,
+    map: &impl Fn(f32, f32) -> egui::Pos2,
+) -> Vec<egui::Pos2> {
+    (0..n)
+        .map(|i| {
+            let a = std::f32::consts::TAU * (i as f32) / (n as f32);
+            map(cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect()
+}
+
+fn arc_pts(
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    start_deg: f32,
+    end_deg: f32,
+    steps: usize,
+    map: &impl Fn(f32, f32) -> egui::Pos2,
+) -> Vec<egui::Pos2> {
+    (0..=steps)
+        .map(|i| {
+            let deg = start_deg + (end_deg - start_deg) * (i as f32 / steps as f32);
+            let a = deg.to_radians();
+            map(cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect()
+}
+
+/// 全屏敌情锁定背景：暗红底 + 旋转警示射线 + 脉冲暗角 + 扫描线 + 故障条
+fn draw_lockdown_bg(p: &egui::Painter, rect: egui::Rect, t: f32) {
+    let tau = std::f32::consts::TAU;
+    p.rect_filled(rect, Rounding::same(0.0), Color32::from_rgb(22, 4, 9));
+
+    // 旋转警示射线
+    let c = rect.center();
+    let ray_r = rect.width().max(rect.height()) * 0.95;
+    let rays = 18;
+    for i in 0..rays {
+        let a0 = t * 0.3 + i as f32 * tau / rays as f32;
+        let a1 = a0 + tau / rays as f32 * 0.38;
+        let p1 = c + egui::vec2(a0.cos() * ray_r, a0.sin() * ray_r);
+        let p2 = c + egui::vec2(a1.cos() * ray_r, a1.sin() * ray_r);
+        p.add(egui::Shape::convex_polygon(
+            vec![c, p1, p2],
+            Color32::from_rgba_unmultiplied(160, 24, 38, 34),
+            Stroke::NONE,
+        ));
+    }
+
+    // 脉冲边缘红光
+    let pulse = ((t * 4.2).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    for (i, w) in [54.0_f32, 30.0, 14.0, 5.0].iter().enumerate() {
+        let a = ((i + 1) as f32 / 4.0) * (26.0 + pulse * 56.0);
+        p.rect_stroke(
+            rect,
+            Rounding::same(0.0),
+            Stroke::new(*w, Color32::from_rgba_unmultiplied(248, 60, 70, a as u8)),
+        );
+    }
+
+    // 横向扫描线
+    let step = 5.0_f32;
+    let mut y = rect.top() + (t * 90.0) % step;
+    while y < rect.bottom() {
+        p.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 70, 70, 14)),
+        );
+        y += step;
+    }
+
+    // 顶部/底部滚动警示条带
+    draw_hazard_tape(p, rect, rect.top(), 26.0, t, 1.0);
+    draw_hazard_tape(p, rect, rect.bottom() - 26.0, 26.0, t, -1.0);
+
+    // 偶发故障条
+    if ((t * 2.1).sin() * 0.5 + 0.5) > 0.72 {
+        for k in 0..3 {
+            let fy = rect.top()
+                + (((t * 37.0 + k as f32 * 173.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0))
+                    * rect.height();
+            let fx = rect.left()
+                + (((t * 23.0 + k as f32 * 91.0).cos() * 0.5 + 0.5).clamp(0.0, 1.0))
+                    * rect.width()
+                    * 0.6;
+            let fr = egui::Rect::from_min_size(
+                egui::pos2(fx, fy),
+                egui::vec2(rect.width() * 0.3, 3.0),
+            );
+            p.rect_filled(
+                fr,
+                Rounding::same(0.0),
+                Color32::from_rgba_unmultiplied(255, 90, 90, 70),
+            );
+        }
+    }
+}
+
+fn draw_hazard_tape(p: &egui::Painter, rect: egui::Rect, top: f32, h: f32, t: f32, dir: f32) {
+    let band = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), top),
+        egui::pos2(rect.right(), top + h),
+    );
+    p.rect_filled(band, Rounding::same(0.0), Color32::from_rgb(18, 3, 7));
+    let stripe = 34.0_f32;
+    let skew = h * 0.8;
+    let offset = (t * 70.0 * dir) % (stripe * 2.0);
+    let mut x = band.left() - stripe * 2.0 + offset;
+    while x < band.right() + stripe * 2.0 {
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(x, band.bottom()),
+                egui::pos2(x + skew, band.top()),
+                egui::pos2(x + skew + stripe, band.top()),
+                egui::pos2(x + stripe, band.bottom()),
+            ],
+            Color32::from_rgba_unmultiplied(248, 113, 113, 200),
+            Stroke::NONE,
+        ));
+        x += stripe * 2.0;
+    }
+    p.line_segment(
+        [band.left_bottom(), band.right_bottom()],
+        Stroke::new(1.0_f32, with_alpha(c_red(), 180)),
+    );
+    p.line_segment(
+        [band.left_top(), band.right_top()],
+        Stroke::new(1.0_f32, with_alpha(c_red(), 180)),
+    );
+}
+
+/// 全屏锁定下的大型狂暴小守卫：旋转锯齿红光环 + 火焰 + 疯狂抖动 + 乱飞感叹号
+fn draw_racy_pet(p: &egui::Painter, rect: egui::Rect, t: f32) {
+    let tau = std::f32::consts::TAU;
+    let c = rect.center();
+    let r = rect.width() * 0.56;
+
+    // 旋转锯齿光环
+    for i in 0..14 {
+        let a = -t * 2.4 + i as f32 * tau / 14.0;
+        let a2 = a + tau / 28.0;
+        let tip = c + egui::vec2(a.cos() * r * 1.3, a.sin() * r * 1.32);
+        let b1 = c + egui::vec2(a.cos() * r * 0.78, a.sin() * r * 0.78);
+        let b2 = c + egui::vec2(a2.cos() * r * 0.78, a2.sin() * r * 0.78);
+        let alpha = (70.0 + 70.0 * ((t * 5.0 + i as f32).sin() * 0.5 + 0.5)) as u8;
+        p.add(egui::Shape::convex_polygon(
+            vec![b1, tip, b2],
+            with_alpha(c_red(), alpha),
+            Stroke::NONE,
+        ));
+    }
+
+    // 上升火焰粒子
+    for k in 0..18 {
+        let kf = k as f32;
+        let ph = (t * 1.5 + kf * 0.37).fract();
+        let fx = rect.left() + rect.width() * ((kf * 12.9898).sin().abs() * 0.72 + 0.14);
+        let fy = rect.bottom() - ph * rect.height() * 0.95;
+        let rr = (1.0 - ph) * rect.width() * 0.03 + 1.5;
+        let col = mix(c_yellow(), c_red(), ph);
+        p.circle_filled(
+            egui::pos2(fx, fy),
+            rr,
+            with_alpha(col, (210.0 * (1.0 - ph)) as u8),
+        );
+    }
+
+    // 疯狂抖动 + 呼吸放大
+    let amp = rect.width() / 300.0;
+    let jx = ((t * 39.0).sin() * 7.0 + (t * 13.0).sin() * 3.0) * amp;
+    let jy = ((t * 47.0).cos() * 6.0 + (t * 17.0).sin() * 4.0) * amp;
+    let pulse = 1.0 + (t * 9.0).sin() * 0.03;
+    let pet_rect = egui::Rect::from_center_size(c + egui::vec2(jx, jy), rect.size() * pulse);
+    paint_pet(p, pet_rect, PetMood::Rage, t);
+
+    // 围绕宠物乱飞的感叹号
+    for k in 0..5 {
+        let kf = k as f32;
+        let a = t * 1.9 + kf * tau / 5.0;
+        let rr = rect.width() * (0.56 + 0.06 * (t * 3.0 + kf).sin());
+        let pos = c
+            + egui::vec2(
+                a.cos() * rr * 1.05,
+                a.sin() * rr * 0.98 - rect.height() * 0.08,
+            );
+        let sz = rect.width() * (0.07 + 0.025 * ((t * 6.0 + kf * 1.7).sin() * 0.5 + 0.5));
+        p.text(
+            pos,
+            Align2::CENTER_CENTER,
+            "!",
+            FontId::proportional(sz),
+            with_alpha(
+                mix(c_yellow(), c_red(), (t * 2.0 + kf).sin() * 0.5 + 0.5),
+                230,
+            ),
+        );
+    }
+}
+
+/// 参照 go-stress 复古 CRT 显示器机器人绘制的桌面小宠物（纯 egui 矢量绘制）
+fn draw_pet(ui: &mut egui::Ui, mood: PetMood, ctx: &egui::Context) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(128.0, 146.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let t = ctx.input(|i| i.time) as f32;
+    paint_pet(&p, rect, mood, t);
+}
+
+/// 按给定矩形绘制宠物，尺寸自适应缩放（用于常规卡片与全屏敌情锁定）
+fn paint_pet(p: &egui::Painter, rect: egui::Rect, mood: PetMood, t: f32) {
+    let sx = rect.width() / 140.0;
+    let sy = rect.height() / 152.0;
+
+    let (ox, oy) = match mood {
+        PetMood::Rage => ((t * 42.0).sin() * 1.8, 0.0_f32),
+        PetMood::Happy => (0.0, -(t * 3.8).sin().abs() * 4.0),
+        PetMood::Sleep => (0.0, (t * 1.1).sin() * 1.5),
+        _ => (0.0, (t * 1.8).sin() * 3.0),
+    };
+    let off = egui::vec2(ox * sx, oy * sy);
+    let map = move |x: f32, y: f32| rect.min + egui::vec2(x * sx, y * sy) + off;
+    let col = mood.color();
+
+    // 背景光晕 / 地面投影
+    p.circle_filled(map(70.0, 62.0), 54.0 * sx, with_alpha(col, 18));
+    p.add(egui::Shape::convex_polygon(
+        ellipse_pts(70.0, 147.0, 38.0, 4.5, 24, &map),
+        Color32::from_black_alpha(70),
+        Stroke::NONE,
+    ));
+
+    let shell = Color32::from_rgb(226, 232, 240);
+    let accent = match mood {
+        PetMood::Rage => c_red(),
+        PetMood::Worried => c_yellow(),
+        PetMood::Sleep => Color32::from_rgb(148, 163, 184),
+        _ => col,
+    };
+
+    // 脚、躯干、手臂
+    for (x, y, w, h) in [
+        (42.0, 131.0, 24.0, 13.0),
+        (74.0, 131.0, 24.0, 13.0),
+        (57.0, 98.0, 26.0, 36.0),
+        (51.0, 106.0, 38.0, 14.0),
+        (31.0, 101.0, 19.0, 11.0),
+        (90.0, 101.0, 19.0, 11.0),
+    ] {
+        let r = egui::Rect::from_min_max(map(x, y), map(x + w, y + h));
+        p.rect_filled(r, Rounding::same(3.5 * sx), shell);
+    }
+
+    // 绿色笔记本
+    let base = egui::Rect::from_min_max(map(34.0, 123.0), map(106.0, 131.0));
+    p.rect_filled(base, Rounding::same(2.5 * sx), Color32::from_rgb(21, 128, 61));
+    let lid = egui::Rect::from_min_max(map(42.0, 102.0), map(98.0, 127.0));
+    p.rect_filled(lid, Rounding::same(3.0 * sx), Color32::from_rgb(34, 197, 94));
+    p.circle_filled(map(55.0, 116.0), 5.5 * sx, Color32::from_rgb(249, 115, 22));
+    p.circle_filled(map(72.0, 114.0), 4.0 * sx, Color32::from_rgb(248, 250, 252));
+    if mood == PetMood::Watch {
+        let k = (t * 5.0).sin() * 0.5 + 0.5;
+        p.circle_filled(
+            map(86.0, 116.0),
+            (1.5 + k * 1.2) * sx,
+            Color32::from_rgb(253, 224, 71),
+        );
+    }
+
+    // 显示器外壳与屏幕
+    let back = egui::Rect::from_min_max(map(16.0, 27.0), map(122.0, 97.0));
+    p.rect_filled(back, Rounding::same(12.0 * sx), Color32::from_rgb(148, 163, 184));
+    let shell_r = egui::Rect::from_min_max(map(21.0, 20.0), map(121.0, 92.0));
+    p.rect_filled(shell_r, Rounding::same(12.0 * sx), shell);
+    let screen = egui::Rect::from_min_max(map(33.0, 31.0), map(109.0, 82.0));
+    p.rect_filled(
+        screen,
+        Rounding::same(7.0 * sx),
+        Color32::from_rgb(9, 15, 27),
+    );
+    p.rect_stroke(
+        screen,
+        Rounding::same(7.0 * sx),
+        Stroke::new(1.5 * sx, Color32::from_rgb(15, 23, 42)),
+    );
+    // 屏幕反光
+    p.add(egui::Shape::convex_polygon(
+        vec![map(36.0, 34.0), map(66.0, 34.0), map(36.0, 58.0)],
+        Color32::from_white_alpha(14),
+        Stroke::NONE,
+    ));
+
+    // 巡检扫描线 / 工作中的代码行
+    if mood == PetMood::Watch {
+        let sy_line = 38.0 + ((t * 18.0).sin() * 0.5 + 0.5) * 36.0;
+        p.line_segment(
+            [map(37.0, sy_line), map(105.0, sy_line)],
+            Stroke::new(1.4 * sx, with_alpha(c_blue(), 170)),
+        );
+    }
+    if matches!(mood, PetMood::Watch | PetMood::Happy) {
+        for (i, w) in [22.0_f32, 34.0, 14.0].iter().enumerate() {
+            let y = 64.0 + i as f32 * 5.0;
+            let r = egui::Rect::from_min_max(map(42.0, y), map(42.0 + w, y + 2.0));
+            p.rect_filled(r, Rounding::same(1.0 * sx), with_alpha(c_green(), 150));
+        }
+    }
+    if mood == PetMood::Rage {
+        p.rect_filled(
+            egui::Rect::from_min_max(map(33.0, 44.0), map(109.0, 48.0)),
+            Rounding::same(1.0 * sx),
+            with_alpha(c_red(), 140),
+        );
+        p.rect_filled(
+            egui::Rect::from_min_max(map(33.0, 61.0), map(109.0, 64.0)),
+            Rounding::same(1.0 * sx),
+            with_alpha(Color32::from_rgb(34, 211, 238), 120),
+        );
+    }
+
+    // 电源灯
+    p.circle_filled(map(113.0, 86.0), 2.6 * sx, accent);
+
+    let white = Color32::from_rgb(226, 240, 252);
+    let eye_l = 54.0_f32;
+    let eye_r = 84.0_f32;
+    let eye_y = 57.0_f32;
+    match mood {
+        PetMood::Happy => {
+            let stroke = Stroke::new(2.8 * sx, white);
+            for cx in [eye_l, eye_r] {
+                p.add(egui::Shape::line(
+                    arc_pts(cx, eye_y + 2.0, 8.0, 9.0, 200.0, 340.0, 8, &map),
+                    stroke,
+                ));
+            }
+            p.add(egui::Shape::line(
+                arc_pts(70.0, 67.0, 9.0, 7.0, 20.0, 160.0, 8, &map),
+                Stroke::new(2.2 * sx, white),
+            ));
+            for (x, y, r) in [(124.0, 34.0, 2.4_f32), (130.0, 44.0, 1.6), (24.0, 38.0, 1.8)] {
+                p.circle_filled(map(x, y), r * sx, with_alpha(c_green(), 220));
+            }
+        }
+        PetMood::Watch => {
+            let stroke = Stroke::new(1.2 * sx, accent);
+            for cx in [eye_l, eye_r] {
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        map(cx, eye_y - 8.0),
+                        map(cx + 7.0, eye_y),
+                        map(cx, eye_y + 8.0),
+                        map(cx - 7.0, eye_y),
+                    ],
+                    Color32::from_rgb(125, 211, 252),
+                    stroke,
+                ));
+            }
+            p.line_segment(
+                [map(65.0, 68.0), map(75.0, 68.0)],
+                Stroke::new(2.0 * sx, white),
+            );
+        }
+        PetMood::Worried => {
+            for cx in [eye_l, eye_r] {
+                p.circle_filled(map(cx, eye_y), 6.5 * sx, white);
+                p.circle_filled(
+                    map(cx + (t * 2.5).sin() * 1.5, eye_y + 1.0),
+                    2.5 * sx,
+                    Color32::from_rgb(15, 23, 42),
+                );
+            }
+            let brow = Stroke::new(2.2 * sx, with_alpha(c_yellow(), 230));
+            p.line_segment([map(44.0, 48.0), map(61.0, 43.0)], brow);
+            p.line_segment([map(79.0, 43.0), map(95.0, 48.0)], brow);
+            p.add(egui::Shape::line(
+                vec![
+                    map(62.0, 69.0),
+                    map(67.0, 67.0),
+                    map(72.0, 70.0),
+                    map(77.0, 68.0),
+                ],
+                Stroke::new(2.0 * sx, white),
+            ));
+            p.text(
+                map(124.0, 30.0),
+                Align2::CENTER_CENTER,
+                "!",
+                FontId::proportional(18.0 * sx),
+                c_yellow(),
+            );
+        }
+        PetMood::Rage => {
+            let red = Color32::from_rgb(248, 113, 113);
+            let brow = Stroke::new(3.0 * sx, red);
+            p.line_segment([map(43.0, 43.0), map(62.0, 49.0)], brow);
+            p.line_segment([map(96.0, 43.0), map(77.0, 49.0)], brow);
+            for cx in [eye_l, eye_r] {
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        map(cx, eye_y - 7.0),
+                        map(cx + 7.0, eye_y + 2.0),
+                        map(cx, eye_y + 9.0),
+                        map(cx - 7.0, eye_y + 2.0),
+                    ],
+                    Color32::from_rgb(251, 113, 133),
+                    Stroke::new(1.0 * sx, red),
+                ));
+            }
+            p.add(egui::Shape::line(
+                vec![
+                    map(61.0, 70.0),
+                    map(65.5, 66.0),
+                    map(70.0, 71.0),
+                    map(74.5, 66.0),
+                    map(79.0, 70.0),
+                ],
+                Stroke::new(2.2 * sx, red),
+            ));
+            p.text(
+                map(126.0, 26.0),
+                Align2::CENTER_CENTER,
+                "!",
+                FontId::proportional(22.0 * sx),
+                c_red(),
+            );
+            // 火花
+            for i in 0..3 {
+                let a = t * 3.0 + i as f32 * 2.1;
+                let cx = 70.0 + a.cos() * 48.0;
+                let cy = 60.0 + a.sin() * 42.0;
+                p.circle_filled(map(cx, cy), 1.8 * sx, with_alpha(c_accent(), 200));
+            }
+        }
+        PetMood::Sleep => {
+            let stroke = Stroke::new(2.6 * sx, Color32::from_rgb(203, 213, 225));
+            for cx in [eye_l, eye_r] {
+                p.line_segment(
+                    [map(cx - 7.0, eye_y + 1.0), map(cx + 7.0, eye_y + 1.0)],
+                    stroke,
+                );
+            }
+            p.line_segment(
+                [map(65.0, 69.0), map(75.0, 69.0)],
+                Stroke::new(1.8 * sx, Color32::from_rgb(148, 163, 184)),
+            );
+            let z = (t * 0.8).fract();
+            p.text(
+                map(118.0 + z * 10.0, 32.0 - z * 12.0),
+                Align2::CENTER_CENTER,
+                "Z",
+                FontId::proportional((13.0 + z * 4.0) * sx),
+                with_alpha(Color32::from_rgb(148, 163, 184), (255.0 * (1.0 - z)) as u8),
+            );
+            p.text(
+                map(108.0, 42.0),
+                Align2::CENTER_CENTER,
+                "z",
+                FontId::proportional(11.0 * sx),
+                Color32::from_rgb(148, 163, 184),
+            );
+        }
+    }
+}
+
+fn risk_label(r: u8) -> &'static str {
+    if r >= 60 {
+        "紧急"
+    } else if r >= 25 {
+        "危险"
+    } else if r > 0 {
+        "注意"
+    } else {
+        "安全"
+    }
+}
+
+fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let _ = card_frame(ui, title, add);
+}
+
+/// 可点击卡片：整卡支持点击跳转，hover 时边框高亮并显示手型光标
+fn clickable_card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    clickable_card_h(ui, title, 0.0, add)
+}
+
+/// 可点击卡片（指定最小总高度，让同一行卡片高度统一）
+fn clickable_card_h(
+    ui: &mut egui::Ui,
+    title: &str,
+    min_height: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let resp = card_frame_h(ui, title, min_height, add);
+    let click = resp.response.interact(egui::Sense::click());
+    hover_hint(ui, &click, 12.0);
+    click.clicked()
+}
+
+fn card_frame(
+    ui: &mut egui::Ui,
+    title: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<()> {
+    card_frame_h(ui, title, 0.0, add)
+}
+
+fn card_frame_h(
+    ui: &mut egui::Ui,
+    title: &str,
+    min_height: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<()> {
+    egui::Frame::none()
+        .fill(c_card())
+        .rounding(Rounding::same(12.0))
+        .stroke(Stroke::new(1.0_f32, c_border()))
+        .inner_margin(egui::Margin::same(16.0))
+        .show(ui, |ui| {
+            // ui.columns 会给子 UI 设置 top_down_justified 布局，导致文本被两端对齐拉散
+            // 这里显式切回普通左对齐布局，保证卡片内文案自然换行、不被拉伸或截断
+            let w = ui.available_width();
+            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(w);
+                if min_height > 0.0 {
+                    // 外框上下内边距 16*2；set_min_height 作用于整个内容区（含标题）
+                    ui.set_min_height((min_height - 32.0).max(0.0));
+                }
+                if !title.is_empty() {
+                    ui.horizontal(|ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(3.0, 12.0), egui::Sense::hover());
+                        ui.painter().rect_filled(r, Rounding::same(2.0), c_accent());
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(title).size(12.5).strong().color(c_text()));
+                    });
+                    ui.add_space(12.0);
+                }
+                add(ui);
+            });
+        })
+}
+
+/// 统一的大号单行输入框：更高的点击区域与内边距，避免文字贴边
+fn text_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .desired_width(width)
+            .margin(egui::Margin::symmetric(12.0, 10.0))
+            .font(FontId::proportional(13.5))
+            .hint_text(RichText::new(hint).size(13.0).color(c_muted())),
+    )
+}
+
+/// 双击可复制的文本标签：悬停手型 + 提示，双击写入剪贴板并返回 true
+fn copyable_label(
+    ui: &mut egui::Ui,
+    copy_text: &str,
+    display_text: &str,
+    size: f32,
+    color: Color32,
+) -> bool {
+    let resp = ui
+        .add(
+            egui::Label::new(RichText::new(display_text).size(size).color(color))
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_text("双击复制");
+    if resp.hovered() {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    if resp.double_clicked() {
+        ui.output_mut(|o| o.copied_text = copy_text.to_string());
+        return true;
+    }
+    false
+}
+
+/// 解析逗号/换行分隔的列表，去空去重并保持顺序
+fn split_list(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(|c| matches!(c, ',' | '，' | '\n' | '\r' | ';' | '；')) {
+        let s = part.trim();
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+/// 设置页列表卡片：标签式展示 + 单条添加 + 弹窗批量编辑，标签自动换行
+#[allow(clippy::too_many_arguments)]
+fn settings_list_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    hint: &str,
+    placeholder: &str,
+    color: Color32,
+    text: &mut String,
+    add_buf: &mut String,
+    open_modal: &mut Option<ListModal>,
+    field: ListField,
+) -> Option<String> {
+    let mut copied: Option<String> = None;
+    card(ui, title, |ui| {
+        let mut items = split_list(text);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("共 {} 项", items.len()))
+                    .size(11.5)
+                    .strong()
+                    .color(color),
+            );
+            ui.label(
+                RichText::new("双击条目复制，点 × 移除")
+                    .size(11.0)
+                    .color(c_muted()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("批量编辑").size(11.5).color(c_text()))
+                            .fill(c_card2())
+                            .stroke(Stroke::new(1.0_f32, c_border()))
+                            .rounding(Rounding::same(7.0)),
+                    )
+                    .on_hover_text("弹窗中按行批量编辑，自动去重")
+                    .clicked()
+                {
+                    *open_modal = Some(ListModal {
+                        field,
+                        buffer: items.join("\n"),
+                    });
+                }
+            });
+        });
+        ui.add_space(8.0);
+        let mut removed: Option<usize> = None;
+        if items.is_empty() {
+            ui.label(
+                RichText::new("暂无条目，可在下方输入框添加")
+                    .size(12.0)
+                    .color(c_muted()),
+            );
+        } else {
+            // 手动流式布局：按可用宽度自动换行，标签多时不会横向溢出
+            let font = FontId::proportional(11.5);
+            let avail_w = ui.available_width().max(140.0);
+            let gap = 6.0_f32;
+            let chip_h = 28.0_f32;
+            let mut placed: Vec<(usize, f32, f32, f32, String)> = Vec::new();
+            let mut cx = 0.0_f32;
+            let mut cy = 0.0_f32;
+            for (i, item) in items.iter().enumerate() {
+                let shown = truncate(item, 44);
+                let tw = ui
+                    .painter()
+                    .layout_no_wrap(shown.clone(), font.clone(), c_text())
+                    .size()
+                    .x;
+                let w = (8.0 + 5.0 + 6.0 + tw + 6.0 + 14.0 + 8.0).min(avail_w);
+                if cx > 0.0 && cx + w > avail_w {
+                    cx = 0.0;
+                    cy += chip_h + gap;
+                }
+                placed.push((i, cx, cy, w, shown));
+                cx += w + gap;
+            }
+            let total_h = if placed.is_empty() { 0.0 } else { cy + chip_h };
+            let (area, _) =
+                ui.allocate_exact_size(egui::vec2(avail_w, total_h), egui::Sense::hover());
+            let base = area.min;
+            for (i, x, y, w, shown) in placed {
+                let item = &items[i];
+                let r = egui::Rect::from_min_size(base + egui::vec2(x, y), egui::vec2(w, chip_h));
+                let x_rect = egui::Rect::from_min_size(
+                    egui::pos2(r.right() - 22.0, r.top()),
+                    egui::vec2(22.0, chip_h),
+                );
+                let text_rect = egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 19.0, r.top()),
+                    egui::pos2(r.right() - 22.0, r.bottom()),
+                );
+                let id = ui.make_persistent_id(("list_chip", field.title(), i));
+                let resp = ui.interact(r, id, egui::Sense::click());
+                let x_resp = ui.interact(x_rect, id.with("x"), egui::Sense::click());
+                let hovered = resp.hovered();
+                let p = ui.painter();
+                p.rect_filled(r, Rounding::same(8.0), if hovered { c_card_hover() } else { c_card2() });
+                p.rect_stroke(
+                    r,
+                    Rounding::same(8.0),
+                    Stroke::new(
+                        1.0_f32,
+                        with_alpha(color, if hovered || x_resp.hovered() { 190 } else { 85 }),
+                    ),
+                );
+                p.circle_filled(
+                    egui::pos2(r.left() + 12.0, r.center().y),
+                    2.5,
+                    with_alpha(color, 210),
+                );
+                p.with_clip_rect(text_rect).text(
+                    egui::pos2(r.left() + 20.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    &shown,
+                    font.clone(),
+                    c_text(),
+                );
+                p.text(
+                    x_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(13.0),
+                    if x_resp.hovered() { c_red() } else { c_muted() },
+                );
+                if resp.hovered() || x_resp.hovered() {
+                    ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+                }
+                if x_resp.clicked() {
+                    removed = Some(i);
+                } else if resp.double_clicked() {
+                    ui.output_mut(|o| o.copied_text = item.clone());
+                    copied = Some(item.clone());
+                }
+            }
+        }
+        if let Some(i) = removed {
+            if i < items.len() {
+                items.remove(i);
+                *text = items.join(", ");
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let resp = text_input(ui, add_buf, placeholder, 300.0);
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let clicked = ui
+                .add(
+                    egui::Button::new(RichText::new("添加").size(12.0).strong().color(c_text()))
+                        .fill(c_accent_dim())
+                        .stroke(Stroke::new(1.0_f32, with_alpha(c_accent(), 150)))
+                        .rounding(Rounding::same(7.0)),
+                )
+                .on_hover_text("支持一次粘贴多个，用逗号分隔")
+                .clicked();
+            if (clicked || enter) && !add_buf.trim().is_empty() {
+                let mut merged = items.clone();
+                for v in split_list(add_buf) {
+                    if !merged.iter().any(|x| x == &v) {
+                        merged.push(v);
+                    }
+                }
+                *text = merged.join(", ");
+                add_buf.clear();
+            }
+        });
+        field_hint(ui, hint);
+    });
+    copied
+}
+
+/// 输入框下方的说明文案，留出呼吸间距
+fn field_hint(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).size(11.5).color(c_muted()));
+}
+
+/// 机器人消息模板的轻量 Markdown 预览渲染（标题 / 列表 / 引用 / 加粗）
+fn notify_markdown_preview(ui: &mut egui::Ui, markdown: &str) {
+    for raw in markdown.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            notify_markdown_line(ui, rest, 15.0, c_accent(), true);
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("•").size(12.5).color(c_accent()));
+                notify_markdown_line(ui, rest, 12.5, c_text(), false);
+            });
+        } else if let Some(rest) = trimmed.strip_prefix("> ") {
+            ui.horizontal(|ui| {
+                let (r, _) =
+                    ui.allocate_exact_size(egui::vec2(3.0, 14.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, Rounding::same(1.5), c_accent());
+                ui.add_space(2.0);
+                notify_markdown_line(ui, rest, 11.5, c_muted(), false);
+            });
+        } else if trimmed.starts_with("**")
+            && trimmed.ends_with("**")
+            && trimmed.matches("**").count() == 2
+        {
+            notify_markdown_line(ui, &trimmed[2..trimmed.len() - 2], 15.0, c_accent(), true);
+        } else {
+            notify_markdown_line(ui, trimmed, 12.5, c_text(), false);
+        }
+    }
+}
+
+/// 渲染一行含 `**加粗**` 标记的 Markdown 文本
+fn notify_markdown_line(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    heading: bool,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = ui.available_width().max(80.0);
+    let mut bold = heading;
+    for part in text.split("**") {
+        if !part.is_empty() {
+            job.append(
+                part,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(if bold { size + 0.5 } else { size }),
+                    color: if bold { c_accent() } else { color },
+                    ..Default::default()
+                },
+            );
+        }
+        bold = !bold;
+    }
+    ui.label(job);
+}
+
+fn fmt_size(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f32 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f32 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// 蜜罐诱饵卡片：状态点 + 文件名 + 状态 + 目录类型/大小，被访问/攻击时追加进程行，双击复制完整路径
+fn canary_tile(ui: &mut egui::Ui, info: &CanaryInfo, width: f32) -> bool {
+    let tile_h = if info.hit_count > 0 { 78.0 } else { 58.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, tile_h), egui::Sense::click());
+    let hovered = resp.hovered();
+    let color = match info.state.as_str() {
+        "已布防" => c_green(),
+        "已被篡改" | "已被删除" | "攻击已拦截" => c_red(),
+        _ => c_yellow(),
+    };
+    let bg = if hovered { c_card_hover() } else { c_card2() };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, Rounding::same(9.0), bg);
+    p.rect_stroke(
+        rect,
+        Rounding::same(9.0),
+        Stroke::new(1.0_f32, if hovered { with_alpha(color, 200) } else { c_border() }),
+    );
+    p.circle_filled(egui::pos2(rect.left() + 14.0, rect.top() + 19.0), 4.0, color);
+    let state_w = 54.0_f32;
+    let name = fit_text_width(&info.name, (width - 34.0 - state_w).max(60.0), 11.5);
+    p.text(
+        egui::pos2(rect.left() + 24.0, rect.top() + 19.0),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(11.5),
+        c_text(),
+    );
+    p.text(
+        egui::pos2(rect.right() - 10.0, rect.top() + 19.0),
+        Align2::RIGHT_CENTER,
+        &info.state,
+        FontId::proportional(10.0),
+        color,
+    );
+    let kind = if info.nested {
+        format!(
+            "隐藏目录 {} · {}",
+            fit_text_width(&info.nested_dir, 110.0, 10.0),
+            fmt_size(info.size)
+        )
+    } else {
+        format!("根目录 · {} · .{}", fmt_size(info.size), info.ext)
+    };
+    let meta = fit_text_width(&kind, (width - 34.0).max(60.0), 10.0);
+    p.text(
+        egui::pos2(rect.left() + 24.0, rect.top() + 40.0),
+        Align2::LEFT_CENTER,
+        meta,
+        FontId::proportional(10.0),
+        c_muted(),
+    );
+    if info.hit_count > 0 {
+        let proc_line = format!(
+            "{} · {} · {}",
+            info.attacker_label(),
+            info.last_action,
+            info.short_time()
+        );
+        let proc_text = fit_text_width(&proc_line, (width - 34.0).max(60.0), 10.0);
+        p.text(
+            egui::pos2(rect.left() + 24.0, rect.top() + 60.0),
+            Align2::LEFT_CENTER,
+            proc_text,
+            FontId::proportional(10.0),
+            color,
+        );
+    }
+    if hovered {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    let resp = resp.on_hover_ui(|ui| canary_tile_tooltip(ui, info));
+    resp.double_clicked()
+}
+
+/// 清洗进程命令行：去除转义引号与多余空白，超长时截断
+fn clean_process_detail(detail: &str, max_chars: usize) -> String {
+    let cleaned = detail
+        .replace("\\\"", "\"")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "未记录命令行".to_string()
+    } else {
+        truncate(&cleaned, max_chars)
+    }
+}
+
+/// 悬停信息行：左侧固定标签 + 右侧可换行内容
+fn tooltip_row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(label).size(10.5).color(c_muted()));
+        ui.add(egui::Label::new(RichText::new(value).size(11.0).color(color)).wrap(true));
+    });
+}
+
+/// 命令行详情块：等宽字体 + 面板底色，自动换行
+fn tooltip_command(ui: &mut egui::Ui, detail: &str, max_chars: usize) {
+    ui.label(RichText::new("命令行详情").size(10.5).color(c_muted()));
+    ui.add_space(2.0);
+    let text = clean_process_detail(detail, max_chars);
+    egui::Frame::none()
+        .fill(c_panel())
+        .rounding(Rounding::same(6.0))
+        .stroke(Stroke::new(1.0_f32, c_border()))
+        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&text)
+                        .font(FontId::monospace(10.5))
+                        .color(if text == "未记录命令行" { c_muted() } else { c_text() }),
+                )
+                .wrap(true),
+            );
+        });
+}
+
+/// 蜜罐访问与攻击溯源行悬停卡片
+fn canary_trace_tooltip(ui: &mut egui::Ui, c: &CanaryInfo, action: &str, proc: &str) {
+    ui.set_max_width(340.0);
+    let state_col = match c.state.as_str() {
+        "已被篡改" | "已被删除" | "攻击已拦截" => c_red(),
+        "访问触发" => c_yellow(),
+        _ => c_accent(),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("攻击溯源").size(11.5).strong().color(c_text()));
+        ui.label(RichText::new(c.short_time()).size(10.5).color(c_muted()));
+    });
+    ui.add_space(4.0);
+    tooltip_row(ui, "诱饵", &c.name, c_text());
+    tooltip_row(ui, "路径", &c.path, c_muted());
+    tooltip_row(ui, "操作", action, state_col);
+    tooltip_row(ui, "状态", &c.state, state_col);
+    tooltip_row(ui, "进程", proc, c_text());
+    tooltip_row(ui, "命中", &format!("{} 次", c.hit_count), c_muted());
+    ui.add_space(4.0);
+    tooltip_command(ui, &c.last_process_detail, 220);
+}
+
+/// 蜜罐诱饵卡片悬停卡片
+fn canary_tile_tooltip(ui: &mut egui::Ui, info: &CanaryInfo) {
+    ui.set_max_width(340.0);
+    let color = match info.state.as_str() {
+        "已布防" => c_green(),
+        "已被篡改" | "已被删除" | "攻击已拦截" => c_red(),
+        _ => c_yellow(),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("蜜罐诱饵").size(11.5).strong().color(c_text()));
+        ui.label(RichText::new(&info.state).size(10.5).color(color));
+    });
+    ui.add_space(4.0);
+    tooltip_row(ui, "路径", &info.path, c_muted());
+    if info.hit_count > 0 {
+        ui.add_space(4.0);
+        tooltip_row(ui, "最近攻击", &info.attacker_label(), c_text());
+        tooltip_row(
+            ui,
+            "时间",
+            &format!("{} · {}", info.short_time(), info.last_action),
+            color,
+        );
+        tooltip_row(ui, "命中", &format!("{} 次", info.hit_count), c_muted());
+        ui.add_space(4.0);
+        tooltip_command(ui, &info.last_process_detail, 200);
+    }
+    ui.add_space(5.0);
+    ui.label(
+        RichText::new("双击卡片复制完整路径")
+            .size(10.0)
+            .color(c_muted()),
+    );
+}
+
+fn stat_card(
+    ui: &mut egui::Ui,
+    value: String,
+    label: &str,
+    color: Color32,
+    sub: String,
+    min_height: f32,
+) -> bool {
+    let resp = egui::Frame::none()
+        .fill(c_card())
+        .rounding(Rounding::same(12.0))
+        .stroke(Stroke::new(1.0_f32, c_border()))
+        .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(11.5).strong().color(c_muted()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.circle_filled(r.center(), 11.0, with_alpha(color, 28));
+                        p.circle_filled(r.center(), 3.5, color);
+                    });
+                });
+                ui.add_space(3.0);
+                if min_height > 0.0 {
+                    // 上下内边距 12*2；内容块（标签 22 + 数值 33 + 说明 14）垂直居中
+                    let inner_h = (min_height - 24.0).max(0.0);
+                    ui.set_min_height(inner_h);
+                    ui.add_space(((inner_h - 72.0).max(0.0)) * 0.5);
+                }
+                ui.label(RichText::new(value).size(27.0).strong().color(color));
+                ui.label(RichText::new(sub).size(11.0).color(c_muted()));
+            });
+        });
+    let click = resp.response.interact(egui::Sense::click());
+    hover_hint(ui, &click, 12.0);
+    click.clicked()
+}
+
+/// 可点击标签：hover 时加亮描边并显示手型光标
+fn chip_click(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
+    let resp = egui::Frame::none()
+        .fill(with_alpha(color, 24))
+        .rounding(Rounding::same(11.0))
+        .stroke(Stroke::new(1.0_f32, with_alpha(color, 95)))
+        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.0, color);
+                ui.label(RichText::new(text).size(10.8).strong().color(color));
+            });
+        });
+    let click = resp.response.interact(egui::Sense::click());
+    if click.hovered() {
+        ui.painter().rect_stroke(
+            click.rect,
+            Rounding::same(11.0),
+            Stroke::new(1.0_f32, with_alpha(color, 220)),
+        );
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    click.clicked()
+}
+
+/// 可点击区域的 hover 反馈：高亮描边 + 手型光标
+fn hover_hint(ui: &egui::Ui, resp: &egui::Response, rounding: f32) {
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            Rounding::same(rounding),
+            Stroke::new(1.0_f32, with_alpha(c_accent(), 200)),
+        );
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+}
+
+/// 大屏背景：深色底 + 细网格 + 柔光晕
+fn draw_big_bg(p: &egui::Painter, rect: egui::Rect, t: f32) {
+    p.rect_filled(rect, Rounding::same(0.0), c_bg());
+    let step = 34.0_f32;
+    let grid_col = Color32::from_rgba_unmultiplied(38, 53, 82, 34);
+    let mut x = rect.left();
+    while x < rect.right() {
+        p.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, grid_col),
+        );
+        x += step;
+    }
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        p.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, grid_col),
+        );
+        y += step;
+    }
+    let pulse = ((t * 0.6).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    p.circle_filled(
+        egui::pos2(
+            rect.left() + rect.width() * 0.22,
+            rect.top() + rect.height() * 0.18,
+        ),
+        rect.width() * 0.34,
+        Color32::from_rgba_unmultiplied(56, 189, 248, (16.0 + pulse * 8.0) as u8),
+    );
+    p.circle_filled(
+        egui::pos2(
+            rect.right() - rect.width() * 0.16,
+            rect.bottom() - rect.height() * 0.12,
+        ),
+        rect.width() * 0.28,
+        Color32::from_rgba_unmultiplied(248, 113, 113, 12),
+    );
+}
+
+/// 大屏红色预警外框：脉冲红光边缘 + 上下滚动警示条
+fn draw_big_alert_frame(p: &egui::Painter, rect: egui::Rect, t: f32) {
+    let pulse = ((t * 4.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    for (i, w) in [70.0_f32, 38.0, 18.0, 6.0].iter().enumerate() {
+        let a = ((i + 1) as f32 / 4.0) * (35.0 + pulse * 75.0);
+        p.rect_stroke(
+            rect,
+            Rounding::same(0.0),
+            Stroke::new(*w, Color32::from_rgba_unmultiplied(248, 60, 70, a as u8)),
+        );
+    }
+    draw_hazard_tape(p, rect, rect.top(), 6.0, t, 1.0);
+    draw_hazard_tape(p, rect, rect.bottom() - 6.0, 6.0, t, -1.0);
+}
+
+fn draw_big_panel(p: &egui::Painter, rect: egui::Rect, title: &str) {
+    p.rect_filled(
+        rect,
+        Rounding::same(14.0),
+        Color32::from_rgba_unmultiplied(17, 25, 44, 232),
+    );
+    p.rect_stroke(
+        rect,
+        Rounding::same(14.0),
+        Stroke::new(1.0_f32, c_border()),
+    );
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 16.0, rect.top() + 15.0),
+        egui::vec2(3.0, 12.0),
+    );
+    p.rect_filled(bar, Rounding::same(2.0), c_accent());
+    p.text(
+        egui::pos2(rect.left() + 25.0, rect.top() + 21.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.0),
+        c_text(),
+    );
+}
+
+fn big_inner(r: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(r.left() + 16.0, r.top() + 38.0),
+        egui::pos2(r.right() - 16.0, r.bottom() - 12.0),
+    )
+}
+
+fn draw_big_node(
+    p: &egui::Painter,
+    r: egui::Rect,
+    title: &str,
+    sub: &str,
+    color: Color32,
+    t: f32,
+) {
+    p.rect_filled(
+        r,
+        Rounding::same(10.0),
+        Color32::from_rgb(14, 21, 38),
+    );
+    p.rect_stroke(
+        r,
+        Rounding::same(10.0),
+        Stroke::new(1.0_f32, with_alpha(color, 115)),
+    );
+    let ic = egui::pos2(r.left() + 21.0, r.center().y);
+    p.circle_filled(ic, 11.0, with_alpha(color, 34));
+    p.circle_stroke(ic, 11.0, Stroke::new(1.2_f32, with_alpha(color, 150)));
+    p.circle_filled(ic, 4.0, color);
+    let pulse = ((t * 2.0 + r.left() * 0.01).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    p.circle_stroke(
+        ic,
+        12.0 + pulse * 4.0,
+        Stroke::new(1.0_f32, with_alpha(color, (70.0 * (1.0 - pulse)) as u8)),
+    );
+    p.text(
+        egui::pos2(r.left() + 39.0, r.top() + 17.0),
+        Align2::LEFT_CENTER,
+        fit_text_width(title, (r.width() - 48.0).max(40.0), 12.0),
+        FontId::proportional(12.0),
+        c_text(),
+    );
+    p.text(
+        egui::pos2(r.left() + 39.0, r.top() + 32.0),
+        Align2::LEFT_CENTER,
+        fit_text_width(sub, (r.width() - 48.0).max(40.0), 9.8),
+        FontId::proportional(9.8),
+        c_muted(),
+    );
+}
+
+fn brand(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(10.0), c_accent());
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "RG",
+        FontId::proportional(14.0),
+        Color32::from_rgb(7, 15, 29),
+    );
+    ui.add_space(8.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add_space(1.0);
+        ui.label(RichText::new("RansomGuard").size(14.5).strong().color(c_text()));
+        ui.label(RichText::new("EDR CONSOLE").size(9.0).strong().color(c_muted()));
+    });
+}
+
+fn nav_section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(RichText::new(title).size(10.0).strong().color(c_muted()));
+    });
+    ui.add_space(3.0);
+}
+
+fn draw_nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
+    let s = Stroke::new(1.5_f32, col);
+    match tab {
+        Tab::Overview => {
+            for (dx, dy) in [(-5.0, -5.0), (1.0, -5.0), (-5.0, 1.0), (1.0, 1.0)] {
+                p.rect_stroke(
+                    egui::Rect::from_min_size(c + egui::vec2(dx, dy), egui::vec2(5.0, 5.0)),
+                    Rounding::same(1.5),
+                    s,
+                );
+            }
+        }
+        Tab::Flow => {
+            p.circle_filled(c + egui::vec2(-5.0, -3.0), 2.6, col);
+            p.circle_filled(c + egui::vec2(5.0, 2.5), 2.6, col);
+            p.line_segment([c + egui::vec2(-2.7, -1.5), c + egui::vec2(2.6, 1.0)], s);
+            p.circle_stroke(c + egui::vec2(0.0, -5.5), 1.5, s);
+        }
+        Tab::Alerts => {
+            let pts = vec![
+                c + egui::vec2(0.0, -6.5),
+                c + egui::vec2(6.0, 5.2),
+                c + egui::vec2(-6.0, 5.2),
+                c + egui::vec2(0.0, -6.5),
+            ];
+            p.add(egui::Shape::line(pts, s));
+            p.line_segment([c + egui::vec2(0.0, -2.2), c + egui::vec2(0.0, 1.8)], s);
+            p.circle_filled(c + egui::vec2(0.0, 3.8), 1.0, col);
+        }
+        Tab::Checks => {
+            p.rect_stroke(
+                egui::Rect::from_min_size(c + egui::vec2(-6.0, -6.0), egui::vec2(12.0, 12.0)),
+                Rounding::same(2.5),
+                s,
+            );
+            p.line_segment([c + egui::vec2(-3.2, -0.5), c + egui::vec2(-1.0, 1.8)], s);
+            p.line_segment([c + egui::vec2(-1.0, 1.8), c + egui::vec2(3.4, -3.0)], s);
+        }
+        Tab::Canaries => {
+            // 蜜罐：罐体 + 十字准心
+            p.circle_stroke(c, 6.2, s);
+            p.circle_filled(c, 2.2, col);
+            p.line_segment([c + egui::vec2(-6.2, 0.0), c + egui::vec2(-2.8, 0.0)], s);
+            p.line_segment([c + egui::vec2(2.8, 0.0), c + egui::vec2(6.2, 0.0)], s);
+            p.line_segment([c + egui::vec2(0.0, -6.2), c + egui::vec2(0.0, -2.8)], s);
+            p.line_segment([c + egui::vec2(0.0, 2.8), c + egui::vec2(0.0, 6.2)], s);
+        }
+        Tab::Process => {
+            for i in -1..=1 {
+                let y = i as f32 * 4.4;
+                p.circle_stroke(c + egui::vec2(-4.5, y), 1.8, s);
+                p.line_segment([c + egui::vec2(-0.5, y), c + egui::vec2(6.0, y)], s);
+            }
+        }
+        Tab::Network => {
+            p.circle_stroke(c, 6.0, s);
+            p.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], s);
+            p.line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(0.0, 6.0)], s);
+        }
+        Tab::Response => {
+            p.circle_stroke(c, 6.0, s);
+            p.line_segment([c, c + egui::vec2(0.0, -3.5)], s);
+            p.line_segment([c, c + egui::vec2(3.0, 1.6)], s);
+        }
+        Tab::Settings => {
+            p.circle_stroke(c, 5.2, s);
+            p.circle_filled(c, 1.8, col);
+            for a in 0..4 {
+                let ang = a as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
+                let dir = egui::vec2(ang.cos(), ang.sin());
+                p.line_segment([c + dir * 5.4, c + dir * 7.6], s);
+            }
+        }
+    }
+}
+
+fn nav_item(
+    ui: &mut egui::Ui,
+    cur: &mut Tab,
+    tab: Tab,
+    label: &str,
+    badge: String,
+    tip: &str,
+) {
+    let selected = *cur == tab;
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, Rounding::same(10.0), c_accent_dim());
+        p.rect_stroke(
+            rect,
+            Rounding::same(10.0),
+            Stroke::new(1.0_f32, with_alpha(c_accent(), 70)),
+        );
+    } else if hovered {
+        p.rect_filled(rect, Rounding::same(10.0), c_card_hover());
+    }
+    let fg = if selected {
+        c_accent()
+    } else if hovered {
+        c_text()
+    } else {
+        mix(c_text(), c_muted(), 0.35)
+    };
+    draw_nav_icon(
+        &p,
+        egui::pos2(rect.min.x + 20.0, rect.center().y),
+        tab,
+        if selected { c_accent() } else { c_muted() },
+    );
+    p.text(
+        egui::pos2(rect.min.x + 38.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        fg,
+    );
+    if !badge.is_empty() {
+        let w = (badge.chars().count() as f32 * 6.5 + 14.0).max(22.0);
+        let br = egui::Rect::from_min_size(
+            egui::pos2(rect.max.x - w - 8.0, rect.center().y - 9.0),
+            egui::vec2(w, 18.0),
+        );
+        p.rect_filled(
+            br,
+            Rounding::same(9.0),
+            if selected {
+                with_alpha(c_accent(), 45)
+            } else {
+                c_card2()
+            },
+        );
+        p.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            badge,
+            FontId::proportional(10.0),
+            if selected { c_accent() } else { c_muted() },
+        );
+    }
+    if resp.clicked() {
+        *cur = tab;
+    }
+    ui.add_space(2.0);
+}
+
+fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::none()
+        .fill(with_alpha(color, 24))
+        .rounding(Rounding::same(11.0))
+        .stroke(Stroke::new(1.0_f32, with_alpha(color, 95)))
+        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.0, color);
+                ui.label(RichText::new(text).size(10.8).strong().color(color));
+            });
+        });
+}
+
+fn draw_gauge(ui: &mut egui::Ui, risk: u8) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 128.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let center = rect.center() + egui::vec2(0.0, 6.0);
+    let r = 50.0f32;
+    let col = risk_color(risk);
+    let total = 44i32;
+    let start = std::f32::consts::PI * 0.75;
+    let span = std::f32::consts::PI * 1.5;
+    let filled = (risk as f32 / 100.0 * total as f32).round() as i32;
+    for i in 0..total {
+        let t = i as f32 / (total - 1) as f32;
+        let a = start + span * t;
+        let dir = egui::vec2(a.cos(), a.sin());
+        let p1 = center + dir * (r - 7.0);
+        let p2 = center + dir * r;
+        let c = if i < filled {
+            col
+        } else {
+            c_border()
+        };
+        painter.line_segment([p1, p2], Stroke::new(4.0_f32, c));
+    }
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        format!("{}", risk),
+        FontId::proportional(32.0),
+        col,
+    );
+    painter.text(
+        center + egui::vec2(0.0, 24.0),
+        Align2::CENTER_CENTER,
+        risk_label(risk),
+        FontId::proportional(11.5),
+        c_muted(),
+    );
+}
+
+fn draw_sparkline(ui: &mut egui::Ui, hist: &[u8]) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 88.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, Rounding::same(8.0), c_bg());
+    if hist.is_empty() {
+        return;
+    }
+    let n = hist.len();
+    let bar_w = (rect.width() - 8.0) / n as f32;
+    for (i, v) in hist.iter().enumerate() {
+        let h = ((*v as f32 / 100.0) * (rect.height() - 12.0)).max(1.5);
+        let x = rect.left() + 4.0 + i as f32 * bar_w;
+        let r = egui::Rect::from_min_size(
+            egui::pos2(x, rect.bottom() - 4.0 - h),
+            egui::vec2((bar_w - 1.0).max(1.0), h),
+        );
+        let c = if *v >= 60 {
+            c_red()
+        } else if *v >= 25 {
+            c_accent()
+        } else {
+            c_green()
+        };
+        p.rect_filled(r, Rounding::same(1.0), c);
+    }
+}
+
+fn alert_row(
+    ui: &mut egui::Ui,
+    a: &Alert,
+    actions: &mut Vec<UiAction>,
+    confirm: &mut Option<ConfirmAction>,
+) {
+    let sev_col = severity_color(a.severity);
+    let fill = if a.acknowledged {
+        c_card()
+    } else if a.severity == Severity::Critical {
+        Color32::from_rgb(38, 22, 29)
+    } else if a.severity == Severity::High {
+        Color32::from_rgb(36, 30, 22)
+    } else {
+        c_card2()
+    };
+    egui::Frame::none()
+        .fill(fill)
+        .rounding(Rounding::same(10.0))
+        .stroke(Stroke::new(1.0_f32, c_border()))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 8.0).max(120.0));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        chip(ui, a.severity.label(), sev_col);
+                        ui.label(
+                            RichText::new(format!("{}  {}", a.time, a.category))
+                                .size(11.0)
+                                .color(c_muted()),
+                        );
+                        for tag in &a.attack {
+                            chip(ui, tag.as_str(), c_accent());
+                        }
+                        if !a.auto_action.is_empty() {
+                            ui.label(
+                                RichText::new(format!("已自动处置 · {}", a.auto_action))
+                                    .size(11.0)
+                                    .color(c_green()),
+                            );
+                        }
+                        if a.acknowledged {
+                            ui.label(RichText::new("已处理").size(11.0).color(c_muted()));
+                        }
+                    });
+                    ui.label(
+                        RichText::new(&a.title)
+                            .size(14.5)
+                            .strong()
+                            .color(if a.acknowledged { c_muted() } else { c_text() }),
+                    );
+                    if !a.detail.is_empty() {
+                        ui.label(RichText::new(&a.detail).size(11.5).color(c_muted()));
+                    }
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if a.acknowledged {
+                                        "恢复待处理"
+                                    } else {
+                                        "标记已处理"
+                                    })
+                                    .size(11.5),
+                                )
+                                .rounding(Rounding::same(6.0)),
+                            )
+                            .on_hover_text(if a.acknowledged {
+                                "重新标记为待处理"
+                            } else {
+                                "确认已核查，不再计入高危待处理"
+                            })
+                            .clicked()
+                        {
+                            actions.push(if a.acknowledged {
+                                UiAction::Unack(a.id)
+                            } else {
+                                UiAction::Ack(a.id)
+                            });
+                        }
+                        if let Some(pid) = a.pid {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("结束进程").size(11.5))
+                                        .fill(c_accent_dim())
+                                        .rounding(Rounding::same(6.0)),
+                                )
+                                .on_hover_text(format!("结束 PID {pid}（需二次确认）"))
+                                .clicked()
+                            {
+                                *confirm = Some(ConfirmAction::Kill {
+                                    pid,
+                                    name: truncate(&a.title, 28),
+                                });
+                            }
+                        }
+                        if let Some(ref ip) = a.ip {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("封禁出站 IP").size(11.5))
+                                        .fill(c_accent_dim())
+                                        .rounding(Rounding::same(6.0)),
+                                )
+                                .on_hover_text(format!("封禁 {ip} 的出站连接（需二次确认）"))
+                                .clicked()
+                            {
+                                *confirm = Some(ConfirmAction::Block { ip: ip.clone() });
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                });
+                ui.add_space(4.0);
+            });
+        });
+    ui.add_space(5.0);
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn test_app() -> RansomGuardApp {
+        let shared = Arc::new(Mutex::new(crate::model::Shared::new(true)));
+        {
+            let mut g = shared.lock().unwrap();
+            g.settings.shield_enabled = true;
+            for i in 0..30u32 {
+                g.raise(
+                    Severity::High,
+                    "Test",
+                    &format!("测试告警 {i}"),
+                    "用于验证滚动区域布局",
+                    None,
+                    None,
+                    format!("layout-test-{i}"),
+                );
+            }
+            for i in 0..40u32 {
+                g.procs.push(crate::model::ProcInfo {
+                    process_id: 1000 + i,
+                    parent_process_id: 1,
+                    name: format!("test-proc-{i}"),
+                    executable_path: Some(format!("/tmp/test-proc-{i}")),
+                    command_line: None,
+                });
+                g.conns.push(crate::model::ConnInfo {
+                    local_address: "127.0.0.1".to_string(),
+                    local_port: 40000 + i,
+                    remote_address: "198.51.100.10".to_string(),
+                    remote_port: 443,
+                    owning_process: 1000 + i,
+                });
+            }
+            for i in 0..40u32 {
+                g.log(format!("测试响应记录 {i}"));
+            }
+            for i in 0..8u32 {
+                g.checks.push(CheckItem {
+                    id: format!("test-check-{i}"),
+                    category: "测试".into(),
+                    title: format!("自检测试项 {i}"),
+                    severity: Severity::High,
+                    detail: "用于验证安全自检页面滚动区域布局".into(),
+                    advice: "测试建议".into(),
+                    attack: Vec::new(),
+                });
+            }
+            g.posture = Some(SystemPosture {
+                os_name: "Windows Server 2016 Standard".into(),
+                os_version: "10.0.14393".into(),
+                os_build: "14393".into(),
+                last_hotfix_date: "2026-01-01".into(),
+                last_hotfix_id: "KB5000000".into(),
+                listening_ports: vec![80, 445, 3389, 5985],
+                ..Default::default()
+            });
+            g.posture_at = "12:00:00".into();
+            g.canaries = crate::core::collect::demo::demo_canaries(&g.settings.watch_dirs);
+            g.canary_count = g.canaries.len();
+            let mk_node = |id: &str, label: &str, kind: FlowKind| FlowNode {
+                id: id.into(),
+                label: label.into(),
+                sub: "22:21:46 · PID 24548".into(),
+                kind,
+                severity: Severity::Critical,
+            };
+            g.flow_chains.push(FlowChain {
+                id: "test-chain".into(),
+                title: "疑似同一操作链 · MSBuild.exe".into(),
+                reason: "依据：同进程 + 父子/同进程树（共 4 个事件）".into(),
+                severity: Severity::Critical,
+                nodes: vec![
+                    mk_node("a", "IIS 应用池启动异常进程", FlowKind::Process),
+                    mk_node("b", "创建 SysHealth 计划任务", FlowKind::Persistence),
+                    mk_node("c", "MSBuild 内存加载加密器", FlowKind::Process),
+                    mk_node("d", "蜜罐文件被修改", FlowKind::File),
+                ],
+                edges: vec![
+                    FlowEdge { from: "a".into(), to: "b".into(), label: "同进程".into() },
+                    FlowEdge { from: "b".into(), to: "c".into(), label: "父子/同进程树".into() },
+                    FlowEdge { from: "c".into(), to: "d".into(), label: "时间相邻".into() },
+                ],
+                total_events: 4,
+            });
+        }
+        let settings = shared.lock().unwrap().settings.clone();
+        RansomGuardApp {
+            shared,
+            tab: Tab::Overview,
+            proc_filter: String::new(),
+            alert_filter: None,
+            settings_draft: settings.clone(),
+            blacklist_text: settings.blacklist.join(", "),
+            dirs_text: settings.watch_dirs.join(", "),
+            exts_text: settings.watch_exts.join(", "),
+            confirm: None,
+            toast: None,
+            lock_cleared_for: 0,
+            big_screen: false,
+            big_pet_egg_until: None,
+            list_modal: None,
+            blacklist_add: String::new(),
+            dirs_add: String::new(),
+            exts_add: String::new(),
+            notify_preview_open: false,
+            notify_preview_channel: NotifyPreviewChannel::DingTalk,
+            canary_search: String::new(),
+            canary_only_alert: false,
+            doc_shots: None,
+        }
+    }
+
+    #[test]
+    fn bottom_cards_equal_height_in_columns() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+        let raw = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut heights = (0.0_f32, 0.0_f32);
+        for _ in 0..2 {
+            let _ = ctx.run(raw(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    const H: f32 = 228.0;
+                    ui.columns(2, |cols| {
+                        let r1 = card_frame_h(&mut cols[0], "最新告警", H, |ui| {
+                            for i in 0..3 {
+                                ui.label(format!("告警 {i}"));
+                                ui.label(format!("详情 {i}"));
+                            }
+                        });
+                        let r2 = card_frame_h(&mut cols[1], "风险趋势", H, |ui| {
+                            ui.label("只有一行");
+                        });
+                        heights = (r1.response.rect.height(), r2.response.rect.height());
+                    });
+                });
+            });
+        }
+        assert!(
+            (heights.0 - 228.0).abs() <= 2.0 && (heights.1 - 228.0).abs() <= 2.0,
+            "卡片最小高度未生效: {:?}",
+            heights
+        );
+    }
+
+    #[test]
+    fn overview_bottom_cards_have_equal_height() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+        let raw = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut app = test_app();
+        app.tab = Tab::Overview;
+        let mut cards: Vec<(f32, f32)> = Vec::new();
+        for _ in 0..2 {
+            cards.clear();
+            let out = ctx.run(raw(), |ctx| {
+                let _ = app.draw_with_scroll_metrics(ctx);
+            });
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                    if r.fill == c_card() && r.rect.width() > 300.0 {
+                        cards.push((r.rect.min.y, r.rect.height()));
+                    }
+                }
+            }
+        }
+        let bottom_y = cards
+            .iter()
+            .map(|(y, _)| *y)
+            .fold(f32::MIN, |a, b| a.max(b));
+        let bottom: Vec<f32> = cards
+            .iter()
+            .filter(|(y, _)| (y - bottom_y).abs() <= 1.0)
+            .map(|(_, h)| *h)
+            .collect();
+        assert_eq!(bottom.len(), 2, "应找到底部两张卡片: {cards:?}");
+        assert!(
+            (bottom[0] - bottom[1]).abs() <= 0.6,
+            "总览底部卡片高度不一致: {:?}",
+            bottom
+        );
+        assert!(bottom[0] >= 236.0, "底部卡片高度过小: {:?}", bottom);
+    }
+
+    /// 模拟 Windows 常见小窗口 / 高 DPI 逻辑分辨率，验证每个页面内容高度测量正确且可滚动到底部
+    #[test]
+    fn scroll_area_reveals_all_content_on_small_windows() {
+        let tabs = [
+            (Tab::Overview, "总览"),
+            (Tab::Flow, "事件流向"),
+            (Tab::Alerts, "告警中心"),
+            (Tab::Checks, "安全自检"),
+            (Tab::Canaries, "蜜罐诱饵"),
+            (Tab::Process, "进程"),
+            (Tab::Network, "网络"),
+            (Tab::Response, "响应记录"),
+            (Tab::Settings, "设置"),
+        ];
+        for (w, h) in [(800.0_f32, 500.0_f32), (1024.0, 600.0), (1280.0, 720.0)] {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            for (tab, name) in tabs {
+                let ctx = egui::Context::default();
+                install_style(&ctx);
+                let mut app = test_app();
+                app.tab = tab;
+                let raw = || egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+
+                // 连续渲染两帧，等待字体与滚动区域布局稳定
+                let mut metrics = None;
+                for _ in 0..2 {
+                    let _ = ctx.run(raw(), |ctx| {
+                        metrics = Some(app.draw_with_scroll_metrics(ctx));
+                    });
+                }
+                let (id, content_size, inner_rect, _offset) = metrics.unwrap();
+
+                assert!(
+                    inner_rect.height() >= h - 80.0,
+                    "{name} {w}x{h}: 滚动视口高度过小 inner={} screen={h}",
+                    inner_rect.height()
+                );
+                assert!(
+                    content_size.y > 0.0,
+                    "{name} {w}x{h}: 内容高度测量为 0"
+                );
+
+                let max_scroll = (content_size.y - inner_rect.height()).max(0.0);
+                if w <= 800.0 {
+                    assert!(
+                        max_scroll > 50.0,
+                        "{name} {w}x{h}: 小窗口下应产生可滚动内容，max_scroll={max_scroll} content={} inner={}",
+                        content_size.y,
+                        inner_rect.height()
+                    );
+                }
+                if max_scroll <= 0.0 {
+                    continue;
+                }
+
+                // 直接设置滚动到最大位置，下一帧应保持并让内容底部进入视口
+                let mut state = egui::scroll_area::State::load(&ctx, id).unwrap_or_default();
+                state.offset.y = max_scroll;
+                state.store(&ctx, id);
+
+                let mut metrics2 = None;
+                let _ = ctx.run(raw(), |ctx| {
+                    metrics2 = Some(app.draw_with_scroll_metrics(ctx));
+                });
+                let (id2, content2, inner2, offset2) = metrics2.unwrap();
+                let expected = (content2.y - inner2.height()).max(0.0);
+                assert!(
+                    (offset2 - expected).abs() <= 2.0,
+                    "{name} {w}x{h}: 无法滚动到底部 offset={offset2} expected={expected}"
+                );
+                assert!(
+                    offset2 + inner2.height() >= content2.y - 2.0,
+                    "{name} {w}x{h}: 底部内容未进入可视区域 offset={offset2} viewport={} content={}",
+                    inner2.height(),
+                    content2.y
+                );
+                let _ = id2;
+            }
+        }
+    }
+
+    #[test]
+    fn big_screen_renders_on_small_and_large_windows() {
+        for (w, h) in [(800.0_f32, 500.0_f32), (1440.0, 900.0)] {
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            let mut app = test_app();
+            app.big_screen = true;
+            let raw = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let _ = ctx.run(raw(), |ctx| {
+                    let _ = app.draw_with_scroll_metrics(ctx);
+                });
+            }
+            assert!(app.big_screen, "{w}x{h}: 大屏渲染不应自动退出");
+        }
+    }
+}

@@ -1,0 +1,119 @@
+//! 检测编排 / Detection engine
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::core::respond::apply_actions;
+use crate::core::respond::policy::Action;
+use crate::core::util::time::now_str;
+use crate::model::*;
+
+use super::{rules_network, rules_persistence, rules_process, rules_signature};
+
+/// 标记危险进程（用于 UI 高亮与详情）
+pub(super) fn mark(s: &mut Shared, pid: u32, reason: &str) {
+    s.danger_pids.insert(pid);
+    s.danger_reason.insert(pid, reason.to_string());
+}
+
+/// 写入一条告警；若为新告警则记录候选处置动作
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_alert(
+    s: &mut Shared,
+    actions: &mut Vec<Action>,
+    sev: Severity,
+    cat: &str,
+    title: &str,
+    detail: &str,
+    pid: Option<u32>,
+    ip: Option<String>,
+    dedup: String,
+) {
+    push_alert_with_attack(
+        s,
+        actions,
+        sev,
+        cat,
+        title,
+        detail,
+        pid,
+        ip,
+        dedup,
+        Vec::new(),
+    );
+}
+
+/// 写入一条带 ATT&CK 标签的告警；若为新告警则记录候选处置动作
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_alert_with_attack(
+    s: &mut Shared,
+    actions: &mut Vec<Action>,
+    sev: Severity,
+    cat: &str,
+    title: &str,
+    detail: &str,
+    pid: Option<u32>,
+    ip: Option<String>,
+    dedup: String,
+    attack: Vec<String>,
+) {
+    if let Some(id) = s.raise_tagged(sev, cat, title, detail, pid, ip.clone(), dedup, attack) {
+        actions.push(Action {
+            id,
+            pid,
+            ip,
+            sev,
+            expected_exe: None,
+        });
+    }
+}
+
+/// 对一次采集快照执行全部检测规则，并触发可选自动处置
+pub fn evaluate(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
+    let settings = { shared.lock().unwrap().settings.clone() };
+    let mut actions: Vec<Action> = Vec::new();
+    {
+        let mut s = shared.lock().unwrap();
+        s.scan_count += 1;
+        s.procs = snap.procs.clone();
+        s.conns = snap.con.clone();
+        s.services = snap.svc.clone();
+        s.raw_events = snap.evt.clone();
+        s.last_scan = now_str();
+        s.danger_pids.clear();
+        s.danger_reason.clear();
+
+        let mut by_pid: HashMap<u32, &ProcInfo> = HashMap::new();
+        for p in &snap.procs {
+            by_pid.insert(p.process_id, p);
+        }
+
+        s.collect_warning = snap.warnings.join("；");
+
+        rules_process::detect_processes(&mut s, &mut actions, snap, &by_pid);
+        rules_persistence::detect_events(&mut s, &mut actions, snap);
+        rules_persistence::detect_services(&mut s, &mut actions, snap);
+        rules_network::detect_network(&mut s, &mut actions, snap, &by_pid, &settings);
+        rules_signature::evaluate(&mut s, snap, &mut actions);
+        super::posture::evaluate(&mut s, snap);
+        s.flow_chains = super::super::correlate::build_chains(snap, &s.alerts);
+
+        // 为待处置动作补齐期望进程路径，供执行前身份校验
+        for a in &mut actions {
+            if let Some(pid) = a.pid {
+                a.expected_exe = by_pid.get(&pid).and_then(|p| p.executable_path.clone());
+            }
+        }
+
+        refresh_risk(&mut s);
+    }
+
+    // 危险进程实时内存扫描与可疑外联在线威胁情报查询（异步，不阻塞检测循环）
+    crate::core::memscan::auto_scan_danger_pids(shared);
+    crate::core::intel::enrich_async(shared, snap);
+
+    // 严重告警：在自动处置之前先采集现场与进程内存
+    crate::core::forensics::capture_on_critical(shared, snap, &actions);
+
+    apply_actions(shared, &settings, actions);
+}

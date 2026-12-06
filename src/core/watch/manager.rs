@@ -1,0 +1,354 @@
+//! 监控线程管理 / Watch thread manager
+//!
+//! EDR 行为检测三件套：
+//! 1. 诱饵蜜罐文件（.ransomguard_canary_*）：被修改/改名/删除即判定勒索行为
+//! 2. 勒索后缀命中 + 10 秒内批量改名/写入突发
+//! 3. macOS LaunchAgents / LaunchDaemons 持久化配置变更
+
+use std::path::Path;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use notify::{recommended_watcher, Event, RecursiveMode, Watcher};
+
+use crate::config::config_dir;
+use crate::constants::limits::{
+    BURST_THRESHOLD_MIN, DIR_SCENARIO_BLACKHOLE_SECS, ENTROPY_SAMPLE_BYTES, ENTROPY_THRESHOLD,
+    SCENARIO_BLACKHOLE_SECS, SCENARIO_LEAK_SPEED_SECS, WATCH_POLL_TIMEOUT_MS,
+};
+use crate::core::detect::scenario::{Overflow, Scenario, ScenarioEngine};
+use crate::core::util::file::sample_file_entropy;
+use crate::core::util::text::truncate;
+use crate::model::*;
+use crate::platform;
+
+use super::burst::BurstWindow;
+use super::canary::{
+    ensure_canaries, guess_process_for_watcher, is_canary_path, list_canaries, verify_canary,
+};
+use super::filters::{
+    filter_own_paths, is_noise, is_remove_event, is_rename_event, normalize_extensions,
+    suspicious_extension, ten_min_bucket,
+};
+use super::persistence::is_persistence_path;
+
+/// 启动文件系统监控与诱饵文件
+pub fn start(shared: Arc<Mutex<Shared>>) {
+    let (dirs, exts, threshold) = {
+        let s = shared.lock().unwrap();
+        (
+            s.settings.watch_dirs.clone(),
+            s.settings.watch_exts.clone(),
+            s.settings.burst_threshold.max(BURST_THRESHOLD_MIN),
+        )
+    };
+    let persist_dirs = platform::persistence_watch_dirs();
+
+    thread::spawn(move || {
+        let canary_count = ensure_canaries(&dirs);
+        let canary_infos = list_canaries(&dirs);
+        {
+            let mut s = shared.lock().unwrap();
+            s.canary_count = canary_count;
+            s.canaries = canary_infos;
+        }
+
+        let (tx, rx) = mpsc::channel::<Result<Event, notify::Error>>();
+        let mut watcher = match recommended_watcher(move |res| {
+            let _ = tx.send(res);
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                let mut s = shared.lock().unwrap();
+                s.watcher_status = format!("文件监控启动失败: {e}");
+                s.log(format!("文件监控启动失败: {e}"));
+                return;
+            }
+        };
+
+        let mut watched = 0usize;
+        for d in &dirs {
+            let p = Path::new(d);
+            if p.exists() && watcher.watch(p, RecursiveMode::Recursive).is_ok() {
+                watched += 1;
+            }
+        }
+        // macOS 额外监听 launchd 持久化目录（非递归）
+        let mut persist_watched = 0usize;
+        for d in &persist_dirs {
+            let p = Path::new(d);
+            if p.exists() && watcher.watch(p, RecursiveMode::NonRecursive).is_ok() {
+                persist_watched += 1;
+            }
+        }
+
+        {
+            let mut s = shared.lock().unwrap();
+            if watched == 0 && persist_watched == 0 {
+                s.watcher_status = "文件监控未启动: 无可用监控目录".to_string();
+                s.log("文件监控未启动: 无可用监控目录（请检查防护设置中的监控目录）".into());
+                return;
+            }
+            s.watcher_status = format!(
+                "文件监控中: {} 个目录 · {} 个诱饵 · {} 个持久化目录",
+                watched, canary_count, persist_watched
+            );
+        }
+
+        let exts_l = normalize_extensions(&exts);
+        let mut window = BurstWindow::new();
+        let leak_speed = Duration::from_secs(SCENARIO_LEAK_SPEED_SECS);
+        // CrowdSec 风格行为场景：全局突发 + 目录级批量重命名 + 目录级批量删除
+        let global_burst = Scenario {
+            id: "file-burst",
+            title: "文件批量改名/写入（疑似批量加密）",
+            severity: Severity::Critical,
+            capacity: threshold,
+            leak_speed,
+            blackhole: Duration::from_secs(SCENARIO_BLACKHOLE_SECS),
+            attack: &["T1486"],
+        };
+        let dir_capacity = (threshold / 2).max(5);
+        let dir_rename_burst = Scenario {
+            id: "dir-rename-burst",
+            title: "目录内批量重命名（疑似批量加密）",
+            severity: Severity::Critical,
+            capacity: dir_capacity,
+            leak_speed,
+            blackhole: Duration::from_secs(DIR_SCENARIO_BLACKHOLE_SECS),
+            attack: &["T1486"],
+        };
+        let dir_delete_burst = Scenario {
+            id: "dir-delete-burst",
+            title: "目录内批量删除文件（疑似数据破坏）",
+            severity: Severity::Critical,
+            capacity: dir_capacity,
+            leak_speed,
+            blackhole: Duration::from_secs(DIR_SCENARIO_BLACKHOLE_SECS),
+            attack: &["T1485"],
+        };
+        let mut engine = ScenarioEngine::new();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(WATCH_POLL_TIMEOUT_MS)) {
+                Ok(Ok(ev)) => {
+                    let is_rename = is_rename_event(&ev.kind);
+                    let is_remove = is_remove_event(&ev.kind);
+                    // 排除本程序自身数据目录（配置 / 审计日志 / 告警导出），避免自我扰动误报
+                    let own_dir = config_dir().to_string_lossy().to_ascii_lowercase();
+                    let paths = filter_own_paths(ev.paths, &own_dir);
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    // 忽略仅访问/元数据事件，避免 Spotlight/备份扫描误报蜜罐
+                    if is_noise(&ev.kind) {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    let rate = window.record(now);
+                    let bucket = ten_min_bucket();
+
+                    let mut suspicious_hit: Option<(String, String)> = None;
+                    let mut canary_hit: Option<String> = None;
+                    let mut plist_hit: Option<String> = None;
+                    let mut overflows: Vec<Overflow> = Vec::new();
+                    for p in &paths {
+                        let ps = p.display().to_string();
+                        // 场景引擎：全局突发 + 目录级重命名/删除突发
+                        if let Some(o) = engine.record(&global_burst, "global", &ps, now) {
+                            overflows.push(o);
+                        }
+                        if let Some(parent) = p.parent() {
+                            let dir_key = parent.display().to_string();
+                            if is_rename {
+                                if let Some(o) = engine.record(&dir_rename_burst, &dir_key, &ps, now) {
+                                    overflows.push(o);
+                                }
+                            }
+                            if is_remove {
+                                if let Some(o) = engine.record(&dir_delete_burst, &dir_key, &ps, now) {
+                                    overflows.push(o);
+                                }
+                            }
+                        }
+                        if is_canary_path(p) && canary_hit.is_none() {
+                            canary_hit = Some(ps.clone());
+                        }
+                        if is_persistence_path(p) && plist_hit.is_none() {
+                            plist_hit = Some(ps.clone());
+                        }
+                        if suspicious_hit.is_none() {
+                            if let Some(ext) = suspicious_extension(p, &exts_l) {
+                                suspicious_hit = Some((ps.clone(), ext));
+                            }
+                        }
+                    }
+                    // 诱饵完整性校验与文件熵采样在持锁前完成，避免阻塞 UI
+                    let canary_detail = canary_hit
+                        .as_ref()
+                        .map(|p| verify_canary(Path::new(p)));
+                    let suspicious_entropy = suspicious_hit
+                        .as_ref()
+                        .and_then(|(p, _)| sample_file_entropy(Path::new(p), ENTROPY_SAMPLE_BYTES));
+
+                    {
+                        let mut s = shared.lock().unwrap();
+                        s.file_total += 1;
+                        s.file_rate = rate;
+
+                        if let Some(p) = canary_hit {
+                            s.last_file_hit = p.clone();
+                            let (tampered, entropy) =
+                                canary_detail.unwrap_or((true, None));
+                            let exists = Path::new(&p).exists();
+                            let state = if exists {
+                                if tampered { "内容哈希不一致" } else { "事件触发" }
+                            } else {
+                                "文件已被删除/改名"
+                            };
+                            let action = if is_rename {
+                                "改名"
+                            } else if is_remove {
+                                "删除"
+                            } else {
+                                "写入修改"
+                            };
+                            let now = chrono::Local::now()
+                                .format("%Y-%m-%d %H:%M:%S")
+                                .to_string();
+                            let found = guess_process_for_watcher(&s.procs, &s.danger_pids, &p);
+                            let (attacker_pid, attacker, attacker_detail) = match found {
+                                Some((pid, name, detail)) => (Some(pid), name, detail),
+                                None => (
+                                    None,
+                                    "未知进程".to_string(),
+                                    "文件系统事件未携带 PID（接入 --esf-feed 可精确归因进程）"
+                                        .to_string(),
+                                ),
+                            };
+                            // 同步诱饵列表中的异常状态与攻击进程，供「蜜罐诱饵」页面查看
+                            if let Some(info) = s.canaries.iter_mut().find(|c| c.path == p) {
+                                info.state = if !exists {
+                                    "已被删除".to_string()
+                                } else if tampered {
+                                    "已被篡改".to_string()
+                                } else {
+                                    "访问触发".to_string()
+                                };
+                                info.size = if exists {
+                                    std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                info.record_hit(
+                                    attacker_pid,
+                                    &attacker,
+                                    &attacker_detail,
+                                    action,
+                                    &now,
+                                );
+                            }
+                            let ent = entropy
+                                .map(|e| format!(" | 熵值 {:.2}/8.0", e))
+                                .unwrap_or_default();
+                            let pid_desc = attacker_pid
+                                .map(|pid| format!("{} (PID {pid})", attacker))
+                                .unwrap_or_else(|| attacker.clone());
+                            s.raise_tagged(
+                                Severity::Critical,
+                                "文件",
+                                "诱饵文件被篡改（高度疑似勒索加密）",
+                                &format!(
+                                    "蜜罐文件: {} | 状态: {} | 进程: {} | 操作: {}{}",
+                                    truncate(&p, 220),
+                                    state,
+                                    pid_desc,
+                                    action,
+                                    ent
+                                ),
+                                attacker_pid,
+                                None,
+                                format!("canary:{}:{bucket}", p),
+                                vec!["T1486".into()],
+                            );
+                            refresh_risk(&mut s);
+                        }
+                        if let Some(p) = suspicious_hit {
+                            s.file_suspicious += 1;
+                            s.last_file_hit = p.0.clone();
+                            let ent = suspicious_entropy
+                                .map(|e| {
+                                    let high = if e >= ENTROPY_THRESHOLD {
+                                        "（高熵，疑似已加密）"
+                                    } else {
+                                        ""
+                                    };
+                                    format!(" | 熵值 {:.2}/8.0{}", e, high)
+                                })
+                                .unwrap_or_default();
+                            s.raise_tagged(
+                                Severity::Critical,
+                                "文件",
+                                "检测到勒索加密后缀文件",
+                                &format!("文件: {}{}", truncate(&p.0, 220), ent),
+                                None,
+                                None,
+                                format!("ext:{}:{bucket}", p.1),
+                                vec!["T1486".into()],
+                            );
+                            refresh_risk(&mut s);
+                        }
+                        if let Some(p) = plist_hit {
+                            s.raise_tagged(
+                                Severity::High,
+                                "持久化",
+                                "launchd 持久化配置变更",
+                                &format!("plist: {}", truncate(&p, 220)),
+                                None,
+                                None,
+                                format!("plist:{}:{bucket}", p),
+                                vec!["T1543.001".into()],
+                            );
+                            refresh_risk(&mut s);
+                        }
+                        // 场景引擎溢出告警
+                        for o in overflows {
+                            let secs = o.blackhole_secs.max(1) as i64;
+                            let bucket_id = chrono::Local::now().timestamp() / secs;
+                            let dedup = format!(
+                                "scenario:{}:{}:{}",
+                                o.scenario_id, o.group, bucket_id
+                            );
+                            s.raise_tagged(
+                                o.severity,
+                                "文件",
+                                o.title,
+                                &format!(
+                                    "范围: {} | 10 秒内累计 {} 个不同文件事件（共 {} 次）",
+                                    truncate(&o.group, 180),
+                                    o.distinct,
+                                    o.count
+                                ),
+                                None,
+                                None,
+                                dedup,
+                                o.attack.clone(),
+                            );
+                            refresh_risk(&mut s);
+                        }
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    let rate = window.prune(now);
+                    engine.prune(now, Duration::from_secs(3600));
+                    let mut s = shared.lock().unwrap();
+                    s.file_rate = rate;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+}

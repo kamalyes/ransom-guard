@@ -1,0 +1,128 @@
+//! 用户配置模型 / User settings model
+
+use serde::{Deserialize, Serialize};
+
+use crate::constants::extensions::DEFAULT_WATCH_EXTS;
+use crate::constants::limits::{BLOCK_TTL_DEFAULT, BURST_THRESHOLD_DEFAULT};
+use crate::constants::network::DEFAULT_BLACKLIST;
+use crate::constants::paths::default_watch_dirs;
+
+/// 用户可调设置（持久化到 config.json）
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub shield_enabled: bool,
+    pub auto_kill: bool,
+    pub auto_block_ip: bool,
+    /// 严重告警触发自动现场取证（进程内存转储 + 快照），默认开启
+    pub auto_forensics: bool,
+    pub demo: bool,
+    pub blacklist: Vec<String>,
+    pub watch_dirs: Vec<String>,
+    pub watch_exts: Vec<String>,
+    pub burst_threshold: usize,
+    /// 出站 IP 封禁决策 TTL（秒），到期自动解除封禁
+    pub block_ttl_secs: u64,
+    /// 高危/严重告警外发通知（钉钉 / 企业微信机器人）
+    pub notify_enabled: bool,
+    pub dingtalk_webhook: String,
+    pub wecom_webhook: String,
+    /// 威胁情报同步发现新增 IOC 时推送摘要（与告警推送共用通道）
+    pub notify_intel_sync: bool,
+    /// 自我防护：禁止其它应用删除/卸载/篡改程序与自启配置（关闭与卸载需授权码）
+    pub self_protect: bool,
+    /// 本机授权码（离线 Ed25519 签名，绑定机器码与有效期）
+    pub license_code: String,
+    /// 界面主题配色：slate / aurora / violet / ember / light
+    pub theme: String,
+    /// SQLite 事件存储：告警与关键事件落盘到 events.db，重启后恢复
+    pub sqlite_enabled: bool,
+    /// SQLite 事件保留天数（1–365）
+    pub event_retention_days: u64,
+    /// 云端威胁情报：启用 IOC 订阅同步与在线信誉查询
+    pub intel_enabled: bool,
+    /// abuse.ch 统一 Auth-Key（MalwareBazaar / ThreatFox / URLhaus 共用）
+    pub abusech_auth_key: String,
+    /// 内置情报源开关：MalwareBazaar（需 abuse.ch Auth-Key）
+    pub intel_source_malwarebazaar: bool,
+    /// 内置情报源开关：ThreatFox（需 abuse.ch Auth-Key）
+    pub intel_source_threatfox: bool,
+    /// 内置情报源开关：URLhaus（需 abuse.ch Auth-Key）
+    pub intel_source_urlhaus: bool,
+    /// 内置情报源开关：TweetFeed（免 Key）
+    pub intel_source_tweetfeed: bool,
+    /// 内置情报源开关：ThreatFeeds.io 免费源聚合（免 Key）
+    pub intel_source_threatfeeds: bool,
+    /// 情报订阅自动刷新间隔（小时）
+    pub intel_refresh_hours: u64,
+    /// 自定义 IOC 订阅源：HTTP(S) URL、本地文件路径或 file:// URI
+    pub intel_feed_url: String,
+    /// VirusTotal API Key（可选，用于 IP / 文件哈希信誉查询）
+    pub virustotal_api_key: String,
+    /// AbuseIPDB API Key（可选，用于 IP 信誉查询）
+    pub abuseipdb_api_key: String,
+    /// 进程内存扫描：命中黑名单/情报 IP、勒索标记字符串时告警
+    pub memscan_enabled: bool,
+    /// ESF AUTH 双向拦截：对诱饵与勒索后缀的写入/改名/删除返回 deny
+    pub file_guard_enabled: bool,
+    /// ESF AUTH_EXEC 执行拦截：按代码签名策略返回 allow / deny
+    pub exec_guard_enabled: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            shield_enabled: true,
+            auto_kill: true,
+            auto_block_ip: true,
+            auto_forensics: true,
+            demo: false,
+            blacklist: DEFAULT_BLACKLIST.iter().map(|s| (*s).to_string()).collect(),
+            watch_dirs: default_watch_dirs(),
+            watch_exts: DEFAULT_WATCH_EXTS.iter().map(|s| (*s).to_string()).collect(),
+            burst_threshold: BURST_THRESHOLD_DEFAULT,
+            block_ttl_secs: BLOCK_TTL_DEFAULT,
+            notify_enabled: false,
+            dingtalk_webhook: String::new(),
+            wecom_webhook: String::new(),
+            notify_intel_sync: false,
+            self_protect: true,
+            license_code: String::new(),
+            theme: "slate".to_string(),
+            sqlite_enabled: true,
+            event_retention_days: 30,
+            intel_enabled: true,
+            abusech_auth_key: String::new(),
+            intel_source_malwarebazaar: true,
+            intel_source_threatfox: true,
+            intel_source_urlhaus: true,
+            intel_source_tweetfeed: true,
+            intel_source_threatfeeds: true,
+            intel_refresh_hours: 6,
+            intel_feed_url: String::new(),
+            virustotal_api_key: String::new(),
+            abuseipdb_api_key: String::new(),
+            memscan_enabled: true,
+            file_guard_enabled: true,
+            exec_guard_enabled: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_are_safe() {
+        let s = Settings::default();
+        assert!(s.shield_enabled);
+        assert!(s.auto_kill);
+        assert!(s.auto_block_ip);
+        assert!(s.auto_forensics);
+        assert!(!s.demo);
+        assert_eq!(s.burst_threshold, BURST_THRESHOLD_DEFAULT);
+        assert!(!s.blacklist.is_empty());
+        assert!(!s.watch_exts.is_empty());
+    }
+}

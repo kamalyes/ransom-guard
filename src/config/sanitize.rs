@@ -1,0 +1,205 @@
+//! 配置清洗与校验 / Config sanitization and validation
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use crate::constants::limits::{
+    BLOCK_TTL_DEFAULT, BLOCK_TTL_MAX, BLOCK_TTL_MIN, BURST_THRESHOLD_DEFAULT, BURST_THRESHOLD_MAX,
+    BURST_THRESHOLD_MIN, MAX_BLACKLIST_IPS, MAX_EXT_LEN, MAX_WATCH_DIRS, MAX_WATCH_EXTS,
+};
+use crate::model::Settings;
+
+/// 校验并清洗配置：黑名单仅保留合法 IP，监控目录仅保留绝对路径，扩展名规范化，阈值限幅
+pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    // 黑名单：合法且可封禁的 IP，去重并规范化
+    let mut ips = Vec::new();
+    let mut seen_ip = HashSet::new();
+    let mut dropped_ip = 0usize;
+    for raw in &s.blacklist {
+        match crate::core::respond::guard::validate_ip(raw) {
+            Ok(ip) if seen_ip.insert(ip.clone()) => {
+                if ips.len() < MAX_BLACKLIST_IPS {
+                    ips.push(ip);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => dropped_ip += 1,
+        }
+    }
+    if dropped_ip > 0 {
+        warnings.push(format!("已忽略 {dropped_ip} 个非法黑名单 IP"));
+    }
+    s.blacklist = ips;
+
+    // 监控目录：仅保留绝对路径并去重
+    let mut dirs = Vec::new();
+    let mut seen_dir = HashSet::new();
+    let mut dropped_dir = 0usize;
+    for raw in &s.watch_dirs {
+        let d = raw.trim();
+        let p = PathBuf::from(d);
+        if d.is_empty() || !p.is_absolute() {
+            dropped_dir += 1;
+            continue;
+        }
+        let key = d.to_string();
+        if seen_dir.insert(key) && dirs.len() < MAX_WATCH_DIRS {
+            dirs.push(d.to_string());
+        }
+    }
+    if dropped_dir > 0 {
+        warnings.push(format!("已忽略 {dropped_dir} 个非绝对监控目录"));
+    }
+    s.watch_dirs = dirs;
+
+    // 勒索后缀：统一小写并确保以 . 开头，仅允许字母数字与下划线
+    let mut exts = Vec::new();
+    let mut seen_ext = HashSet::new();
+    let mut dropped_ext = 0usize;
+    for raw in &s.watch_exts {
+        let e = raw.trim().to_ascii_lowercase();
+        let e = if e.starts_with('.') { e } else { format!(".{e}") };
+        let body = &e[1..];
+        let ok = !body.is_empty()
+            && body.len() <= MAX_EXT_LEN
+            && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ok {
+            dropped_ext += 1;
+            continue;
+        }
+        if seen_ext.insert(e.clone()) && exts.len() < MAX_WATCH_EXTS {
+            exts.push(e);
+        }
+    }
+    if dropped_ext > 0 {
+        warnings.push(format!("已忽略 {dropped_ext} 个非法后缀规则"));
+    }
+    s.watch_exts = exts;
+
+    // 突发阈值限幅，防止设为 0/极大值导致告警风暴或失效
+    if !(BURST_THRESHOLD_MIN..=BURST_THRESHOLD_MAX).contains(&s.burst_threshold) {
+        warnings.push(format!(
+            "突发阈值 {} 越界，已修正为 {}",
+            s.burst_threshold, BURST_THRESHOLD_DEFAULT
+        ));
+        s.burst_threshold = BURST_THRESHOLD_DEFAULT;
+    }
+
+    // 封禁 TTL 限幅，避免设为 0 导致立即解封或过大导致长期误封
+    if !(BLOCK_TTL_MIN..=BLOCK_TTL_MAX).contains(&s.block_ttl_secs) {
+        warnings.push(format!(
+            "封禁 TTL {} 秒越界，已修正为 {} 秒",
+            s.block_ttl_secs, BLOCK_TTL_DEFAULT
+        ));
+        s.block_ttl_secs = BLOCK_TTL_DEFAULT;
+    }
+
+    // 威胁情报订阅源：允许 http(s) / file:// / 绝对路径，其他值清空
+    let feed = s.intel_feed_url.trim().to_string();
+    if !feed.is_empty() {
+        let is_url = feed.starts_with("http://")
+            || feed.starts_with("https://")
+            || feed.starts_with("file://");
+        let is_abs = PathBuf::from(&feed).is_absolute();
+        if is_url || is_abs {
+            s.intel_feed_url = feed;
+        } else {
+            warnings.push("威胁情报订阅源需为 http(s) / file:// 或绝对路径，已清空".into());
+            s.intel_feed_url.clear();
+        }
+    } else {
+        s.intel_feed_url.clear();
+    }
+    let auth_key = s.abusech_auth_key.trim().to_string();
+    if !auth_key.is_empty()
+        && !auth_key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        warnings.push("abuse.ch Auth-Key 含非法字符，已清空".into());
+        s.abusech_auth_key.clear();
+    } else {
+        s.abusech_auth_key = auth_key;
+    }
+    if !(1..=72).contains(&s.intel_refresh_hours) {
+        warnings.push(format!(
+            "情报刷新间隔 {} 小时越界，已修正为 6 小时",
+            s.intel_refresh_hours
+        ));
+        s.intel_refresh_hours = 6;
+    }
+    s.virustotal_api_key = s.virustotal_api_key.trim().to_string();
+    s.abuseipdb_api_key = s.abuseipdb_api_key.trim().to_string();
+    s.license_code = s.license_code.trim().to_string();
+    if s.license_code.len() > 4096 {
+        warnings.push("授权码长度异常，已清空".into());
+        s.license_code.clear();
+    }
+    let theme = s.theme.trim().to_ascii_lowercase();
+    if ["slate", "aurora", "violet", "ember", "light"].contains(&theme.as_str()) {
+        s.theme = theme;
+    } else {
+        if !theme.is_empty() {
+            warnings.push(format!("未知主题 {theme}，已回退深空蓝"));
+        }
+        s.theme = "slate".to_string();
+    }
+    if !(1..=365).contains(&s.event_retention_days) {
+        warnings.push(format!(
+            "事件保留天数 {} 越界，已修正为 30 天",
+            s.event_retention_days
+        ));
+        s.event_retention_days = 30;
+    }
+
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_settings_filters_unsafe_values() {
+        let mut s = Settings {
+            blacklist: vec![
+                " 203.0.113.66 ".into(),
+                "not-an-ip".into(),
+                "127.0.0.1".into(),
+                "203.0.113.66".into(),
+            ],
+            watch_dirs: vec![
+                "/Users/a/Documents".into(),
+                "relative/path".into(),
+                "/Users/a/Documents".into(),
+            ],
+            watch_exts: vec![
+                "sorry1".into(),
+                ".LOCKED".into(),
+                ".bad ext".into(),
+                "..".into(),
+            ],
+            burst_threshold: 0,
+            ..Settings::default()
+        };
+        let warnings = sanitize_settings(&mut s);
+        assert_eq!(s.blacklist, vec!["203.0.113.66"]);
+        assert_eq!(s.watch_dirs, vec!["/Users/a/Documents"]);
+        assert_eq!(s.watch_exts, vec![".sorry1", ".locked"]);
+        assert_eq!(s.burst_threshold, BURST_THRESHOLD_DEFAULT);
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn sanitize_clamps_block_ttl() {
+        let mut s = Settings {
+            block_ttl_secs: 0,
+            ..Settings::default()
+        };
+        let warnings = sanitize_settings(&mut s);
+        assert_eq!(s.block_ttl_secs, BLOCK_TTL_DEFAULT);
+        assert!(warnings.iter().any(|w| w.contains("封禁 TTL")));
+    }
+}

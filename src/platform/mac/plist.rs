@@ -1,0 +1,91 @@
+//! macOS launchd plist 解析 / macOS launchd plist parsing
+
+use std::path::PathBuf;
+
+use crate::model::ServiceInfo;
+
+/// 扫描 launchd plist，提取持久化程序路径用于检测
+pub fn collect_launchd_services() -> Vec<ServiceInfo> {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/Library/LaunchAgents"),
+        PathBuf::from("/Library/LaunchDaemons"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join("Library/LaunchAgents"));
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut scanned = 0usize;
+        for entry in entries.flatten() {
+            if scanned >= 200 {
+                break;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("plist") {
+                continue;
+            }
+            match std::fs::metadata(&path) {
+                Ok(m) if m.len() <= 256 * 1024 => {}
+                _ => continue,
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            scanned += 1;
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let label = extract_plist_string(&text, "Label").unwrap_or_else(|| stem.clone());
+            let program = extract_plist_string(&text, "Program")
+                .or_else(|| extract_plist_string(&text, "ProgramArguments"))
+                .unwrap_or_default();
+            out.push(ServiceInfo {
+                name: label.clone(),
+                display_name: label,
+                state: "Loaded".into(),
+                start_mode: "launchd".into(),
+                path_name: if program.is_empty() {
+                    None
+                } else {
+                    Some(program)
+                },
+            });
+        }
+    }
+    out
+}
+
+/// 无正则提取 plist 中 `<key>key</key>` 后第一个 `<string>` 的值
+fn extract_plist_string(text: &str, key: &str) -> Option<String> {
+    let key_pat = format!("<key>{key}</key>");
+    let idx = text.find(&key_pat)?;
+    let after = &text[idx + key_pat.len()..];
+    let start = after.find("<string>")?;
+    let rest = &after[start + "<string>".len()..];
+    let end = rest.find("</string>")?;
+    let value = rest[..end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_plist_values() {
+        let plist = r#"<plist><dict><key>Label</key><string>com.evil.agent</string><key>ProgramArguments</key><array><string>/tmp/evil</string><string>--run</string></array></dict></plist>"#;
+        assert_eq!(extract_plist_string(plist, "Label").as_deref(), Some("com.evil.agent"));
+        assert_eq!(extract_plist_string(plist, "ProgramArguments").as_deref(), Some("/tmp/evil"));
+    }
+}

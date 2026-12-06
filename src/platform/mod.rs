@@ -1,0 +1,101 @@
+//! 平台抽象层 / Platform abstraction layer
+//!
+//! 统一封装各操作系统的采集与响应能力，保证检测引擎与 UI 与平台解耦：
+//! - `win/`：PowerShell/CIM 采集 + Win32 进程身份校验 + taskkill/netsh
+//! - `mac/`：ps/lsof 采集 + libproc 身份校验 + kill/route 黑洞封禁
+//! - `other.rs`：其它平台降级实现（仅演示与 UI 预览）
+
+use crate::model::{CodeSignature, Snapshot, SystemPosture};
+
+#[cfg(target_os = "windows")]
+mod win;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+mod other;
+
+#[cfg(target_os = "windows")]
+use win as imp;
+#[cfg(target_os = "macos")]
+use mac as imp;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use other as imp;
+
+/// 当前运行平台标识，用于 UI 展示与日志
+pub fn platform_name() -> &'static str {
+    match imp::platform_name() {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        other => other,
+    }
+}
+
+/// 当前平台是否支持真实采集与处置（Windows / macOS）
+pub fn supported() -> bool {
+    imp::supported()
+}
+
+/// 采集一次系统快照（进程 / 连接 / 服务与持久化项）
+pub fn collect_snapshot() -> Result<Snapshot, String> {
+    imp::collect_snapshot()
+}
+
+/// 采集主机安全基线（补丁 / 暴露面 / 防护状态），由采集服务低频缓存
+pub fn collect_posture() -> Result<SystemPosture, String> {
+    imp::collect_posture()
+}
+
+/// 安全结束进程：先校验受保护进程、再校验 PID 当前镜像路径，避免误杀与 PID 复用
+pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+    imp::kill_process(pid, expected_exe)
+}
+
+/// 安全封禁出站 IP：校验 IP 合法性后执行平台防火墙/路由封禁
+pub fn block_ip(ip: &str) -> Result<String, String> {
+    imp::block_ip(ip)
+}
+
+/// 解除出站 IP 封禁（Decision 到期或手动撤销）
+pub fn unblock_ip(ip: &str) -> Result<String, String> {
+    imp::unblock_ip(ip)
+}
+
+/// 监听持久化目录（macOS LaunchAgents / LaunchDaemons，Windows 无文件级持久化目录）
+pub fn persistence_watch_dirs() -> Vec<String> {
+    imp::persistence_watch_dirs()
+}
+
+/// 判断 PID 对应进程是否存活（用于单实例锁的陈旧锁清理）
+pub fn process_alive(pid: u32) -> bool {
+    imp::process_alive(pid)
+}
+
+/// 查询 PID 的进程名与可执行文件路径（用于诱饵访问/攻击进程归因）
+pub fn process_identity(pid: u32) -> Option<(String, String)> {
+    imp::process_identity(pid)
+}
+
+/// 读取可执行文件代码签名（仅 macOS 支持，其他平台返回 None）
+pub fn inspect_code_signature(path: &str) -> Option<CodeSignature> {
+    imp::inspect_code_signature(path)
+}
+
+/// 可执行文件 SHA-256（带缓存，仅 macOS 实现；其他平台返回 None）
+pub fn binary_sha256(path: &str) -> Option<String> {
+    imp::binary_sha256(path)
+}
+
+/// 叶子签名证书 SHA-256（带缓存，仅 macOS 实现；其他平台返回 None）
+pub fn leaf_cert_sha256(path: &str) -> Option<String> {
+    imp::leaf_cert_sha256(path)
+}
+
+/// 当前平台是否支持代码签名读取
+pub fn signature_supported() -> bool {
+    imp::signature_supported()
+}
+
+/// EndpointSecurity 状态描述
+pub fn esf_status() -> String {
+    imp::esf_status()
+}

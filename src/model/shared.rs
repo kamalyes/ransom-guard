@@ -1,0 +1,323 @@
+//! 后台线程与 UI 共享状态 / Shared runtime state
+
+use std::collections::{HashMap, HashSet};
+
+use crate::config::load_settings_with_warnings;
+use crate::constants::limits::{DEDUP_CAPACITY, HISTORY_INITIAL, MAX_ALERTS, MAX_AUTO_LOG};
+use crate::core::audit::append_audit;
+use crate::core::util::time::now_hms;
+use crate::model::{
+    Alert, CheckItem, ConnInfo, Decision, EventInfo, FlowChain, ProcInfo, ServiceInfo, Settings,
+    Severity, SystemPosture,
+};
+
+/// 后台线程与 UI 共享的状态
+/// ESF 实时事件流统计（供界面展示）
+#[derive(Clone, Debug, Default)]
+pub struct EsfStats {
+    pub processed: u64,
+    pub errors: u64,
+    pub exec_events: u64,
+    pub file_events: u64,
+    pub auth_allowed: u64,
+    pub auth_denied: u64,
+    pub last_event_at: String,
+}
+
+impl EsfStats {
+    pub fn touch(&mut self) {
+        self.last_event_at = chrono::Local::now().format("%H:%M:%S").to_string();
+    }
+
+    pub fn summary(&self) -> String {
+        if self.processed == 0 && self.errors == 0 && self.last_event_at.is_empty() {
+            return "未接入事件流".into();
+        }
+        format!(
+            "处理 {} 条 · exec {} · 文件 {} · allow {} · deny {} · 错误 {} · 最近 {}",
+            self.processed,
+            self.exec_events,
+            self.file_events,
+            self.auth_allowed,
+            self.auth_denied,
+            self.errors,
+            if self.last_event_at.is_empty() {
+                "-"
+            } else {
+                &self.last_event_at
+            }
+        )
+    }
+}
+
+pub struct Shared {
+    pub procs: Vec<ProcInfo>,
+    pub conns: Vec<ConnInfo>,
+    pub services: Vec<ServiceInfo>,
+    pub raw_events: Vec<EventInfo>,
+    pub alerts: Vec<Alert>,
+    pub danger_pids: HashSet<u32>,
+    pub danger_reason: HashMap<u32, String>,
+    pub risk: u8,
+    pub history: Vec<u8>,
+    pub last_scan: String,
+    pub scan_count: u64,
+    pub file_rate: usize,
+    pub file_total: u64,
+    pub file_suspicious: u64,
+    pub last_file_hit: String,
+    pub auto_log: Vec<String>,
+    pub settings: Settings,
+    pub collect_error: String,
+    pub collect_warning: String,
+    pub watcher_status: String,
+    pub canary_count: usize,
+    /// 已部署蜜罐诱饵列表（供界面查看与状态展示）
+    pub canaries: Vec<crate::model::CanaryInfo>,
+    pub checks: Vec<CheckItem>,
+    pub posture: Option<SystemPosture>,
+    pub posture_at: String,
+    pub posture_error: String,
+    pub flow_chains: Vec<FlowChain>,
+    /// 带 TTL 的封禁决策（Decision / Bouncer）
+    pub decisions: Vec<Decision>,
+    pub next_decision_id: u64,
+    /// 云端威胁情报存储（IOC 列表与 API 查询缓存）
+    pub intel: crate::core::intel::IntelStore,
+    /// 威胁情报状态摘要（供 UI 展示）
+    pub intel_status: String,
+    /// SQLite 事件存储（可选，演示/关闭/打开失败时为 None）
+    pub store: Option<crate::core::store::EventStore>,
+    /// SQLite 事件存储状态摘要（供 UI 展示）
+    pub sqlite_status: String,
+    /// ESF 事件流处理统计
+    pub esf_stats: EsfStats,
+    /// ESF fork 事件维护的 PID → 父 PID 映射（用于告警中的进程链展示）
+    pub esf_parents: HashMap<u32, u32>,
+    seen: HashSet<String>,
+    next_id: u64,
+}
+
+impl Shared {
+    pub fn new(demo: bool) -> Self {
+        let (mut settings, mut warnings) = load_settings_with_warnings();
+        if demo {
+            settings.demo = true;
+        }
+        let intel = crate::core::intel::load_store();
+        let intel_status = intel.summary();
+        // SQLite 事件存储：关闭、演示模式不落盘；打开失败回退内存并记录状态
+        let store_path = crate::core::store::events_db_path();
+        let (store, sqlite_status, restored_alerts) = if demo || !settings.sqlite_enabled {
+            (
+                None,
+                if demo {
+                    "演示模式不写入数据库".to_string()
+                } else {
+                    "已关闭".to_string()
+                },
+                Vec::new(),
+            )
+        } else {
+            match crate::core::store::EventStore::open(&store_path, settings.event_retention_days) {
+                Ok(st) => {
+                    let alerts = st.load_recent(MAX_ALERTS).unwrap_or_default();
+                    let status = format!(
+                        "已启用 · {} 条历史告警 · {}",
+                        alerts.len(),
+                        store_path.display()
+                    );
+                    (Some(st), status, alerts)
+                }
+                Err(e) => (
+                    None,
+                    format!("SQLite 不可用，已回退内存：{e}"),
+                    Vec::new(),
+                ),
+            }
+        };
+        let next_id = restored_alerts.iter().map(|a| a.id).max().unwrap_or(0);
+        let mut s = Self {
+            procs: Vec::new(),
+            conns: Vec::new(),
+            services: Vec::new(),
+            raw_events: Vec::new(),
+            alerts: restored_alerts,
+            danger_pids: HashSet::new(),
+            danger_reason: HashMap::new(),
+            risk: 0,
+            history: vec![0; HISTORY_INITIAL],
+            last_scan: String::new(),
+            scan_count: 0,
+            file_rate: 0,
+            file_total: 0,
+            file_suspicious: 0,
+            last_file_hit: String::new(),
+            auto_log: Vec::new(),
+            settings,
+            collect_error: String::new(),
+            collect_warning: String::new(),
+            watcher_status: String::new(),
+            canary_count: 0,
+            canaries: Vec::new(),
+            checks: Vec::new(),
+            posture: None,
+            posture_at: String::new(),
+            posture_error: String::new(),
+            flow_chains: Vec::new(),
+            decisions: Vec::new(),
+            next_decision_id: 0,
+            intel,
+            intel_status,
+            store,
+            sqlite_status,
+            esf_stats: EsfStats::default(),
+            esf_parents: HashMap::new(),
+            seen: HashSet::new(),
+            next_id,
+        };
+        for w in warnings.drain(..) {
+            s.log(format!("配置校验: {w}"));
+        }
+        crate::model::refresh_risk(&mut s);
+        s
+    }
+
+    /// 写入一条告警（同 dedup_key 只告警一次）
+    #[allow(clippy::too_many_arguments)]
+    pub fn raise(
+        &mut self,
+        severity: Severity,
+        category: &str,
+        title: &str,
+        detail: &str,
+        pid: Option<u32>,
+        ip: Option<String>,
+        dedup: String,
+    ) -> Option<u64> {
+        self.raise_tagged(severity, category, title, detail, pid, ip, dedup, Vec::new())
+    }
+
+    /// 写入一条带 MITRE ATT&CK 技术标签的告警（同 dedup_key 只告警一次）
+    #[allow(clippy::too_many_arguments)]
+    pub fn raise_tagged(
+        &mut self,
+        severity: Severity,
+        category: &str,
+        title: &str,
+        detail: &str,
+        pid: Option<u32>,
+        ip: Option<String>,
+        dedup: String,
+        attack: Vec<String>,
+    ) -> Option<u64> {
+        if !self.settings.shield_enabled {
+            return None;
+        }
+        if self.seen.contains(&dedup) {
+            return None;
+        }
+        // 限制去重集合容量，避免长期运行内存无限增长
+        if self.seen.len() > DEDUP_CAPACITY {
+            self.seen.clear();
+        }
+        self.seen.insert(dedup);
+        self.next_id += 1;
+        let id = self.next_id;
+        let alert = Alert {
+            id,
+            time: now_hms(),
+            severity,
+            category: category.to_string(),
+            title: title.to_string(),
+            detail: detail.to_string(),
+            pid,
+            ip,
+            auto_action: String::new(),
+            acknowledged: false,
+            attack,
+        };
+        let notify_settings = if self.settings.notify_enabled {
+            Some(self.settings.clone())
+        } else {
+            None
+        };
+        self.alerts.insert(0, alert.clone());
+        if self.alerts.len() > MAX_ALERTS {
+            self.alerts.truncate(MAX_ALERTS);
+        }
+        let mut store_err: Option<String> = None;
+        if let Some(st) = &self.store {
+            if let Err(e) = st.insert_alert(&alert) {
+                store_err = Some(e);
+            }
+        }
+        if let Some(e) = store_err {
+            self.sqlite_status = format!("写入失败，已保留内存态：{e}");
+            self.log(format!("SQLite 事件写入失败: {e}"));
+        } else if let Some(st) = &self.store {
+            let n = st.count_alerts().unwrap_or(0);
+            self.sqlite_status = format!("已启用 · {n} 条告警 · {}", st.path().display());
+        }
+        self.log(format!("[{}] {} - {}", severity.label(), title, detail));
+        if let Some(st) = notify_settings {
+            crate::core::notify::maybe_notify(&st, &alert);
+        }
+        Some(id)
+    }
+
+    /// 更新告警确认状态并同步 SQLite
+    pub fn set_alert_ack(&mut self, id: u64, ack: bool) {
+        if let Some(a) = self.alerts.iter_mut().find(|x| x.id == id) {
+            a.acknowledged = ack;
+        }
+        let mut err = None;
+        if let Some(st) = &self.store {
+            if let Err(e) = st.set_ack(id, ack) {
+                err = Some(e);
+            }
+        }
+        if let Some(e) = err {
+            self.sqlite_status = format!("状态同步失败：{e}");
+        }
+    }
+
+    /// 更新告警自动处置结果并同步 SQLite
+    pub fn set_alert_auto_action(&mut self, id: u64, action: &str) {
+        if let Some(a) = self.alerts.iter_mut().find(|x| x.id == id) {
+            a.auto_action = action.to_string();
+        }
+        let mut err = None;
+        if let Some(st) = &self.store {
+            if let Err(e) = st.set_auto_action(id, action) {
+                err = Some(e);
+            }
+        }
+        if let Some(e) = err {
+            self.sqlite_status = format!("处置结果同步失败：{e}");
+        }
+    }
+
+    /// 立即按配置保留天数清理 SQLite 过期事件，返回 (删除条数, 当前告警数)
+    pub fn prune_event_store(&mut self) -> Result<(usize, u64), String> {
+        let days = self.settings.event_retention_days;
+        let st = self.store.as_ref().ok_or_else(|| "SQLite 事件存储未启用".to_string())?;
+        let removed = st.prune(days)?;
+        let count = st.count_alerts()?;
+        self.sqlite_status = format!("已启用 · {count} 条告警 · {}", st.path().display());
+        Ok((removed, count))
+    }
+
+    pub fn log(&mut self, msg: String) {
+        let entry = format!("{} {}", now_hms(), msg);
+        // 演示模式不写审计日志，避免演示数据污染真实取证记录（append_audit 自带完整时间戳）
+        if !self.settings.demo {
+            append_audit(&msg);
+        }
+        self.auto_log.push(entry);
+        if self.auto_log.len() > MAX_AUTO_LOG {
+            let overflow = self.auto_log.len() - MAX_AUTO_LOG;
+            self.auto_log.drain(0..overflow);
+        }
+    }
+}

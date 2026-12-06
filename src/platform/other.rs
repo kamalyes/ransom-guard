@@ -1,0 +1,72 @@
+//! 其它平台降级实现 / Fallback implementation for other platforms
+
+use crate::core::respond::guard;
+use crate::model::{Snapshot, SystemPosture};
+
+pub fn platform_name() -> &'static str {
+    "other"
+}
+
+pub fn supported() -> bool {
+    false
+}
+
+pub fn collect_snapshot() -> Result<Snapshot, String> {
+    Ok(Snapshot::default())
+}
+
+pub fn collect_posture() -> Result<SystemPosture, String> {
+    Ok(SystemPosture::default())
+}
+
+pub fn kill_process(pid: u32, _expected_exe: Option<&str>) -> Result<String, String> {
+    guard::ensure_killable(pid, _expected_exe)?;
+    Err(format!("当前平台不支持结束进程 PID {pid}"))
+}
+
+pub fn block_ip(ip: &str) -> Result<String, String> {
+    let ip = guard::validate_ip(ip)?;
+    Err(format!("当前平台不支持封禁出站 IP {ip}"))
+}
+
+pub fn unblock_ip(ip: &str) -> Result<String, String> {
+    let ip = guard::validate_ip(ip)?;
+    Err(format!("当前平台不支持解除封禁 IP {ip}"))
+}
+
+pub fn persistence_watch_dirs() -> Vec<String> {
+    Vec::new()
+}
+
+pub fn process_alive(_pid: u32) -> bool {
+    false
+}
+
+pub fn process_identity(_pid: u32) -> Option<(String, String)> {
+    None
+}
+
+/// 读取代码签名（仅 macOS 支持，其他平台返回 None）
+pub fn inspect_code_signature(_path: &str) -> Option<crate::model::CodeSignature> {
+    None
+}
+
+/// 可执行文件 SHA-256（仅 macOS 支持，其他平台返回 None）
+pub fn binary_sha256(_path: &str) -> Option<String> {
+    None
+}
+
+/// 叶子签名证书 SHA-256（仅 macOS 支持，其他平台返回 None）
+pub fn leaf_cert_sha256(_path: &str) -> Option<String> {
+    None
+}
+
+/// 当前平台是否支持代码签名读取
+pub fn signature_supported() -> bool {
+    false
+}
+
+/// EndpointSecurity 状态描述
+pub fn esf_status() -> String {
+    "当前平台不支持 EndpointSecurity".into()
+}
