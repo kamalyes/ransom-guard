@@ -1,0 +1,47 @@
+# Santa 风格 macOS 代码签名策略 / Santa-style code signature policy
+#
+# 规则类型（type，优先级从高到低）：
+#   binary      可执行文件 SHA-256（允许 * / ? 通配）
+#   certificate 叶子签名证书 DER SHA-256（允许 * / ? 通配）
+#   team_id     Apple Developer Team ID
+#   signing_id  Santa Signing ID：<TeamID>:<Identifier> / platform:<Identifier>
+#   cdhash      代码目录哈希 CDHash（十六进制）
+#   identifier  codesign Identifier（如 com.apple.ls）
+#
+# 判定顺序：先按类型优先级取最高优先级命中规则；同优先级 deny 胜出；
+# 未命中任何规则时采用 default_action（allow / deny）
+# default_action 为 deny 时即白名单模式：未签名或未命中 allow 规则的可执行文件会被告警/拦截；
+# ESF AUTH_EXEC 事件按同一策略返回 allow / deny 实现执行拦截（受 exec_guard_enabled 控制）。
+#
+# 可选路径作用域（每条规则均可配置，支持 * / ? 通配，大小写不敏感）：
+#   paths: ["/Users/*/Downloads/*"]          # 非空时仅路径命中才生效
+#   exclude_paths: ["/Users/*/Downloads/ok/*"]  # 路径命中任一模式时规则不生效
+# 例：
+#   - type: team_id
+#     value: "ABCDE12345"
+#     action: deny
+#     title: "限制下载目录中的该团队程序"
+#     paths: ["/Users/*/Downloads/*", "/tmp/*"]
+#     exclude_paths: ["/Users/*/Downloads/trusted/*"]
+#
+# 示例：
+# default_action: deny
+# rules:
+#   - type: team_id
+#     value: "TEAM123456"
+#     action: allow
+#     title: "允许公司签名程序"
+#   - type: signing_id
+#     value: "com.apple.*"
+#     action: allow
+#     title: "允许 Apple 系统程序"
+#   - type: binary
+#     value: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+#     action: deny
+#     title: "禁止已知恶意二进制"
+#     severity: critical
+#     attack: ["T1553.002"]
+
+version: 1
+default_action: allow
+rules: []

@@ -1,0 +1,118 @@
+version: 1
+# 安全自检策略（Wazuh SCA 风格）：外置 YAML 定义检查项元数据与 ATT&CK 标签，
+# 条件判定逻辑在 core/detect/posture.rs 中按 condition 实现
+checks:
+  - id: ioc_remnants
+    condition: ioc_remnants
+    platform: any
+    category: 失陷痕迹
+    severity: critical
+    title: 检测到勒索事件 IOC 文件/目录残留
+    advice: 先取证备份再隔离/删除；同时检查对应进程、计划任务与远控工具是否已清理
+    attack: ["T1070"]
+
+  - id: patch_stale
+    condition: patch_stale
+    platform: windows
+    category: CVE/补丁
+    severity: high
+    title: 系统补丁长期未更新（存在可被远程利用的高危漏洞风险）
+    advice: 安装最新累积更新（含 IIS / ASP.NET 等中间件高危补丁）并重启；补丁长期缺失时应评估重建主机
+    attack: ["T1190"]
+
+  - id: os_outdated
+    condition: os_outdated
+    platform: windows
+    category: 系统版本
+    severity: medium
+    title: 操作系统版本较旧（低于 Windows Server 2019 / 1809）
+    advice: Windows Server 2016 已结束主流支持；请确保扩展安全更新并及时规划升级至 Server 2019/2022 或更高版本
+
+  - id: smb1_enabled
+    condition: smb1_enabled
+    platform: windows
+    category: 暴露面
+    severity: critical
+    title: SMBv1 协议已启用（永恒之蓝类蠕虫 / RCE 风险）
+    advice: 关闭 SMBv1（Set-SmbServerConfiguration -EnableSMB1Protocol $false 或卸载 SMB1 功能），并在防火墙限制 445 入站
+    attack: ["T1210"]
+
+  - id: rdp_enabled
+    condition: rdp_enabled
+    platform: windows
+    category: 暴露面
+    severity: high
+    title: 远程桌面（RDP 3389）已启用
+    advice: 非必要请关闭 RDP；确需使用应限制来源 IP / VPN、启用 NLA 与 MFA、强口令并审计 4624/4625 登录日志
+    attack: ["T1021.001"]
+
+  - id: winrm_enabled
+    condition: winrm_enabled
+    platform: windows
+    category: 暴露面
+    severity: high
+    title: WinRM 远程管理已启用（5985）
+    advice: 如非运维必需请停用 WinRM 服务并限制 5985/5986 访问；启用时使用 HTTPS、强口令与来源白名单
+    attack: ["T1021.006"]
+
+  - id: risky_ports
+    condition: risky_ports
+    platform: any
+    category: 暴露面
+    severity: medium
+    title: 检测到高风险端口监听
+    advice: 通过防火墙限制来源网段，禁止直接暴露到公网；关闭非必要服务
+    attack: ["T1210"]
+
+  - id: firewall_off
+    condition: firewall_off
+    platform: any
+    category: 防护状态
+    severity: high
+    title: 系统防火墙未启用
+    advice: 立即启用系统防火墙，仅放行业务必要端口与可信来源地址
+    attack: ["T1562.004"]
+
+  - id: defender_off
+    condition: defender_off
+    platform: windows
+    category: 防护状态
+    severity: medium
+    title: 未检测到 Microsoft Defender 运行
+    advice: 确认已安装并实时运行第三方杀毒/EDR；如非使用第三方防护，请启用 Defender 实时保护并更新特征库
+    attack: ["T1562.001"]
+
+  - id: remote_tools
+    condition: remote_tools
+    platform: any
+    category: 远程控制
+    severity: high
+    title: 检测到远程控制/内网穿透工具运行
+    advice: 核实是否为业务授权工具；非授权立即停用卸载并检查登录/端口映射日志，限制来源 IP 并启用 MFA
+    attack: ["T1219"]
+
+  - id: mac_sip_off
+    condition: mac_sip_off
+    platform: macos
+    category: 防护状态
+    severity: critical
+    title: 系统完整性保护（SIP）已关闭
+    advice: 重启进入恢复模式执行 csrutil enable；同时排查是否被恶意关闭与相关持久化项
+    attack: ["T1562.001"]
+
+  - id: mac_filevault_off
+    condition: mac_filevault_off
+    platform: macos
+    category: 数据保护
+    severity: high
+    title: FileVault 磁盘加密未开启
+    advice: 开启 FileVault 并妥善保管恢复密钥
+
+  - id: mac_gatekeeper_off
+    condition: mac_gatekeeper_off
+    platform: macos
+    category: 防护状态
+    severity: high
+    title: Gatekeeper 未启用
+    advice: 执行 sudo spctl --master-enable 恢复应用来源校验
+    attack: ["T1553.001"]

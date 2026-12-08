@@ -1,0 +1,166 @@
+version: 1
+command_rules:
+  - pattern: "vssadmin delete shadows"
+    title: "删除卷影副本"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "vssadmin resize shadowstorage"
+    title: "破坏卷影存储"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "shadowcopy delete"
+    title: "删除卷影副本（WMI）"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "wbadmin delete catalog"
+    title: "删除系统备份目录"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "wbadmin delete systemstatebackup"
+    title: "删除系统状态备份"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "wevtutil cl"
+    title: "清除事件日志"
+    severity: high
+    attack: ["T1070.001"]
+  - pattern: "wevtutil clear-log"
+    title: "清除事件日志"
+    severity: high
+    attack: ["T1070.001"]
+  - pattern: "cipher /w"
+    title: "擦除磁盘空闲空间"
+    severity: high
+    attack: ["T1485"]
+  - pattern: "mkdir -p /tmp/system"
+    title: "Linux Shell 载荷落地"
+    severity: critical
+    attack: ["T1059.004"]
+  - pattern: "stage/payload"
+    title: "已知 C2 载荷地址"
+    severity: critical
+    attack: ["T1071"]
+  - pattern: "chrome-helper.exe"
+    title: "已知后门程序 Chrome-Helper.exe"
+    severity: critical
+    attack: ["T1036.005"]
+  - pattern: "syshealth"
+    title: "已知 WebShell 工作目录"
+    severity: critical
+    attack: ["T1036.005"]
+  - pattern: "demo_encryptor"
+    title: "已知 DemoRansom 加密器"
+    severity: critical
+    attack: ["T1486"]
+  - pattern: "call stopservice"
+    title: "停止数据库服务"
+    severity: critical
+    attack: ["T1489"]
+  - pattern: "-encodedcommand"
+    title: "PowerShell 编码命令执行"
+    severity: high
+    attack: ["T1059.001"]
+  - pattern: "powershell -enc"
+    title: "PowerShell 编码命令执行"
+    severity: high
+    attack: ["T1059.001"]
+  - pattern: "certutil -urlcache"
+    title: "certutil 下载载荷"
+    severity: high
+    attack: ["T1105"]
+  - pattern: "bitsadmin /transfer"
+    title: "bitsadmin 下载载荷"
+    severity: high
+    attack: ["T1105"]
+  - pattern: "mshta http"
+    title: "mshta 远程执行"
+    severity: high
+    attack: ["T1218.005"]
+  - pattern: "recoveryenabled no"
+    title: "禁用启动修复"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "fsutil usn deletejournal"
+    title: "删除 USN 日志"
+    severity: high
+    attack: ["T1070.004"]
+  - pattern: "wmic process call create"
+    title: "WMI 创建进程"
+    severity: high
+    attack: ["T1047"]
+  - pattern: "regsvr32 /s /u /i:http"
+    title: "regsvr32 远程脚本执行"
+    severity: high
+    attack: ["T1218.010"]
+  - pattern: "rundll32 javascript:"
+    title: "rundll32 脚本执行"
+    severity: high
+    attack: ["T1218.011"]
+  - pattern: "add-mppreference"
+    title: "篡改 Defender 排除项"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "set-mppreference -disablerealtimemonitoring"
+    title: "关闭 Defender 实时防护"
+    severity: critical
+    attack: ["T1562.001"]
+  - pattern: "set-mppreference -disablebehaviormonitoring"
+    title: "关闭 Defender 行为监控"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "advfirewall set allprofiles state off"
+    title: "关闭 Windows 防火墙"
+    severity: critical
+    attack: ["T1562.004"]
+  - pattern: "sc stop windefend"
+    title: "停止 Defender 服务"
+    severity: critical
+    attack: ["T1562.001"]
+  - pattern: "sc delete windefend"
+    title: "删除 Defender 服务"
+    severity: critical
+    attack: ["T1562.001"]
+  - pattern: "bcdedit /set {default} bootstatuspolicy ignoreallfailures"
+    title: "禁用启动修复（BCD 状态策略）"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "wbadmin delete backup"
+    title: "删除系统备份"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "net stop vss"
+    title: "停止卷影复制服务"
+    severity: high
+    attack: ["T1490"]
+  - pattern: "net stop swprv"
+    title: "停止卷影复制提供程序服务"
+    severity: high
+    attack: ["T1490"]
+  - pattern: "sc config windefend start= disabled"
+    title: "禁用 Defender 服务启动"
+    severity: critical
+    attack: ["T1562.001"]
+  - pattern: "auditpol /clear"
+    title: "清除审计策略"
+    severity: high
+    attack: ["T1562.002"]
+  - pattern: "disableantispyware"
+    title: "篡改 Defender 禁用策略"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "powershell -w hidden"
+    title: "PowerShell 隐藏窗口执行"
+    severity: high
+    attack: ["T1059.001", "T1564.003"]
+  - pattern: "downloadstring"
+    title: "PowerShell 下载执行脚本"
+    severity: high
+    attack: ["T1059.001", "T1105"]
+  - pattern: "iex("
+    title: "PowerShell 动态执行表达式"
+    severity: high
+    attack: ["T1059.001"]
+  - pattern: "certutil -decode"
+    title: "certutil 解码载荷"
+    severity: high
+    attack: ["T1140"]

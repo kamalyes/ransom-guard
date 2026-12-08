@@ -1,0 +1,54 @@
+version: 1
+command_rules:
+  - pattern: "tmutil deletelocalsnapshots"
+    title: "删除时间机器本地快照"
+    severity: critical
+    attack: ["T1490"]
+  - pattern: "diskutil apfs deletevolume"
+    title: "删除 APFS 卷"
+    severity: critical
+    attack: ["T1485"]
+  - pattern: "csrutil disable"
+    title: "关闭 SIP 系统完整性保护"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "spctl --master-disable"
+    title: "关闭 Gatekeeper"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "pfctl -d"
+    title: "关闭 macOS 防火墙"
+    severity: high
+    attack: ["T1562.004"]
+  - pattern: "socketfilterfw --setglobalstate off"
+    title: "关闭应用防火墙"
+    severity: high
+    attack: ["T1562.004"]
+  - pattern: "csrutil authenticated-root disable"
+    title: "关闭认证系统卷"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "spctl --global-disable"
+    title: "全局关闭 Gatekeeper"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "xattr -d com.apple.quarantine"
+    title: "移除应用隔离属性"
+    severity: high
+    attack: ["T1553.001"]
+  - pattern: "tmutil disable"
+    title: "关闭时间机器备份"
+    severity: high
+    attack: ["T1490"]
+  - pattern: "diskutil erasevolume"
+    title: "擦除磁盘卷"
+    severity: critical
+    attack: ["T1485"]
+  - pattern: "launchctl disable system"
+    title: "禁用系统 launchd 服务"
+    severity: high
+    attack: ["T1562.001"]
+  - pattern: "do shell script"
+    title: "osascript 执行 Shell 脚本"
+    severity: high
+    attack: ["T1059.002"]

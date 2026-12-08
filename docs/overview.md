@@ -1,0 +1,186 @@
+# Ransom Guard 概览
+
+- 代码基线：当前工作树，`Cargo.toml` 版本 `0.2.0`，Rust edition 2021；Windows / macOS 双平台，GUI 使用 `eframe 0.27` + `egui 0.27`
+- 范围：进程、命令行、服务/7045 事件、TCP 连接、文件系统与诱饵文件六类采集；检测规则（含 ATT&CK 标签）、macOS 代码签名策略（Santa 风格）与自动处置（Decision TTL 封禁）；严重告警自动取证（内存转储 / 调用栈）与钉钉 / 企业微信通知；事件关联流水线（同 PID / 父子进程树 / 同 IP / 文件事件聚合为攻击链）；ESF 外部 JSONL 事件流（`--esf-feed`）与 AUTH 文件操作拦截决策（`--esf-response`）；云端威胁情报（IOC 订阅 + VirusTotal / AbuseIPDB 在线查询）；进程内存与取证转储扫描（`--scan-memory`）；egui 深色石板风界面（实时大屏 / 红色预警全屏锁定 / 小守卫宠物）与图形化安装向导，侧栏「蜜罐诱饵」页面可查看 36 个/目录诱饵的状态与重新部署；CLI（`--demo` / `--check` / `--verify-audit` / `--sync-intel` / `--scan-memory` / `--daemon` / `--watchdog`）；P8b 分布式集群（Master PostgreSQL 持久化 / Control 多副本 / Agent outbox / 策略回滚与漂移 / Hunt / 远程命令审批与审计 / 远程面板）；P8c 集群安全与留存（内部 gRPC mTLS、证书 CN 绑定 Agent 与吊销列表/热加载、Control HTTPS、RBAC 查看/操作/审批/管理分离、OIDC JWT/JWKS、保留策略与审计锚点）
+- 只写现在的实现；macOS 原生 ESF 架构见 [macOS EDR 架构方案](architecture/macos-edr.md)，分布式目标见 [分布式架构设计](architecture/distributed.md)
+- 路径缩写（只在表格里用）：
+
+| 缩写 | 目录或文件 |
+|---|---|
+| `main` | `src/main.rs` |
+| `lib.rs` | `src/lib.rs` |
+| `app/` | `src/app/` |
+| `agent/` | `src/agent/` |
+| `master/` | `src/master/` |
+| `controlapi/` | `src/controlapi/` |
+| `protocol/` | `src/protocol/` |
+| `bin/` | `src/bin/` |
+| `proto/` | `proto/` |
+| `config/` | `src/config/` |
+| `constants/` | `src/constants/` |
+| `model/` | `src/model/` |
+| `core/audit/` | `src/core/audit/` |
+| `core/collect/` | `src/core/collect/` |
+| `core/detect/` | `src/core/detect/` |
+| `core/respond/` | `src/core/respond/` |
+| `core/util/` | `src/core/util/` |
+| `core/watch/` | `src/core/watch/` |
+| `ui` | `src/ui.rs`（含 `src/ui/remote.rs`） |
+| `platform/` | `src/platform/` |
+
+## 1 定位与边界
+
+| 项 | 负责 | 不负责 |
+|---|---|---|
+| Ransom Guard | Windows / macOS 本机进程、命令行、服务与持久化项、TCP 连接、文件系统事件与诱饵文件的实时预警；严重告警自动结束进程、封禁出站 IP；云端威胁情报 IOC 订阅与在线信誉查询；进程内存与取证转储扫描；ESF AUTH 文件操作拦截决策；审计日志与告警导出；P8b 集群提供 Agent 出站长连接与 SQLite outbox 离线补传、Master PostgreSQL 持久化（未配置时内存回退）、策略发布/回滚/漂移、Hunt 分发与分块结果聚合、远程命令审批/TTL/本地护栏、Master 审计哈希链、Control 多副本 HTTP/SSE 边缘与远程面板；P8c 提供内部 mTLS（证书 CN 绑定 agent_id、Control 证书隔离、吊销列表与热加载）、Control HTTPS、RBAC/OIDC 鉴权与主体透传、保留策略与审计锚点 | Windows 内核 minifilter 驱动（仅预留同一 AUTH 决策与响应协议）；原生 macOS ESF 客户端 entitlement（通过外部已授权客户端接入）；Master PostgreSQL wire 客户端暂不支持数据库 TLS（`sslmode=disable`）；原生分区/归档与可观测性（指标/日志/Trace、SIEM 导出）未实现；不替代商业杀毒 / EDR |
+| Windows 采集 | `platform/win/collect.rs` 调绝对路径 PowerShell 一次采集 `Win32_Process`、`Get-NetTCPConnection`、`Win32_Service`、`Get-WinEvent 7045` | 注册表文件级监控（依赖命令规则与 7045 / 服务检测） |
+| macOS 采集 | `platform/mac/{collect,proc,net,plist}.rs` 调 `/bin/ps`、`/usr/sbin/lsof` 采集进程与连接，扫描 `LaunchAgents` / `LaunchDaemons` plist；`platform/mac/signature.rs` 调 `/usr/bin/codesign` 提取代码签名并缓存；`platform/mac/esf.rs` 检测 ESF entitlement 状态 | 原生 ESF 客户端（需 Apple 特批 entitlement，当前通过 `--esf-feed` 接入外部事件流并可回传 AUTH 决策）、Network Extension（见架构方案） |
+
+## 2 运行模式
+
+| 模式 | 入口 | 行为 |
+|---|---|---|
+| 正常运行（GUI） | 无参数 | 启动采集线程（每 2 秒一轮）、文件监控（Windows / macOS 且非演示）与 egui 界面；采集/检测与界面使用单实例锁 `ransom-guard.lock` 与 `ui.lock`（演示与真实窗口不叠加） |
+| 后台守护 | `--daemon` | 无界面常驻：使用独立单实例锁 `daemon.lock`，每小时写心跳审计；通常由安装向导 / 脚本通过 Windows 计划任务（SYSTEM，失败重启）或 macOS LaunchDaemon（`KeepAlive`）配合 `--watchdog` 启动 |
+| 演示模式 | `--demo` 或设置 `demo=true` | 使用 `core/collect/demo.rs` 内置模拟数据（伪装程序、C2 外联、IIS→MSBuild 异常执行、卷影删除等）；不启动文件监控，不执行真实处置，不写审计日志，不占监控实例锁 |
+| 命令行体检 | `--check` | 采集并检测一次后打印 `platform / risk / alerts / procs / conns / warnings` 与告警列表；只读：强制关闭 `auto_kill`、`auto_block_ip`；采集失败退出码 1 |
+| 审计校验 | `--verify-audit` | 只读校验 `audit.log` 的 SHA-256 哈希链，输出通过条数或失败行号；通过退出码 0，失败退出码 1 |
+| 离线取证包 | `--collect <目录>` | 只读采集并检测一次，写入 `snapshot.json`、`alerts.json`、`summary.txt`、`manifest.json`（含每个文件字节数与 SHA-256）；未指定目录时写入 `<数据目录>/collect-<时间戳>` |
+| 本地狩猎 | `--hunt <关键字> [--json]` | 只读采集并检测一次，在进程（PID/名称/路径/命令行）、连接、服务、事件、告警（含 ATT&CK/自动处置）与自检 IOC 中大小写不敏感检索，标注命中字段；`--json` 输出结构化报告 |
+| 外部 ESF 事件流 | `--esf-feed <路径>` 或 `RANSOM_GUARD_ESF_FEED`；`--esf-response <路径\|->` | 非演示、非只读模式下后台消费外部已授权 ESF 采集端输出的 JSONL 事件（文件、FIFO 或 `-` 表示 stdin）；`exec` 执行签名策略与命令行规则检测（支持事件自带签名字段），`mmap` 检测可执行内存映射，`rename` / `write` / `unlink` 执行诱饵哈希、勒索后缀与熵值检测；`auth_*`（含 `auth_exec`）事件返回 allow / deny 决策（默认写 stdout，可用 `--esf-response` 指定追加写入文件）；未指定时记录 entitlement 检测状态 |
+| 威胁情报同步 | `--sync-intel` | 按配置同步内置源（MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io）与自定义 `intel_feed_url`，解析 IP / 域名 / URL / SHA-256 并持久化到 `intel.json` 后退出，逐源状态写入 `intel.json` 与响应记录；全部失败退出码 1 |
+| 内存扫描 | `--scan-memory [--pid N] [--json]` | 扫描指定 PID（未指定时扫描快照前 64 个可访问进程与自身进程）及 `forensics/` 下的转储文件，匹配黑名单/情报 IP 与勒索标记字符串；`--json` 输出结构化报告 |
+| 看门狗 | `--watchdog` | 拉起自身（去掉 `--watchdog` 参数）；主进程退出码非 0 时写审计日志并 3 秒后重启，退出码 0 时看门狗退出；安装后由计划任务 / launchd 兜底拉起 |
+| 安装向导 | `ransom-guard-setup`（Windows `ransom-guard-setup.exe` / macOS `Ransom Guard Installer.app`） | egui 图形化安装向导：选择安装位置、注册开机自启 / 后台守护（Windows 计划任务 SYSTEM + 失败重启；macOS LaunchDaemon `KeepAlive`），后台调用 `scripts/install-windows.ps1` / `scripts/install-macos.sh` 并实时显示进度与日志 |
+| 远程面板 | `--mode panel --control URL [--token T]` | 只访问 Control HTTP/JSON 接口；`--check` 输出总览/Agent/告警/策略漂移/Hunt/命令/审计摘要；无 `--check` 启动 egui 集群视图（只读展示漂移、Hunt、命令与审计） |
+
+## 3 进程与模块
+
+单机（Standalone）模式为单进程程序：主线程 + UI，一个后台采集检测线程，一个文件监控线程（`core::watch::start`），`--watchdog` 为独立父进程；P8a/P8b 提供 Master / Control / Agent 独立可执行角色，共享库与协议见下表及第 9 节
+
+| 模块 | 做什么 |
+|---|---|
+| `main` | 参数解析与模式分发（`standalone` / `panel`）、单实例锁（`create_new` 锁文件 + 存活探测，陈旧锁自动清理）、后台采集循环、启动文件监控与 ESF 事件流（`--esf-feed` / `--esf-response`）、启动异步威胁情报同步并按配置间隔后台自动刷新、`--sync-intel` / `--scan-memory` 只读命令行模式、`ui::run` |
+| `lib.rs` | 共享库入口：导出 `core` / `model` / `config` / `constants` / `platform` / `protocol` / `ui` 与 `agent` / `master` / `controlapi` / `app`，供各 bin 复用 |
+| `app/` | `args.rs`：`--flag value` 读取、布尔开关、参数/环境变量/默认值优先级 |
+| `agent/` | Agent 出站守护：`mod.rs` 长连接、重连退避与 outbox 冲刷；`outbox.rs` SQLite 告警/本地审计哈希链/命令结果队列与确认清理；`policy_sync.rs` 策略哈希与 YAML 校验、原子落盘与版本记录；`hunt.rs` 本地限时检索与分块回传；`commands.rs` 命令 TTL/nonce 校验与本地护栏执行 |
+| `master/` | `state.rs` 状态机：Agent 注册/心跳/离线判定、告警幂等入库、策略发布/回滚/漂移、Hunt 分发与结果聚合、命令审批/TTL/结果状态机、审计哈希链与事件广播；`agent_gateway.rs` 实现 `AgentGateway.Link` 双向流与 OutboxAck/策略/Hunt/命令下发；`control_service.rs` 实现内部 RPC；`pg.rs` 最小 PostgreSQL wire 客户端（trust/cleartext/md5/SCRAM-SHA-256）；`store.rs` 建表迁移、启动加载与写穿 |
+| `controlapi/` | 无状态边缘：`http.rs` 路由与转发（含策略漂移/回滚、Hunt、命令审批、审计查询）；`proxy.rs` Master gRPC 客户端；`sse.rs` 将 WatchEvents 转为 SSE（agent/alert/policy/hunt/command/audit/overview）；`auth.rs` 可选 Bearer 鉴权占位；`errors.rs` RPC 错误到 HTTP 映射；不访问数据库、不持有状态 |
+| `protocol/` | `proto/{common,agent,control}.proto` 平铺契约（common 含漂移/Hunt/命令/审计消息）；`tonic-build` + `pbjson-build` 生成 prost 类型与 JSON serde；`ensure_http_url` 地址规范化 |
+| `bin/` | `ransom-guard-master`、`ransom-guard-control`、`ransom-guard-agent`、`ransom-guard-demo-cluster`、`ransom-guard-setup`（图形化安装向导） |
+| `config/` | `paths.rs` 数据目录/配置/审计/锁路径；`load.rs` 加载配置；`sanitize.rs` 清洗校验；`save.rs` 清洗后原子写入 |
+| `constants/` | `limits.rs` 容量与阈值；`severities.rs` 风险权重；`protected.rs` 受保护进程；`paths.rs` 文件名与默认监控目录；`network.rs` 默认黑名单与规则名前缀；`extensions.rs` 默认勒索后缀；`storage.rs` 审计轮转与导出前缀 |
+| `model/` | 一实体/属性一文件：`proc` 等快照实体、`alert`（含 `attack` ATT&CK 标签）、`check`（`CheckItem` 自检项与 `SystemPosture` 基线快照）、`flow`（`FlowChain` / `FlowNode` / `FlowEdge` / `FlowKind` 事件关联链）、`code_sig`（`CodeSignature`：Identifier / TeamID / SigningID / CDHash / 证书链 / 平台与 ad-hoc 标记）、`decision`（TTL 封禁决策）、`settings`（含 `block_ttl_secs`、`auto_forensics`、`notify_*`）、`severity`、`risk`（`refresh_risk`）、`shared`（`Shared` 共享状态、告警去重、`raise_tagged` 与外发通知触发、自检与关联链缓存）；`ProcInfo` / `ConnInfo` / `ServiceInfo` / `EventInfo` / `Snapshot` / `Alert` / `Decision` / `Settings` / `Shared` |
+| `core/audit/` | `log.rs` 审计日志追加、SHA-256 哈希链与 5MB 轮转、`verify_audit_at` / `verify_audit_log` 链校验；`export.rs` 告警 JSON 导出（含 `attack`） |
+| `core/hunt.rs` | 本地威胁狩猎纯函数 `hunt(snapshot, alerts, query)`，输出进程/连接/服务/事件/告警/IOC 命中与命中字段，`HuntReport` 可序列化为 JSON |
+| `core/collect/offline.rs` | 离线取证包写入 `write_offline_bundle`：快照 JSON、告警 JSON、摘要文本与带 SHA-256 的 `manifest.json` |
+| `core/forensics.rs` | 严重告警在自动处置前自动取证：Windows 对涉事 PID 调用 `MiniDumpWriteDump` 采集完整内存 `.dmp`，macOS 采集 `sample` 调用栈；写入 `forensics/<时间戳>/` 并生成结构化 `case.json` 案件清单（告警 ID、目标进程、证据文件 SHA-256）；落盘后触发异步转储内存扫描 |
+| `core/correlate.rs` | 事件关联流水线 `build_chains`：将告警按同 PID（7200 秒）、父子 / 同进程树（3600 秒）、同 IP（1800 秒）与无 PID 文件事件（60 秒）串联为 `FlowChain`（事件 A → B → C），供事件流向页与大屏拓扑展示 |
+| `core/notify.rs` | 告警外发通知：在 `Shared::raise_tagged` 中对高危 / 严重告警异步推送钉钉自定义机器人与企业微信群机器人 Markdown webhook；`send_test` 供设置页一键发送测试消息；失败写处置记录 |
+| `core/intel.rs` | 云端威胁情报：`IntelStore`（`intel.json` IOC 列表 + 信誉缓存，支持 `RANSOM_GUARD_INTEL_PATH` 覆盖路径）、`parse_feed` 解析 JSON / 纯文本 IOC、`sync_feed` 拉取 HTTP(S) / `file://` / 本地文件、`query_ip_online`（VirusTotal 优先，AbuseIPDB 兜底）与 `query_hash_online`、12 小时 TTL 缓存、`file_sha256_cached`、`enrich_async` 对可疑外联 IP 与危险进程哈希异步查询并告警 |
+| `core/memscan.rs` | 进程内存与取证转储扫描：`patterns_from_settings` 生成黑名单/情报 IP 与勒索标记特征；`scan_bytes` / `scan_file` 支持 ASCII 与 UTF-16LE 双编码、流式分块（单文件上限 512 MiB）；Windows `OpenProcess` + `VirtualQueryEx` + `ReadProcessMemory`，macOS `task_for_pid` + `mach_vm_region` + `mach_vm_read_overwrite`（自身进程可直接扫描）；`auto_scan_danger_pids`、`scan_forensics_dir`、`scan_danger_now` 告警接入 |
+| `core/util/` | `text.rs` 按字符截断；`time.rs` 完整时间与时分秒格式化；`file.rs` SHA-256 流式摘要、Shannon 熵计算与文件熵采样 |
+| `core/collect/` | `service.rs` 调度：演示模式返回模拟快照、真实模式转平台采集，并每 5 分钟缓存 `SystemPosture` 安全基线（失败记录 `posture_error`）；`demo.rs` 按域拆演示数据；`snapshot.rs` 组装快照与 warnings |
+| `core/watch/` | `manager.rs` 监控线程与告警触发（场景引擎 + 诱饵校验 + 熵采样）；`filters.rs` 自身目录过滤、元数据事件忽略、重命名/删除事件判定、后缀匹配与 10 分钟去重桶；`canary.rs` 目录 token 随机化诱饵创建、SHA-256 指纹校验与篡改判定；`burst.rs` 10 秒突发滑动窗口；`persistence.rs` launchd plist 路径判定 |
+| `core/esf.rs` | 外部 ESF JSONL 事件流消费：`parse_line` 解析 `exec`（含可选事件签名）/ `mmap` / `rename` / `unlink` / `write` 与 `auth_*`（含 `auth_exec`，支持 `NOTIFY_` / `es_event_type_` / `auth_` 前缀与只读 open 忽略）；`handle_event_decide` 对 `exec` 复用代码签名策略与命令行规则，对 `mmap` 做签名/可疑目录检测，对文件事件执行诱饵校验、勒索后缀与熵采样，对 AUTH 事件调用文件驱动拦截或 `decide_exec_with_policy` 执行拦截并产生告警；`start_feed_with_response` 后台消费文件 / FIFO / stdin 并写回 `{"id","action","reason"}` 响应 |
+| `core/detect/` | `engine.rs` 快照检测编排与告警/动作辅助（`raise_tagged` / `push_alert_with_attack`）；`registry.rs` 外置 `rules/` 目录加载与状态诊断（跳过 `posture/` 与 `signature/`）；`schema.rs` YAML 结构与字段校验（`attack` / `tags` 规范化）；`posture_policy.rs` Wazuh SCA 风格安全自检策略加载（`rules/posture/*.yaml`，内嵌默认策略兜底，校验 condition/platform/version）；`posture.rs` 按策略评估主机基线并生成带 ATT&CK 标签的自检项；`signature_policy.rs` Santa 风格代码签名策略加载（`rules/signature/*.yaml`，优先级与通配符判定，支持 `binary` / `certificate` / `team_id` / `signing_id` / `cdhash` / `identifier`，内嵌默认放行策略兜底）；`rules_signature.rs` 可执行文件签名策略检测（`check_path` / `check_path_with_sig` 供快照与 ESF exec/mmap/auth_exec 复用）；`scenario.rs` CrowdSec 风格 leaky bucket 场景引擎（容量、泄漏、distinct、blackhole、分组）；`rules_process.rs` 进程路径与异常执行链；`rules_command.rs` 命令行特征匹配与组合条件；`rules_persistence.rs` 7045 事件与服务/launchd 路径；`rules_network.rs` C2 黑名单与 443 外联 |
+| `core/respond/` | `guard.rs` 处置前置校验：`ensure_killable`、`validate_ip`、`firewall_rule_name`；`policy.rs` 候选动作与 `should_auto_respond`（仅严重告警）；`bouncer.rs` Decision 持久化、封禁续期、到期自动解除、手动撤销；`executor.rs` 自动处置执行、回写告警与审计；`file_guard.rs` ESF AUTH 文件操作拦截决策（诱饵与勒索后缀写入/改名/删除拒绝，其余放行） |
+| `platform/` | `mod.rs` 统一分发（`block_ip` / `unblock_ip` / `inspect_code_signature` / `binary_sha256` / `leaf_cert_sha256` / `signature_supported` / `esf_status` / `collect_posture`）；`win/{collect,process,response,persist,posture}.rs` 实现 PowerShell 采集、Win32 身份校验、taskkill/netsh 封禁与解封规则删除、主机基线与 IOC 残留采集；`mac/{collect,proc,net,plist,fs,response,posture}.rs` 实现采集编排、ps 解析/libproc、lsof 连接、plist 扫描、持久化目录、kill/route 封禁解封与 SIP / FileVault / Gatekeeper / 防火墙基线采集；`mac/signature.rs` 调 `/usr/bin/codesign` 解析并缓存签名、二进制 SHA-256 与叶子证书 SHA-256（`--extract-certificates` 导出 `cert0`）；`mac/esf.rs` 检测 ESF entitlement 状态；`other.rs` 降级 |
+| `ui` | `ui.rs`：egui 深色石板风界面（低饱和蓝黑底 + 细描边 + 状态色）：侧栏分组导航（监控中心 / 终端 / 系统）与顶栏状态 chip，页面含总览 / 实时大屏 / 事件流向 / 告警中心 / 安全自检 / 进程监控 / 网络连接 / 响应记录 / 防护设置；实时大屏隐藏侧栏自动全屏，展示事件吞吐、防护管线、综合风险仪表、关联流水线拓扑（贝塞尔连线 + 流动光点）、风险与扰动热力格与实时事件，`Esc` 退出；存在未处理严重告警且防护开启时进入全屏红色预警锁定（警示射线 / 扫描线 / 警条 / 巨型暴走小守卫，确认后记住已处理告警 ID 不再重复弹窗）；小守卫宠物按风险/告警切换心情，大屏顶栏点击触发 5 秒暴走彩蛋；顶栏 chip 与总览/自检卡片支持点击跳转，进程 / 网络 / 运行信息路径支持双击复制，设置页列表（黑名单 / 监控目录 / 后缀）支持标签自动换行、单条添加与弹窗批量编辑；告警展示 ATT&CK 标签，响应记录展示生效封禁决策与剩余 TTL 并支持解除；`remote.rs`：集群控制台只读总览 / Agent / 告警 / 策略漂移 / Hunt / 处置命令 / 审计（仅访问 Control） |
+
+## 4 采集与检测
+
+### 4.1 采集源
+
+| 平台 | 采集 | 实现 |
+|---|---|---|
+| Windows | 进程（PID、父 PID、名称、路径、命令行）、Established TCP 连接、服务（名称、显示名、状态、启动模式、路径）、System 日志 7045 最近 25 条 | 绝对路径 `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass`，`CREATE_NO_WINDOW`，输出强制 UTF-8；非 0 退出或空输出返回错误，由主线程展示采集异常 |
+| macOS | 进程（`pid=,ppid=,command=`）、Established TCP 连接（`lsof -nP -iTCP -sTCP:ESTABLISHED -Fpcn`）、launchd 持久化项（`/Library/LaunchAgents`、`/Library/LaunchDaemons`、`~/Library/LaunchAgents` 的 plist） | `/bin/ps`、`/usr/sbin/lsof` 绝对路径；lsof 失败且 stderr 非空时记入 `Snapshot.warnings` 并保留进程/持久化结果，进程采集失败则整轮报错 |
+| 其它平台 | 无真实采集 | `platform/other.rs` 返回“不支持”，仅演示模式可用 |
+
+### 4.2 检测规则
+
+命令行特征规则外置在 `rules/windows/command.yaml`（41 条）与 `rules/macos/command.yaml`（13 条），运行时由 `core/detect/registry.rs` 按可执行文件目录 / `RANSOM_GUARD_RULES_DIR` 等位置查找并解析，不内嵌进二进制；规则支持 `attack` 与 Sigma 风格 `tags`（`attack.t1490`）标注 ATT&CK 技术，命中后写入 `Alert.attack` 并随告警展示、导出与集群上报；单个文件解析失败会跳过并输出警告，无内置命令规则兜底；其余进程 / 7045 / 服务 / 网络规则在 `core/detect/rules_{process,persistence,network}.rs`；去重在 `Shared::raise` / `raise_tagged`（同一 dedup key 只告警一次，集合超过 20000 清空）。规则格式见 [规则文件格式](integration/rules.md)
+
+| 维度 | 规则 |
+|---|---|
+| 进程 | 伪装 Chrome 组件的可疑进程（`chrome-helper.exe` 或 `chrome-*` 位于 Temp）；Windows `\windows\temp\`、`\appdata\local\temp\`、`\programdata\syshealth` 可执行；macOS `/tmp/`、`/private/tmp/`、`/var/tmp/`、`/users/shared/` 与 `/library/caches/`（排除 `.app/contents/macos/` 更新器）可执行；`msbuild.exe` 父链含 `w3wp.exe` 或命令行/路径含 Temp、ProgramData、SysHealth |
+| 命令行 | 外置 YAML 规则覆盖删卷影/备份/清日志/擦盘、PowerShell 编码/隐藏窗口/下载执行/动态表达式、certutil 下载与解码、bitsadmin/mshta/regsvr32/rundll32、停数据库服务、停机修复、删 USN、WMI 创建进程、Defender 排除项/关闭实时或行为监控/禁用启动、关闭 Windows 防火墙、停止/删除 Windefend、清除审计策略、停止卷影服务；macOS `tmutil deletelocalsnapshots/disable`、`diskutil apfs deletevolume/erasevolume`、`csrutil disable/authenticated-root disable`、`spctl --master-disable/--global-disable`、`xattr -d com.apple.quarantine`、`pfctl -d`、`socketfilterfw --setglobalstate off`、`launchctl disable system`、`do shell script`；每条规则可带 ATT&CK 标签 |
+| 组合条件 | SysHealth + `schtasks`/`programdata`/`msbuild`；`sc create`；`reg add` 写 `CurrentVersion\Run`；`net user … /add`；`iisreset /stop`；`curl/wget` 加 `sh ./` / `| sh` / `/tmp/`；可疑目录 `schtasks /create`；可疑目录 `launchctl load/bootstrap` |
+| 持久化 | 7045 事件最近 48 小时内消息含 `\temp\` / `\appdata\` / `syshealth` / `chrome-helper`；服务路径命中 Windows Temp/AppData/SysHealth 或 macOS `/tmp` `/private/tmp` `/library/caches` `/users/shared`（排除已知资产采集驱动 `assetmon_*`）；launchd plist 新增/修改 |
+| 代码签名（macOS） | `rules/signature/*.yaml` 定义 `default_action`（`allow` / `deny`）与规则（`type`: `binary` / `certificate` / `team_id` / `signing_id` / `cdhash` / `identifier`，支持 `*` / `?` 通配）；优先级 `binary` > `certificate` > `team_id` > `signing_id` > `cdhash` > `identifier`，同优先级 `deny` 胜出；未命中采用 `default_action`（`deny` 即白名单模式，未签名二进制也会命中）；签名由 `/usr/bin/codesign -dv --verbose=4` 解析并按路径 + mtime + 大小缓存，二进制 SHA-256 仅在存在 `binary` 规则时计算，叶子证书 SHA-256 仅在存在 `certificate` 规则时通过 `codesign -d --extract-certificates` 导出计算；命中 `deny` 产生「签名校验」告警并携带 ATT&CK 标签（默认 `T1553.002`） |
+| 安全自检 | 5 分钟缓存采集：OS 版本/最近补丁/90 天补丁数、SMBv1、RDP、WinRM、防火墙、Defender、IIS、监听端口、事件 IOC 残留；检查项由 `rules/posture/*.yaml` 定义（`id/condition/platform/category/severity/title/advice/attack/enabled`，外置缺失时回退内嵌默认策略），按平台过滤并生成补丁滞后（存在可被远程利用的高危漏洞风险）、OS 过旧、暴露面、远控工具风险，严重/高危同步告警并携带 ATT&CK 标签；macOS 检查 SIP / FileVault / Gatekeeper / 防火墙 |
+| 网络 | 远端地址命中黑名单 IP（配置清洗后统一规范化）或威胁情报 IOC / 在线信誉缓存判定恶意 IP（`intel_enabled`）；非黑名单但端口 443 且进程路径含 `\temp\` / `\appdata\` / `syshealth`（当前按 Windows 路径匹配）；检测循环异步对未知外联 IP 与危险进程哈希做在线信誉查询，命中恶意产生严重告警 |
+
+### 4.3 综合风险分
+
+未确认告警按级别加权求和：严重 45 / 高危 25 / 中危 10 / 提示 0，封顶 100；`refresh_risk` 每次检测或文件告警后写入 `history`（最多 120 点）；确认/取消确认后重算
+
+## 5 文件监控与诱饵
+
+- 监控目录取 `settings.watch_dirs`（Windows 默认 `C:\`、`D:\`；macOS 默认 `~/Documents`、`~/Desktop`、`~/Downloads`）；macOS 额外监听 `platform::persistence_watch_dirs()` 返回的 LaunchAgents / LaunchDaemons（非递归）
+- 启动时按目录 token（目录路径 SHA-256 前 8 位）在各监控目录创建 36 个随机化诱饵：根部 12 个 `.ransomguard_canary_<token>_01..12.{docx,xlsx,pdf,txt,csv,sql,bak,jpg,pptx,png,zip,key}`，3 个隐藏子目录 `.ransomguard_canary_box/`、`.ransomguard_canary_vault/`、`.ransomguard_canary_backup/` 各 8 个 `{zip,pdf,sql,jpg,docx,xlsx,bak,key}`；内容由目录 token 与文件名确定性生成并携带唯一 token 标记，按扩展名生成 256B–8KB 不同大小；`Shared.canary_count` 与 `Shared.canaries` 记录数量及每个诱饵状态
+- 界面查看：侧栏「监控中心 → 蜜罐诱饵」页面展示诱饵总数 / 已布防 / 异常 / 单目录布防统计，按监控目录分组以卡片列出全部诱饵（文件名、根目录或隐藏子目录、大小、状态、最近攻击进程），上方提供「蜜罐访问与攻击溯源」记录列表（时间、操作、进程名与 PID、进程命令行、诱饵与命中次数）；支持搜索文件名 / 目录 / 进程、仅看异常、双击复制完整路径与「重新部署诱饵」（覆盖恢复全部诱饵内容并回到已布防）
+- 进程归因：ESF 事件流与 AUTH 拦截携带 PID，通过 `platform::process_identity` 解析进程名与可执行路径并关联快照中的命令行，精确记录访问 / 写入 / 改名 / 删除 / 已拦截操作；普通文件系统事件无 PID 时按命令行引用匹配或唯一已知危险进程尽力归因，并在详情中标注需接入 `--esf-feed` 以精确归因；大屏「蜜罐诱饵」节点与防护管线「蜜罐诱饵」行、安全自检行支持点击跳转到对应菜单
+- 事件过滤：忽略 `Access` 与 `Modify(Metadata)`；路径以本程序数据目录开头的忽略，避免自身写审计/配置触发误报
+- 行为场景（CrowdSec leaky bucket）：`file-burst` 全局 10 秒容量 = `burst_threshold`、blackhole 60 秒；`dir-rename-burst` 与 `dir-delete-burst` 按父目录分组、容量 = `max(threshold/2, 5)`、blackhole 300 秒；同一窗口内同一路径仅计一次，溢出产生严重告警并附 ATT&CK 标签（T1486 / T1485）
+- 告警：诱饵路径事件触发时校验 SHA-256 指纹（被改写或删除/改名即判定篡改）并附带文件熵值；后缀命中 `watch_exts` 为严重并附熵值（≥ 7.2 标注疑似已加密）；launchd plist 变更为高危（T1543.001）
+- 去重：蜜罐/后缀/plist 使用 10 分钟时间桶；场景告警按场景 blackhole 时长分桶；命中后刷新风险分
+- ESF 事件流（`--esf-feed`）：`exec` 事件复用签名策略与命令行规则（去重键 `esf:sig:<pid>:<rule>:<path>` / `esf:cmd:<pid>:<title>:<path>`）；`rename` / `write` / `unlink` 事件对蜜罐路径校验哈希与熵值、对勒索后缀采样熵值并附事件类型与 PID，只读 open 事件忽略；处理完成后刷新风险分
+- ESF AUTH 文件驱动拦截（`--esf-feed` + `--esf-response`）：`auth_open` / `auth_write` / `auth_create` / `auth_rename` / `auth_unlink`（或 `event:"auth"` + `action`）带 `id` 字段；`core/respond/file_guard.rs` 在防护启用且 `file_guard_enabled=true` 时，对诱饵蜜罐路径与勒索后缀的写入 / 改名 / 删除返回 `deny`（删除勒索后缀文件放行），只读操作与普通文件返回 `allow`；`auth_exec`（或 `auth` + `action:"exec"`）在 `exec_guard_enabled=true` 时按代码签名策略判定，拒绝则返回 `deny` 并产生严重告警「ESF AUTH_EXEC 已阻止未授权程序执行」；拒绝时均标记危险进程；响应 JSONL 写回 stdout 或 `--esf-response` 指定文件，由外部已授权 ESF 客户端在内核态强制执行；Windows 预留同一决策接口与响应协议
+- ESF `exec` / `mmap` 增强：`exec` 事件可携带外部客户端提供的 `team_id` / `signing_id` / `cdhash` / `identifier` 等签名字段，直接用于签名策略判定（免去 `codesign` 调用）；`mmap` 事件仅保留可执行映射，命中签名策略拒绝或来自 `/tmp` `/private/tmp` `/var/tmp` `/Users/Shared` `/Library/Caches` 时产生告警；签名策略新增 `certificate`（叶子证书 DER SHA-256）规则类型，优先级 `binary` > `certificate` > `team_id` > `signing_id` > `cdhash` > `identifier`
+- 内存扫描：`patterns_from_settings` 汇总黑名单 IP、情报 IOC IP、恶意信誉缓存 IP 与勒索标记字符串；`auto_scan_danger_pids` 在每轮检测后对危险进程异步扫描（同一 PID 120 秒冷却，每轮最多 3 个）；`forensics` 自动取证后异步扫描新目录；命中产生「进程内存命中威胁情报/勒索特征」严重告警（去重键 `memscan:<target>:<pattern>:<10分钟桶>`）；`--scan-memory` 提供只读命令行扫描
+- 告警关联：`core/correlate.rs::build_chains` 将告警按同 PID（7200 秒）、父子 / 同进程树（3600 秒）、同源 IP（1800 秒）与无 PID 文件事件（60 秒）串联为 `FlowChain`，在「事件流向」页与大屏拓扑中以节点卡片 + 贝塞尔箭头 + 流动光点展示
+- 自动取证：严重告警在自动处置前调用 `core/forensics.rs::capture_on_critical`，Windows 使用 `MiniDumpWriteDump`、macOS 使用 `sample`，输出到数据目录 `forensics/<时间戳>/`（转储文件 + `case.json` 案件清单）；可在设置页关闭，`--check` / `--collect` / `--hunt` 等只读模式不执行
+- 外发通知：高危 / 严重告警在 `Shared::raise_tagged` 中经 `core/notify.rs::maybe_notify` 异步发送钉钉 / 企业微信 Markdown 机器人 Webhook；设置页支持消息模板本地预览与发送测试消息
+
+## 6 处置与安全护栏
+
+| 项 | 规则 |
+|---|---|
+| 自动处置范围 | 仅严重告警（`Severity::Critical`）；`auto_kill` / `auto_block_ip` 开关独立控制；演示模式或暂停防护（`shield_enabled=false`）直接跳过 |
+| 结束进程 | Windows `System32\taskkill.exe /F /T /PID`（隐藏窗口）；macOS `libproc::proc_pidpath` 校验镜像后用 `libc::kill(pid, SIGKILL)`；两端都先过 `response::ensure_killable`，再校验当前进程镜像路径与检测时刻一致（防 PID 复用） |
+| 封禁 IP | 先过 `response::validate_ip`；Windows `System32\netsh.exe advfirewall` 添加 `RansomGuard-Block-<清洗后的IP>` 出站阻止规则；macOS `/sbin/route -n add [-inet6] -host <ip> 127.0.0.1/::1 -blackhole`（需 root，已存在视为成功）；成功后生成带 `block_ttl_secs` 的 `Decision` 并持久化，同一 IP 重复封禁续期 |
+| 到期与解封 | 采集线程每轮调用 `bouncer::purge_expired`，到期决策调用平台 `unblock_ip`（Windows 按规则名删除 netsh 规则，macOS `route delete -host`，规则不存在视为成功）并写入审计；启动时从 `decisions.json` 恢复决策 |
+| 失败处理 | 处置失败或校验跳过写入告警的 `auto_action` 与处置记录；对象已退出、权限不足、镜像变化分别给出原因 |
+| 手动处置 | UI 的「结束 PID」「封禁 IP」复用同一套平台接口与校验；响应记录页展示生效决策并可二次确认解除封禁；演示模式跳过并记录 |
+| 其它护栏 | 单实例锁；`--check` 只读；告警去重集合上限 20000；配置与导出文件原子写入；watchdog 异常退出重启 |
+
+## 7 配置、数据与审计
+
+| 数据 | 路径 | 说明 |
+|---|---|---|
+| 配置目录 | Windows `C:\ProgramData\RansomGuard`；macOS `~/Library/Application Support/RansomGuard`；其它 `ransom-guard-data` | 首次读取缺失按默认值 |
+| 配置文件 | `config.json` | `shield_enabled`、`auto_kill`、`auto_block_ip`、`auto_forensics`、`demo`、`blacklist`、`watch_dirs`、`watch_exts`、`burst_threshold`、`block_ttl_secs`、`notify_enabled`、`dingtalk_webhook`、`wecom_webhook`、`notify_intel_sync`、`self_protect`（默认启用，安装路径下对程序包 / 安装目录与自启配置施加不可变保护，关闭与卸载需授权码）、`license_code`（离线 Ed25519 签名授权码，绑定本机机器码与有效期）、`theme`（界面主题：slate / aurora / violet / ember / light，默认 slate）、`sqlite_enabled`（SQLite 事件存储开关，默认开启）、`event_retention_days`（事件保留天数，默认 30，限幅 1–365）、`intel_enabled`、`abusech_auth_key`、`intel_source_malwarebazaar`、`intel_source_threatfox`、`intel_source_urlhaus`、`intel_source_tweetfeed`、`intel_source_threatfeeds`、`intel_refresh_hours`、`intel_feed_url`、`virustotal_api_key`、`abuseipdb_api_key`、`memscan_enabled`、`file_guard_enabled`、`exec_guard_enabled`；加载时清洗：黑名单仅保留合法 IP、目录仅绝对路径（≤50）、后缀规范化且仅字母数字下划线（≤200）、阈值限幅 5–1000、封禁 TTL 限幅 60–86400、abuse.ch Auth-Key 仅允许字母数字与 `-`/`_`、刷新间隔限幅 1–72、情报订阅源仅接受 http(s) / `file://` / 绝对路径；非法项数量写入处置记录 |
+| 封禁决策 | `decisions.json` | 生效与历史 `Decision` 列表（目标 IP、原因、关联告警、创建/到期时间、是否生效），最多保留 200 条；封禁、续期、解除与到期均原子写入 |
+| 事件数据库 | `events.db`（可用 `RANSOM_GUARD_EVENTS_DB` 覆盖） | SQLite WAL 事件存储：`alerts` 保存告警全部字段（含 ATT&CK 标签、确认状态、自动处置结果与时间戳），`events` 保存通用事件摘要；启动加载最近 400 条历史告警并延续告警编号，按 `event_retention_days` 清理过期记录（告警上限 20000、事件摘要上限 50000）；演示/关闭时不写库，打开或写入失败回退内存并向界面展示状态；设置页支持查看路径、状态与手动清理 |
+| 威胁情报 | `intel.json`（可用 `RANSOM_GUARD_INTEL_PATH` 覆盖） | IOC 订阅的 IP / 域名 / URL / SHA-256 列表、来源、逐源同步状态与在线信誉查询缓存（12 小时 TTL，最多 2000 条），多源同步与查询命中恶意时更新并原子写入 |
+| 审计日志 | `audit.log`（超过 5MB 轮转 `audit.log.1`） | 告警、自动/手动处置、封禁决策、配置校验与保存、采集异常、看门狗；演示模式不写；每行格式 `<时间> <内容> #<SHA-256>`，哈希覆盖上一行哈希与当前行正文，轮转后新文件重新起链；`--verify-audit` 校验内容篡改、删除与重排 |
+| 告警导出 | `alerts-YYYYMMDD-HHMMSS.json` | 告警中心「导出告警 JSON」写入配置目录 |
+| 单实例锁 | `ransom-guard.lock` / `daemon.lock` / `ui.lock` | 内容为 PID；监控实例与后台守护使用独立锁，主界面额外使用 `ui.lock` 防止演示与真实窗口叠加；启动时若锁存在按 PID 存活判断，陈旧锁清理后重建 |
+
+## 8 平台差异与现状限制
+
+- Windows 采集依赖 PowerShell + CIM，每轮约 2 秒；可能受执行策略、权限或 WMI 服务异常影响；PowerShell 失败会进入采集异常提示
+- macOS 进程与连接来自 `ps` / `lsof`，命令行解析按首个 token 取可执行路径；lsof 需权限才能看到其他用户进程连接，失败时只保留进程与持久化检测
+- macOS 封禁依赖 `route` 且需 root；普通用户运行时记录处置失败；Windows 封禁与结束进程同样需要管理员权限
+- 原生 EndpointSecurity 客户端需要 Apple 特批的 `com.apple.developer.endpoint-security.client` entitlement 与受信任签名，无法自签分发；当前通过 `--esf-feed` 接入外部已授权 ESF 采集端输出的 JSONL 事件流并通过 `--esf-response` / stdout 返回 AUTH 决策（内核态强制执行由外部客户端完成），未接入时启动记录 entitlement 检测状态；Windows 未附带签名 minifilter 驱动，仅预留同一 AUTH 决策接口与响应协议；代码签名通过 `/usr/bin/codesign` 提取并缓存，不依赖 Security Framework；仍无 SQLite 事件存储或特权 Agent/UI 分离，macOS 目标架构与改造路径见 [macOS EDR 架构方案](architecture/macos-edr.md)
+- 内存扫描权限：Windows 需管理员权限才能 `OpenProcess` 读取其他进程（受保护进程 / 系统进程会被跳过）；macOS `task_for_pid` 受 SIP 与 entitlement 限制，非 root 或未授权进程会返回明确失败原因，可依赖 `forensics/` 转储扫描兜底；扫描上限单进程 512 MiB、单文件 512 MiB，特征为黑名单/情报 IP 与勒索标记字符串，不做完整 YARA 引擎
+- 云端威胁情报依赖外网与第三方服务可用性：默认启用 MalwareBazaar / ThreatFox / URLhaus（未填 abuse.ch Auth-Key 时跳过）、TweetFeed 与 ThreatFeeds.io 免费源聚合，同步时会向上述站点及聚合目录内免费源发起 HTTPS 请求；启用在线查询会把可疑外联 IP / 危险进程哈希发送至 VirusTotal / AbuseIPDB，敏感环境可逐源关闭或仅使用本地 IOC 文件或关闭 `intel_enabled`
+- 当前自动处置只覆盖严重告警，高危告警需人工确认；蜜罐文件可能被备份/同步工具修改而误报，已通过忽略元数据事件与 10 分钟去重降低影响
+- 自我防护：macOS 使用 `chflags schg/uchg` 不可变标记保护 `/Applications/Ransom Guard.app` 与 LaunchDaemon plist，Windows 使用 `icacls` 对 `C:\Program Files\RansomGuard` 递归拒绝删除 / 改 ACL，并由后台守护线程周期恢复；可阻止常规卸载、删除、篡改，但不属于签名内核驱动级不可终止，持有系统最高权限的恶意管理员仍可能强制解除；授权码采用离线 Ed25519 签名（内置公钥，可用 `RANSOM_GUARD_LICENSE_PUBKEY_HEX` 覆盖），支持 `license` 与 `uninstall` 两种用途及机器码绑定 / 有效期校验，私钥不应随安装包分发
+- P8c 集群安全与留存已实现，但仍有边界：Master PostgreSQL 最小 wire 客户端仍不支持数据库连接 TLS（使用 `sslmode=disable`）；原生时间分区/冷归档、可观测性（指标/日志/Trace）与 OTLP/SIEM 导出属于后续阶段；未配置 `--db` / `DATABASE_URL` 时回退内存态，重启数据清空
+- P8c 证书采用内置纯 Rust ECDSA P-256 签发（`ransom-guard-master pki`），Agent 证书 CN 必须等于 `agent_id`、Control 证书 CN 必须为 `control:<name>`；吊销按证书序列号列表实时生效；服务端证书/私钥/CA 文件变更自动热加载
+
+## 9 分布式集群（P8b / P8c）
+
+| 角色 / 入口 | 行为 |
+|---|---|
+| Master（`ransom-guard-master --listen 127.0.0.1:19090 [--db DSN] [--tls-cert/--tls-key/--tls-ca/--tls-revoked] [--retention-*-days] [--retention-interval-secs]`） | gRPC 同端口提供 `AgentGateway.Link` 与 `ControlService`；`--db` / `DATABASE_URL` 启用 PostgreSQL：自动建表并加载 `agents / alerts / policy_versions / hunts / hunt_results / commands / audit_log / audit_anchor / agent_audits`，变更写穿落库，写入失败返回明确 gRPC 错误且不改内存；支持 Agent 注册/心跳、告警幂等入库、策略发布/回滚/漂移、Hunt 分发与结果聚合、命令审批/TTL/nonce/结果、审计哈希链与 Agent 审计归并；P8c `--tls-*` 开启内部 mTLS、吊销检查与证书热加载，保留任务按天清理告警/终态命令/已结束 Hunt 与审计前缀并持久化审计锚点 |
+| Control（`ransom-guard-control --listen 127.0.0.1:8284 --master 127.0.0.1:19090 [--token T] [--auth-config 路径] [--master-tls-*] [--listen-tls-*]`） | 无状态 HTTP/HTTPS 边缘，可多副本共享 Master：基础路由 `healthz / overview / agents / alerts / policies`；P8b 路由 `GET /api/v1/policies/drift`、`POST /policies/rollback`、`GET|POST /hunts`、`GET /hunts/:id`、`GET|POST /commands`、`GET /commands/:id`、`POST /commands/:id/approve`、`GET /audit`；P8c 路由 `GET /api/v1/retention`、`POST /api/v1/retention/run`；`GET /stream` SSE 推送 `agent / alert / policy / hunt / command / audit / overview` 事件；`--auth-config` 启用 RBAC/OIDC（静态令牌 + OIDC RS256/ES256/EdDSA），按查看/操作/审批/管理分离权限并用认证主体覆盖 actor；仅 `--token` 为兼容模式 |
+| Agent（`ransom-guard-agent --master ... --agent-id ... [--demo-alert] [--outbox 路径] [--work-dir 目录] [--demo-data] [--tls-ca/--tls-cert/--tls-key]`） | 出站连接 Master（可 mTLS），离线时告警/本地审计哈希链/命令结果写入 SQLite outbox，按 `batch_seq` / UUID 幂等补传并在 OutboxAck 后清理；断线指数退避重连；校验并原子应用策略、回报成功/失败；执行 Hunt 并限时分块回传；执行命令前校验 TTL/nonce 与本地护栏（受保护进程、特殊 IP）并去重 |
+| 远程面板（`ransom-guard --mode panel --control ... [--token T] [--control-ca CA] [--check]`） | 只访问 Control；`--check` 打印总览/Agent/告警/策略漂移/Hunt/命令/审计摘要；无 `--check` 启动 egui 集群视图，展示漂移、Hunt、命令与审计卡片；访问自签 HTTPS Control 时通过 `--control-ca` 指定 CA |
+| 一键演练（`ransom-guard-demo-cluster`） | 自动生成演示 PKI，启动 mTLS Master + HTTPS/RBAC Control + 演示 Agent，校验登录鉴权分离、注册/告警、策略发布回滚漂移、Hunt、命令申请/审批执行、保留策略与审计锚点后退出；`--keep-running` 保留进程供手工联调 |
+
+- 协议契约：`proto/common.proto`、`proto/agent.proto`、`proto/control.proto`；JSON 采用 protojson（pbjson）字段命名
+- 测试：`tests/cluster_flow.rs` 覆盖鉴权拒绝、Agent 注册/告警、远程面板 `--check`、策略发布 SSE 增量与 Agent 策略回执；`tests/p8b_flow.rs` 覆盖离线 outbox 补传、策略回滚漂移、Hunt、命令审批/双人复核/TTL/本地护栏、审计哈希链与多 Control 副本 SSE；`tests/p8c_flow.rs` 覆盖 mTLS 证书身份绑定/吊销/轮换、Control HTTPS、RBAC 静态令牌与 OIDC JWT/JWKS、保留清理与审计锚点续链；`tests/pg_persistence.rs` 在设置 `TEST_DATABASE_URL` 时对真实 PostgreSQL 验证重启恢复、审计链延续、保留清理锚点与存储失败不伪造成功
