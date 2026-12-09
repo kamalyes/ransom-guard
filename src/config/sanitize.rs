@@ -96,6 +96,43 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
         s.block_ttl_secs = BLOCK_TTL_DEFAULT;
     }
 
+    // 活动监视阈值限幅，避免设为 0/过大导致告警风暴或检测失效
+    if !(10..=6400).contains(&s.activity_cpu_threshold) {
+        warnings.push(format!(
+            "活动监视 CPU 阈值 {}% 越界，已修正为 90%",
+            s.activity_cpu_threshold
+        ));
+        s.activity_cpu_threshold = 90;
+    }
+    if !(64..=1_048_576).contains(&s.activity_memory_mb) {
+        warnings.push(format!(
+            "活动监视内存阈值 {} MB 越界，已修正为 2048 MB",
+            s.activity_memory_mb
+        ));
+        s.activity_memory_mb = 2048;
+    }
+    if !(1..=10_000).contains(&s.activity_disk_write_mbps) {
+        warnings.push(format!(
+            "活动监视磁盘写入阈值 {} MB/s 越界，已修正为 20 MB/s",
+            s.activity_disk_write_mbps
+        ));
+        s.activity_disk_write_mbps = 20;
+    }
+    if !(1..=10_000).contains(&s.activity_net_tx_mbps) {
+        warnings.push(format!(
+            "活动监视网络外发阈值 {} MB/s 越界，已修正为 2 MB/s",
+            s.activity_net_tx_mbps
+        ));
+        s.activity_net_tx_mbps = 2;
+    }
+    if !(10..=100).contains(&s.activity_gpu_threshold) {
+        warnings.push(format!(
+            "活动监视 GPU 阈值 {}% 越界，已修正为 85%",
+            s.activity_gpu_threshold
+        ));
+        s.activity_gpu_threshold = 85;
+    }
+
     // 威胁情报订阅源：允许 http(s) / file:// / 绝对路径，其他值清空
     let feed = s.intel_feed_url.trim().to_string();
     if !feed.is_empty() {
@@ -201,5 +238,24 @@ mod tests {
         let warnings = sanitize_settings(&mut s);
         assert_eq!(s.block_ttl_secs, BLOCK_TTL_DEFAULT);
         assert!(warnings.iter().any(|w| w.contains("封禁 TTL")));
+    }
+
+    #[test]
+    fn sanitize_clamps_activity_thresholds() {
+        let mut s = Settings {
+            activity_cpu_threshold: 0,
+            activity_memory_mb: 1,
+            activity_disk_write_mbps: 0,
+            activity_net_tx_mbps: 0,
+            activity_gpu_threshold: 200,
+            ..Settings::default()
+        };
+        let warnings = sanitize_settings(&mut s);
+        assert_eq!(s.activity_cpu_threshold, 90);
+        assert_eq!(s.activity_memory_mb, 2048);
+        assert_eq!(s.activity_disk_write_mbps, 20);
+        assert_eq!(s.activity_net_tx_mbps, 2);
+        assert_eq!(s.activity_gpu_threshold, 85);
+        assert!(warnings.iter().any(|w| w.contains("活动监视")));
     }
 }

@@ -2,13 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ConnInfo, EventInfo, ProcInfo, ServiceInfo, SystemPosture};
+use crate::model::{ConnInfo, EventInfo, ProcActivity, ProcInfo, ServiceInfo, SystemPosture};
 
 /// 一次采集的完整快照
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct Snapshot {
     #[serde(default)]
     pub procs: Vec<ProcInfo>,
+    /// 按进程采集的活动指标（CPU / 内存 / 线程 / 磁盘 / 网络 / 能耗 / GPU）
+    #[serde(default)]
+    pub act: Vec<ProcActivity>,
     #[serde(default)]
     pub con: Vec<ConnInfo>,
     #[serde(default)]

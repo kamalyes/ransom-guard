@@ -4,6 +4,7 @@ pub mod engine;
 pub mod posture;
 pub mod posture_policy;
 pub mod registry;
+pub mod rules_activity;
 pub mod rules_command;
 pub mod rules_network;
 pub mod rules_persistence;

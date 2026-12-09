@@ -56,6 +56,7 @@
 | 能力 | 说明 |
 |---|---|
 | **进程与执行链检测** | 伪装 Chrome 组件的 Temp 可执行文件、ProgramData 伪装目录、`w3wp → MSBuild` 异常执行链、macOS `/tmp` `/Users/Shared` `/Library/Caches` 可疑执行 |
+| **活动监视与异常占用检测** | 按进程采集 CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗 / GPU（macOS `libproc` + `nettop`；Windows PowerShell 性能计数器 best effort）；「活动监视」页支持搜索、按 CPU / 内存排序、Top 概览卡片与阈值高亮；连续 2 个采样周期命中阈值触发异常告警（高 CPU、高内存、持续高磁盘写入疑似批量加密、高网络外发、高 GPU 疑似挖矿），最高为高危不自动处置 |
 | **命令行规则** | 41 条 Windows + 13 条 macOS 内置外置规则，覆盖卷影删除、备份破坏、日志清除、Defender / 防火墙篡改、PowerShell 编码与下载执行、SIP / Gatekeeper / Time Machine 篡改等，支持 MITRE ATT&CK 技术与 Sigma 风格 `tags` 标注 |
 | **蜜罐诱饵** | 每个监控目录部署 36 个随机化诱饵（根目录 12 个 + 3 个隐藏子目录各 8 个），SHA-256 内容指纹校验 + Shannon 熵采样；记录每个诱饵最近访问/攻击进程（PID、进程名、命令行、操作、时间、命中次数）；「蜜罐诱饵」页面可查看诱饵状态、访问与攻击溯源列表、搜索进程/文件名、双击复制路径并一键重新部署 |
 | **行为场景引擎** | CrowdSec 风格 leaky bucket：全局 10 秒突发、目录级批量重命名 / 删除，distinct 去重 + blackhole 冷却，降低单文件反复写入误报 |
@@ -86,7 +87,8 @@
 - **事件流向**：按关联规则自动成链，展示节点事件类型、级别、时间、进程或 IP 与关联关系
 - **安全自检**：补丁滞后、暴露面、防护状态、远控工具、IOC 残留逐项评估与处置建议
 - **告警中心**：级别筛选、ATT&CK 标签、标记处理 / 结束进程 / 封禁 IP（危险操作二次确认）、导出 JSON
-- **防护设置**：防护开关、自动处置、取证与通知、多源威胁情报开关与每源状态、Webhook 模板预览、黑名单 / 监控目录 / 勒索后缀（标签自动换行、单条添加、弹窗批量编辑）
+- **活动监视**：按进程展示 PID / 进程 / CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗与 GPU / 风险判定，顶部概览卡片展示进程总数、CPU / 内存 / 磁盘写入最高进程；支持搜索、按 CPU / 内存降序排列、悬停查看完整路径与命令行，超过阈值的指标高亮
+- **防护设置**：防护开关、自动处置、取证与通知、多源威胁情报开关与每源状态、活动监视阈值、Webhook 模板预览、黑名单 / 监控目录 / 勒索后缀（标签自动换行、单条添加、弹窗批量编辑）
 - 进程 / 网络 / 运行信息路径支持**双击复制**；列表条目支持 hover 高亮与手型提示
 
 ## 架构总览
@@ -338,7 +340,13 @@ ESF 实时事件流（`exec` / `mmap` / `close` / `mount` / `unmount` / `fork` /
   "abuseipdb_api_key": "",
   "memscan_enabled": true,
   "file_guard_enabled": true,
-  "exec_guard_enabled": true
+  "exec_guard_enabled": true,
+  "activity_monitor_enabled": true,
+  "activity_cpu_threshold": 90,
+  "activity_memory_mb": 2048,
+  "activity_disk_write_mbps": 20,
+  "activity_net_tx_mbps": 2,
+  "activity_gpu_threshold": 85
 }
 ```
 
@@ -347,6 +355,7 @@ ESF 实时事件流（`exec` / `mmap` / `close` / `mount` / `unmount` / `fork` /
 - `self_protect` / `license_code`：自我防护开关与绑定本机的离线授权码（关闭防护与卸载时校验）
 - `intel_enabled` / `intel_feed_url` / `abusech_auth_key`：威胁情报总开关、自定义 IOC 订阅源与 abuse.ch 统一 Auth-Key；`virustotal_api_key` / `abuseipdb_api_key` 为可选的在线信誉查询密钥
 - `memscan_enabled` / `file_guard_enabled` / `exec_guard_enabled`：危险进程内存与取证转储扫描、ESF AUTH 文件操作拦截、ESF AUTH_EXEC 执行拦截开关
+- `activity_monitor_enabled` / `activity_cpu_threshold` / `activity_memory_mb` / `activity_disk_write_mbps` / `activity_net_tx_mbps` / `activity_gpu_threshold`：活动监视与异常占用检测开关及阈值（CPU 为单核 100% 口径，多核可超过 100%；默认 90% / 2048 MB / 20 MB/s / 2 MB/s / 85%，保存时自动限幅）
 
 ## 分布式集群（P8b / P8c）
 
@@ -467,6 +476,7 @@ RansomGuard 是**用户态行为检测与快速止血工具**：
 
 - **内核态强制拦截依赖外部能力**：macOS 原生 ESF 客户端需要 Apple 特批 entitlement；Windows 未附带签名 minifilter 驱动，通过 `--esf-feed` / `--esf-response` 预留同一决策协议
 - **内存扫描受权限限制**：Windows 需管理员读取其他进程；macOS 非 root / 未授权进程 `task_for_pid` 会失败，可依赖 `forensics/` 转储扫描兜底
+- **活动监视指标受平台/权限限制**：macOS 通过 `proc_pid_rusage` / `proc_pidinfo` 采集本用户进程的 CPU、内存、线程、磁盘读写与能耗，通过 `nettop` 采集网络收发，无公开的非特权按进程 GPU 接口（显示 `—`），其他用户进程可能因权限不足缺少指标；Windows 通过性能计数器获取 CPU / 磁盘读写 / GPU（best effort），网络收发与能耗无低开销按进程接口（显示 `—`）；首次采样无历史基线时速率显示 `—`，异常占用需连续 2 个采集周期命中才告警
 - **在线情报需自行配置**：启用在线查询会将可疑外联 IP / 危险进程哈希发送到 VirusTotal / AbuseIPDB，敏感环境请使用本地 IOC 源或关闭 `intel_enabled`
 - **不替代商业杀毒 / EDR**：建议与系统自带防护、备份与补丁管理配合使用
 - **授权使用**：仅限自有资产或已获明确授权的安全评估、应急响应与防御研究，不得用于未授权访问或攻击

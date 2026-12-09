@@ -8,7 +8,9 @@ use crate::core::respond::policy::Action;
 use crate::core::util::time::now_str;
 use crate::model::*;
 
-use super::{rules_network, rules_persistence, rules_process, rules_signature};
+use super::{
+    rules_activity, rules_network, rules_persistence, rules_process, rules_signature,
+};
 
 /// 标记危险进程（用于 UI 高亮与详情）
 pub(super) fn mark(s: &mut Shared, pid: u32, reason: &str) {
@@ -76,6 +78,7 @@ pub fn evaluate(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
         let mut s = shared.lock().unwrap();
         s.scan_count += 1;
         s.procs = snap.procs.clone();
+        s.activities = snap.act.clone();
         s.conns = snap.con.clone();
         s.services = snap.svc.clone();
         s.raw_events = snap.evt.clone();
@@ -91,6 +94,7 @@ pub fn evaluate(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
         s.collect_warning = snap.warnings.join("；");
 
         rules_process::detect_processes(&mut s, &mut actions, snap, &by_pid);
+        rules_activity::detect_activity(&mut s, &mut actions, snap, &by_pid, &settings);
         rules_persistence::detect_events(&mut s, &mut actions, snap);
         rules_persistence::detect_services(&mut s, &mut actions, snap);
         rules_network::detect_network(&mut s, &mut actions, snap, &by_pid, &settings);

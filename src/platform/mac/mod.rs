@@ -7,6 +7,7 @@
 //! - `fs.rs`：持久化监听目录
 //! - `response.rs`：结束进程身份校验与 `/sbin/route` 黑洞封禁
 
+pub mod activity;
 pub mod collect;
 pub mod esf;
 pub mod fs;

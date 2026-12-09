@@ -4,7 +4,8 @@
 
 use crate::core::detect::registry;
 use crate::model::{
-    CanaryInfo, ConnInfo, EventInfo, ProcInfo, ServiceInfo, Snapshot, SystemPosture,
+    CanaryInfo, ConnInfo, EventInfo, ProcActivity, ProcInfo, ServiceInfo, Snapshot,
+    SystemPosture,
 };
 
 use super::snapshot::assemble_snapshot;
@@ -45,7 +46,92 @@ pub(crate) fn demo_snapshot() -> Snapshot {
         Vec::new(),
     );
     snap.posture = demo_posture();
+    snap.act = demo_activities();
     snap
+}
+
+/// 演示用进程活动指标：模拟异常占用（高 CPU / 高内存 / 高磁盘写入 / 高网络外发）与正常基线
+fn demo_activities() -> Vec<ProcActivity> {
+    vec![
+        ProcActivity {
+            process_id: 932,
+            name: "w3wp.exe".into(),
+            cpu_percent: Some(1.2),
+            memory_bytes: Some(186 * 1024 * 1024),
+            threads: Some(24),
+            disk_read_bps: Some(12 * 1024),
+            disk_write_bps: Some(48 * 1024),
+            net_rx_bps: Some(24 * 1024),
+            net_tx_bps: Some(9 * 1024),
+            energy_watts: Some(0.3),
+            gpu_percent: Some(0.0),
+        },
+        ProcActivity {
+            process_id: 24548,
+            name: "MSBuild.exe".into(),
+            cpu_percent: Some(82.4),
+            memory_bytes: Some(2860 * 1024 * 1024),
+            threads: Some(18),
+            disk_read_bps: Some(2 * 1024 * 1024),
+            disk_write_bps: Some(6 * 1024 * 1024),
+            net_rx_bps: Some(0),
+            net_tx_bps: Some(0),
+            energy_watts: Some(2.1),
+            gpu_percent: Some(12.0),
+        },
+        ProcActivity {
+            process_id: 31736,
+            name: "Chrome-Helper.exe".into(),
+            cpu_percent: Some(97.6),
+            memory_bytes: Some(742 * 1024 * 1024),
+            threads: Some(12),
+            disk_read_bps: Some(64 * 1024),
+            disk_write_bps: Some(3 * 1024 * 1024 + 512 * 1024),
+            net_rx_bps: Some(128 * 1024),
+            net_tx_bps: Some(3 * 1024 * 1024),
+            energy_watts: Some(6.4),
+            gpu_percent: Some(64.0),
+        },
+        ProcActivity {
+            process_id: 8888,
+            name: "powershell.exe".into(),
+            cpu_percent: Some(38.5),
+            memory_bytes: Some(968 * 1024 * 1024),
+            threads: Some(31),
+            disk_read_bps: Some(4 * 1024 * 1024),
+            disk_write_bps: Some(42 * 1024 * 1024),
+            net_rx_bps: Some(0),
+            net_tx_bps: Some(512 * 1024),
+            energy_watts: Some(1.4),
+            gpu_percent: Some(0.0),
+        },
+        ProcActivity {
+            process_id: 4120,
+            name: "explorer.exe".into(),
+            cpu_percent: Some(0.2),
+            memory_bytes: Some(132 * 1024 * 1024),
+            threads: Some(46),
+            disk_read_bps: Some(0),
+            disk_write_bps: Some(0),
+            net_rx_bps: Some(0),
+            net_tx_bps: Some(0),
+            energy_watts: Some(0.1),
+            gpu_percent: Some(5.0),
+        },
+        ProcActivity {
+            process_id: 5120,
+            name: "sqlservr.exe".into(),
+            cpu_percent: Some(3.5),
+            memory_bytes: Some(1850 * 1024 * 1024),
+            threads: Some(128),
+            disk_read_bps: Some(1_200 * 1024),
+            disk_write_bps: Some(300 * 1024),
+            net_rx_bps: Some(16 * 1024),
+            net_tx_bps: Some(8 * 1024),
+            energy_watts: Some(1.1),
+            gpu_percent: Some(0.0),
+        },
+    ]
 }
 
 /// 演示用安全基线（模拟存在基线问题的终端：补丁滞后、SMBv1/RDP/WinRM/IIS 暴露、残留 IOC）
@@ -259,9 +345,16 @@ mod tests {
     fn demo_snapshot_has_expected_shape() {
         let snap = demo_snapshot();
         assert_eq!(snap.procs.len(), 6);
+        assert_eq!(snap.act.len(), 6);
         assert_eq!(snap.con.len(), 3);
         assert_eq!(snap.svc.len(), 2);
         assert_eq!(snap.evt.len(), 1);
         assert!(snap.warnings.is_empty());
+        assert!(snap
+            .act
+            .iter()
+            .all(|a| snap.procs.iter().any(|p| p.process_id == a.process_id)));
+        assert!(snap.act.iter().any(|a| a.cpu_percent.unwrap_or(0.0) >= 90.0));
+        assert!(snap.act.iter().any(|a| a.disk_write_bps.unwrap_or(0) >= 20 * 1024 * 1024));
     }
 }

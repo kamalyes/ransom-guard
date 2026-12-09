@@ -2,6 +2,7 @@
 //!
 //! 一实体/属性一文件；调用方通过 `crate::model::*` 使用
 
+pub mod activity;
 pub mod alert;
 pub mod canary;
 pub mod check;
@@ -18,6 +19,7 @@ pub mod severity;
 pub mod shared;
 pub mod snapshot;
 
+pub use activity::ProcActivity;
 pub use alert::Alert;
 pub use canary::CanaryInfo;
 pub use check::{CheckItem, SystemPosture};

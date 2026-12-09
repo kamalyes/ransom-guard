@@ -67,6 +67,18 @@ pub struct Settings {
     pub file_guard_enabled: bool,
     /// ESF AUTH_EXEC 执行拦截：按代码签名策略返回 allow / deny
     pub exec_guard_enabled: bool,
+    /// 活动监视与异常占用检测：按进程采集 CPU / 内存 / 线程 / 磁盘 / 网络 / 能耗 / GPU
+    pub activity_monitor_enabled: bool,
+    /// 持续高 CPU 阈值（单核百分比，多核可超过 100）
+    pub activity_cpu_threshold: u32,
+    /// 单进程物理内存占用告警阈值（MB）
+    pub activity_memory_mb: u64,
+    /// 持续磁盘写入速率告警阈值（MB/s，勒索批量加密特征）
+    pub activity_disk_write_mbps: u64,
+    /// 持续网络外发速率告警阈值（MB/s，数据外泄特征）
+    pub activity_net_tx_mbps: u64,
+    /// 持续高 GPU 占用阈值（百分比，best effort）
+    pub activity_gpu_threshold: u32,
 }
 
 impl Default for Settings {
@@ -105,6 +117,12 @@ impl Default for Settings {
             memscan_enabled: true,
             file_guard_enabled: true,
             exec_guard_enabled: true,
+            activity_monitor_enabled: true,
+            activity_cpu_threshold: 90,
+            activity_memory_mb: 2048,
+            activity_disk_write_mbps: 20,
+            activity_net_tx_mbps: 2,
+            activity_gpu_threshold: 85,
         }
     }
 }

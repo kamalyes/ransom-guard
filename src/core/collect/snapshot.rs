@@ -17,5 +17,6 @@ pub fn assemble_snapshot(
         evt,
         posture: Default::default(),
         warnings,
+        act: Vec::new(),
     }
 }

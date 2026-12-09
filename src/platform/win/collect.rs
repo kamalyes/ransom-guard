@@ -1,7 +1,13 @@
 //! Windows 采集 / Windows collection
 //!
-//! 通过 Windows PowerShell 一次性采集：进程、TCP 连接、服务、7045 服务安装事件
+//! 通过 Windows PowerShell 一次性采集：进程、活动指标、TCP 连接、服务、7045 服务安装事件
 //! 用 [Console]::OutputEncoding 强制 UTF-8，避免中文 Windows 的 GBK 输出导致 JSON 解析失败
+//!
+//! 活动指标为 best effort：
+//! - CPU / 磁盘读写：`Win32_PerfFormattedData_PerfProc_Process`（无需维护采样基线）
+//! - 内存 / 线程：`Win32_Process` 的 WorkingSetSize / ThreadCount
+//! - GPU：`Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine`（系统不支持或权限不足时为空）
+//! - 网络收发字节 / 能耗：Windows 无低开销的按进程接口，保持 null（界面显示 —）
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -16,11 +22,16 @@ const PS_SCRIPT: &str = r#"
 [Console]::OutputEncoding=[System.Text.Encoding]::UTF8;
 $OutputEncoding=[System.Text.Encoding]::UTF8;
 $ErrorActionPreference='SilentlyContinue';
-$procs=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine);
+$procs=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,WorkingSetSize,ThreadCount);
 $con=@(Get-NetTCPConnection -State Established | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,OwningProcess);
 $svc=@(Get-CimInstance Win32_Service | Select-Object Name,DisplayName,State,StartMode,PathName);
 $evt=@(Get-WinEvent -FilterHashtable @{LogName='System';Id=7045} -MaxEvents 25 | Select-Object @{n='t';e={$_.TimeCreated.ToString('s')}},Message);
-[pscustomobject]@{procs=$procs;con=$con;svc=$svc;evt=$evt} | ConvertTo-Json -Depth 5 -Compress
+$perf=@{};
+try{foreach($p in @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop)){$perf[[int]$p.IDProcess]=$p}}catch{};
+$gpu=@{};
+try{foreach($g in @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction Stop)){if($g.Name -match '^pid_(\d+)_'){$gid=[int]$Matches[1];if($gpu.ContainsKey($gid)){$gpu[$gid]=[double]$gpu[$gid]+[double]$g.UtilizationPercentage}else{$gpu[$gid]=[double]$g.UtilizationPercentage}}}}catch{};
+$act=@(foreach($p in $procs){$procId=[int]$p.ProcessId;if($procId -le 0){continue};$f=$perf[$procId];$gpuVal=$null;if($gpu.ContainsKey($procId)){$gpuVal=[Math]::Min(100.0,[double]$gpu[$procId])};[pscustomobject]@{ProcessId=$procId;Name=[string]$p.Name;CpuPercent=$(if($f){[Math]::Round([double]$f.PercentProcessorTime,2)}else{$null});MemoryBytes=$(if($p.WorkingSetSize){[int64]$p.WorkingSetSize}else{$null});Threads=$(if($p.ThreadCount){[int]$p.ThreadCount}else{$null});DiskReadBps=$(if($f){[int64]$f.IOReadBytesPersec}else{$null});DiskWriteBps=$(if($f){[int64]$f.IOWriteBytesPersec}else{$null});NetRxBps=$null;NetTxBps=$null;EnergyWatts=$null;GpuPercent=$gpuVal}});
+[pscustomobject]@{procs=$procs;act=$act;con=$con;svc=$svc;evt=$evt} | ConvertTo-Json -Depth 5 -Compress
 "#;
 
 /// 采集一次快照；失败时返回明确错误，由上层展示“采集异常”而非静默降级

@@ -7,8 +7,8 @@ use crate::constants::limits::{DEDUP_CAPACITY, HISTORY_INITIAL, MAX_ALERTS, MAX_
 use crate::core::audit::append_audit;
 use crate::core::util::time::now_hms;
 use crate::model::{
-    Alert, CheckItem, ConnInfo, Decision, EventInfo, FlowChain, ProcInfo, ServiceInfo, Settings,
-    Severity, SystemPosture,
+    Alert, CheckItem, ConnInfo, Decision, EventInfo, FlowChain, ProcActivity, ProcInfo,
+    ServiceInfo, Settings, Severity, SystemPosture,
 };
 
 /// 后台线程与 UI 共享的状态
@@ -52,6 +52,8 @@ impl EsfStats {
 
 pub struct Shared {
     pub procs: Vec<ProcInfo>,
+    /// 最近一次采集的进程活动指标（与 procs 按 PID 关联）
+    pub activities: Vec<ProcActivity>,
     pub conns: Vec<ConnInfo>,
     pub services: Vec<ServiceInfo>,
     pub raw_events: Vec<EventInfo>,
@@ -94,6 +96,8 @@ pub struct Shared {
     pub esf_stats: EsfStats,
     /// ESF fork 事件维护的 PID → 父 PID 映射（用于告警中的进程链展示）
     pub esf_parents: HashMap<u32, u32>,
+    /// 活动异常连续命中计数（规则:pid → 连续采样次数），用于抑制瞬时峰值误报
+    pub activity_streaks: HashMap<String, u8>,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -139,6 +143,7 @@ impl Shared {
         let next_id = restored_alerts.iter().map(|a| a.id).max().unwrap_or(0);
         let mut s = Self {
             procs: Vec::new(),
+            activities: Vec::new(),
             conns: Vec::new(),
             services: Vec::new(),
             raw_events: Vec::new(),
@@ -173,6 +178,7 @@ impl Shared {
             sqlite_status,
             esf_stats: EsfStats::default(),
             esf_parents: HashMap::new(),
+            activity_streaks: HashMap::new(),
             seen: HashSet::new(),
             next_id,
         };
