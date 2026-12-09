@@ -10,19 +10,49 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::constants::canary::{
-    canary_target_size, CANARY_CONTENT, CANARY_PREFIX, CANARY_SUBDIRS, NESTED_CANARY_EXTS,
-    ROOT_CANARY_EXTS,
+    canaries_per_dir, canary_target_size, CANARY_CATEGORY_GENERAL, CANARY_CONTENT, CANARY_PREFIX,
+    CANARY_SUBDIR, CANARY_SUBDIRS, NESTED_CANARY_EXTS, ROOT_CANARY_EXTS, THEMED_CANARY_COUNT,
 };
 use crate::core::util::file::{sha256_bytes, sha256_file};
 use crate::core::util::text::truncate;
 use crate::model::{CanaryInfo, ProcInfo};
 
-/// 文件名是否诱饵蜜罐
+/// 蜜罐诱饵规格：路径、分类与内容生成方式统一描述
+#[derive(Clone, Debug)]
+pub struct CanarySpec {
+    /// 相对监控目录的路径（统一使用 `/` 分隔）
+    pub rel_path: String,
+    /// 文件名
+    pub name: String,
+    /// 扩展名
+    pub ext: String,
+    /// 诱饵分类
+    pub category: &'static str,
+    /// 所在隐藏子目录（根部诱饵为空）
+    pub nested_dir: String,
+    /// 是否为中间件 / ERP 主题诱饵
+    pub themed: bool,
+}
+
+/// 文件名或路径是否诱饵蜜罐
+///
+/// 兼容两类诱饵：根部带前缀的随机化诱饵，以及隐藏蜜罐盒内使用真实业务文件名的主题诱饵
 pub fn is_canary_path(path: &Path) -> bool {
-    path.file_name()
+    let has_prefix = path
+        .file_name()
         .and_then(|n| n.to_str())
         .map(|n| n.to_ascii_lowercase().starts_with(CANARY_PREFIX))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if has_prefix {
+        return true;
+    }
+    path.components().any(|c| match c {
+        std::path::Component::Normal(name) => name
+            .to_str()
+            .map(|n| CANARY_SUBDIRS.iter().any(|s| n.eq_ignore_ascii_case(s)))
+            .unwrap_or(false),
+        _ => false,
+    })
 }
 
 /// 为监控目录生成稳定 token（目录路径 SHA-256 前 8 位）
@@ -56,6 +86,227 @@ pub fn canary_names(dir: &Path) -> (Vec<String>, Vec<String>) {
     (root, nested)
 }
 
+fn spec_from_rel(rel: &str, category: &'static str, nested_dir: Option<&str>, themed: bool) -> CanarySpec {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or("txt")
+        .to_ascii_lowercase();
+    CanarySpec {
+        rel_path: rel.to_string(),
+        name,
+        ext,
+        category,
+        nested_dir: nested_dir.unwrap_or("").to_string(),
+        themed,
+    }
+}
+
+fn themed_spec(rel_under_box: &str, category: &'static str) -> CanarySpec {
+    let rel = format!("{CANARY_SUBDIR}/{rel_under_box}");
+    spec_from_rel(&rel, category, Some(CANARY_SUBDIR), true)
+}
+
+/// 生成 300 个中间件 / ERP 主题诱饵规格：数据库、Redis、Kafka、ClickHouse、常用中间件、金蝶、用友
+fn themed_canary_specs() -> Vec<CanarySpec> {
+    let mut out: Vec<CanarySpec> = Vec::with_capacity(THEMED_CANARY_COUNT);
+
+    // Redis：8 节点 × dump.rdb / appendonly.aof / redis.conf / nodes.conf / users.acl
+    for n in 1..=8 {
+        for file in [
+            "dump.rdb",
+            "appendonly.aof",
+            "redis.conf",
+            "nodes.conf",
+            "users.acl",
+        ] {
+            out.push(themed_spec(&format!("middleware/redis/node-{n:02}/{file}"), "Redis"));
+        }
+    }
+
+    // Kafka：5 broker 配置 + 10 分区日志 + 5 meta + 5 份 ZK/备份文件
+    for b in 1..=5 {
+        for file in [
+            format!("kafka/broker-{b:02}/server.properties"),
+            format!("kafka/broker-{b:02}/kafka_server_jaas.conf"),
+            format!("kafka/broker-{b:02}/producer.properties"),
+            format!("kafka/broker-{b:02}/consumer.properties"),
+        ] {
+            out.push(themed_spec(&file, "Kafka"));
+        }
+    }
+    for p in 1..=10 {
+        out.push(themed_spec(
+            &format!("kafka/kafka-logs/payment-events-{p:02}/000000000000000000{p:02}.log"),
+            "Kafka",
+        ));
+    }
+    for b in 1..=5 {
+        out.push(themed_spec(
+            &format!("kafka/kafka-logs/broker-{b:02}/meta.properties"),
+            "Kafka",
+        ));
+    }
+    for file in [
+        "kafka/zookeeper/zoo.cfg",
+        "kafka/zookeeper/myid",
+        "kafka/kafka-logs/partition-offsets.json",
+        "kafka/kafka-logs/replica-assignment.json",
+        "kafka/kafka_backup_2026.zip",
+    ] {
+        out.push(themed_spec(file, "Kafka"));
+    }
+
+    // ClickHouse：4 节点配置 + 12 份 system 表导出 + 8 份全量备份
+    for n in 1..=4 {
+        for file in [
+            "config.xml",
+            "users.xml",
+            "metrika.xml",
+            "config.d/keeper.xml",
+            "config.d/remote_servers.xml",
+        ] {
+            out.push(themed_spec(&format!("clickhouse/node-{n:02}/{file}"), "ClickHouse"));
+        }
+    }
+    for i in 1..=6 {
+        out.push(themed_spec(
+            &format!("clickhouse/exports/system.query_log-{i:02}.tsv"),
+            "ClickHouse",
+        ));
+        out.push(themed_spec(
+            &format!("clickhouse/exports/system.parts-{i:02}.tsv"),
+            "ClickHouse",
+        ));
+    }
+    for i in 1..=8 {
+        out.push(themed_spec(
+            &format!("clickhouse/backups/analytics_full_{i:02}.sql"),
+            "ClickHouse",
+        ));
+    }
+
+    // 数据库：MySQL / PostgreSQL / Oracle / SQL Server / MongoDB 各 5 节点
+    for n in 1..=5 {
+        for file in [
+            format!("mysql/node-{n:02}/my.cnf"),
+            format!("mysql/node-{n:02}/mysql_dump_{n:02}.sql"),
+            format!("mysql/node-{n:02}/mysql-bin_{n:02}.log"),
+            format!("postgresql/node-{n:02}/postgresql.conf"),
+            format!("postgresql/node-{n:02}/pg_hba.conf"),
+            format!("postgresql/node-{n:02}/pg_dump_{n:02}.sql"),
+            format!("oracle/node-{n:02}/tnsnames.ora"),
+            format!("oracle/node-{n:02}/expdp_{n:02}.dmp"),
+            format!("mssql/node-{n:02}/master_{n:02}.bak"),
+            format!("mssql/node-{n:02}/sqlserver_{n:02}.mdf"),
+            format!("mongodb/node-{n:02}/mongod.conf"),
+            format!("mongodb/node-{n:02}/mongodb_dump_{n:02}.archive"),
+        ] {
+            out.push(themed_spec(&file, "数据库"));
+        }
+    }
+
+    // 常用中间件：Elasticsearch / ZooKeeper / RabbitMQ / Nacos / etcd / MinIO / RocketMQ / Nginx
+    for file in [
+        "middleware/elasticsearch/elasticsearch.yml",
+        "middleware/elasticsearch/jvm.options",
+        "middleware/elasticsearch/es_users.json",
+        "middleware/elasticsearch/snapshot-repo.json",
+        "middleware/elasticsearch/es_backup_2026.zip",
+        "middleware/zookeeper/zoo.cfg",
+        "middleware/zookeeper/myid",
+        "middleware/zookeeper/snapshot-2026.snap",
+        "middleware/rabbitmq/rabbitmq.conf",
+        "middleware/rabbitmq/definitions.json",
+        "middleware/rabbitmq/erlang.cookie",
+        "middleware/rabbitmq/rabbitmq_backup_2026.zip",
+        "middleware/nacos/application.properties",
+        "middleware/nacos/cluster.conf",
+        "middleware/nacos/nacos_config_export.zip",
+        "middleware/nacos/nacos-mysql.sql",
+        "middleware/etcd/etcd.conf.yml",
+        "middleware/etcd/snapshot.db",
+        "middleware/etcd/backup-2026.db",
+        "middleware/minio/config.json",
+        "middleware/minio/policy-backup.json",
+        "middleware/minio/credentials.json",
+        "middleware/rocketmq/namesrv.properties",
+        "middleware/rocketmq/broker-a.properties",
+        "middleware/rocketmq/broker-b.properties",
+        "middleware/rocketmq/rocketmq_backup_2026.zip",
+        "middleware/nginx/nginx.conf",
+        "middleware/nginx/upstream.conf",
+        "middleware/nginx/private.key",
+        "middleware/nginx/backup-2026.tar.gz",
+    ] {
+        out.push(themed_spec(file, "中间件"));
+    }
+
+    // 金蝶 ERP：EAS / K3 / 云星空账套、凭证与许可文件
+    for n in 1..=5 {
+        for file in [
+            format!("erp/kingdee/eas/eas_config_{n:02}.xml"),
+            format!("erp/kingdee/eas/金蝶EAS_账套备份_{n:02}.bak"),
+            format!("erp/kingdee/eas/eas_license_{n:02}.dat"),
+            format!("erp/kingdee/eas/eas_server_{n:02}.log"),
+            format!("erp/kingdee/k3/acct_{n:02}.mdb"),
+            format!("erp/kingdee/k3/金蝶K3_凭证_{n:02}.dbf"),
+            format!("erp/kingdee/k3/k3_backup_{n:02}.bak"),
+            format!("erp/kingdee/cloud/kdcloud_tenant_{n:02}.bak"),
+            format!("erp/kingdee/cloud/金蝶云星空_财务_{n:02}.xlsx"),
+        ] {
+            out.push(themed_spec(&file, "金蝶"));
+        }
+    }
+
+    // 用友 ERP：U8 / NC / YonBIP 账套、凭证与许可文件
+    for n in 1..=5 {
+        for file in [
+            format!("erp/yonyou/u8/用友U8_账套备份_{n:02}.bak"),
+            format!("erp/yonyou/u8/u8_gl_voucher_{n:02}.dbf"),
+            format!("erp/yonyou/u8/u8_license_{n:02}.dat"),
+            format!("erp/yonyou/u8/u8_config_{n:02}.xml"),
+            format!("erp/yonyou/nc/nc_metadata_{n:02}.zip"),
+            format!("erp/yonyou/nc/nc_database_backup_{n:02}.sql"),
+            format!("erp/yonyou/nc/nc_config_{n:02}.xml"),
+            format!("erp/yonyou/yonbip/yonbip_finance_{n:02}.xlsx"),
+            format!("erp/yonyou/yonbip/yonbip_backup_{n:02}.bak"),
+        ] {
+            out.push(themed_spec(&file, "用友"));
+        }
+    }
+
+    debug_assert_eq!(out.len(), THEMED_CANARY_COUNT);
+    out
+}
+
+/// 生成单个监控目录的全部诱饵规格（通用诱饵 + 中间件 / ERP 主题诱饵）
+pub fn canary_specs(dir: &Path) -> Vec<CanarySpec> {
+    let (root_names, nested_names) = canary_names(dir);
+    let mut out: Vec<CanarySpec> = Vec::with_capacity(canaries_per_dir());
+    for name in &root_names {
+        out.push(spec_from_rel(name, CANARY_CATEGORY_GENERAL, None, false));
+    }
+    for sub in CANARY_SUBDIRS {
+        for name in &nested_names {
+            out.push(spec_from_rel(
+                &format!("{sub}/{name}"),
+                CANARY_CATEGORY_GENERAL,
+                Some(sub),
+                false,
+            ));
+        }
+    }
+    out.extend(themed_canary_specs());
+    out
+}
+
+/// 每个监控目录的诱饵总数
+pub fn canary_count_per_dir() -> usize {
+    canaries_per_dir()
+}
+
 /// 按扩展名与目录 token 生成确定性的诱饵内容（含唯一 token 标记与伪随机业务填充）
 pub fn canary_payload(name: &str, dir: &Path) -> Vec<u8> {
     let ext = name.rsplit('.').next().unwrap_or("txt").to_ascii_lowercase();
@@ -82,22 +333,82 @@ pub fn canary_payload(name: &str, dir: &Path) -> Vec<u8> {
     data
 }
 
+/// 主题诱饵的伪业务文件头（仅用于增加真实感，不包含任何真实凭据）
+fn themed_decoy_header(category: &str) -> &'static str {
+    match category {
+        "Redis" => "# decoy redis configuration (fake data)\nport 6379\nbind 127.0.0.1\ndbfilename dump.rdb\n",
+        "Kafka" => "# decoy kafka broker configuration (fake data)\nbroker.id=1\nlisteners=PLAINTEXT://127.0.0.1:9092\nlog.dirs=/var/lib/kafka-logs\n",
+        "ClickHouse" => "<!-- decoy clickhouse configuration (fake data) -->\n<clickhouse><tcp_port>9000</tcp_port><http_port>8123</http_port></clickhouse>\n",
+        "数据库" => "-- decoy database dump (fake data)\nCREATE TABLE canary_ledger(id INT, memo VARCHAR(64));\nINSERT INTO canary_ledger VALUES (1,'decoy');\n",
+        "中间件" => "# decoy middleware configuration (fake data)\nendpoint=127.0.0.1:8080\ntls=false\n",
+        "金蝶" => "# decoy Kingdee ERP backup (fake data)\ncompany=KINGDEE_DECOY\nperiod=2026-01\nrows=canary\n",
+        "用友" => "# decoy Yonyou ERP backup (fake data)\ncompany=YONYOU_DECOY\nperiod=2026-01\nrows=canary\n",
+        _ => "# decoy business data (fake data)\n",
+    }
+}
+
+fn themed_canary_payload(spec: &CanarySpec, dir: &Path) -> Vec<u8> {
+    let target = canary_target_size(&spec.ext).max(512);
+    let token = canary_token(dir);
+    let mut data = Vec::with_capacity(target + 128);
+    data.extend_from_slice(CANARY_CONTENT.as_bytes());
+    data.extend_from_slice(format!("canary-token: {token}:{}\n", spec.rel_path).as_bytes());
+    data.extend_from_slice(themed_decoy_header(spec.category).as_bytes());
+    let mut seed = format!("{token}|{}", spec.rel_path).into_bytes();
+    while data.len() < target {
+        let digest = Sha256::digest(&seed);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let line = format!(
+            "{};{};{};{}\n",
+            &hex[0..8],
+            &hex[8..16],
+            &hex[16..24],
+            &hex[24..32]
+        );
+        data.extend_from_slice(line.as_bytes());
+        seed = digest.to_vec();
+    }
+    data.truncate(target.max(CANARY_CONTENT.len()));
+    data
+}
+
+fn canary_payload_for_spec(spec: &CanarySpec, dir: &Path) -> Vec<u8> {
+    if spec.themed {
+        themed_canary_payload(spec, dir)
+    } else {
+        canary_payload(&spec.name, dir)
+    }
+}
+
+/// 从诱饵路径定位所属监控目录与相对路径；兼容根部诱饵与隐藏蜜罐盒内的任意深度主题诱饵
+fn locate_canary_root(path: &Path) -> Option<(PathBuf, String)> {
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if CANARY_SUBDIRS.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+                let root = p.parent()?.to_path_buf();
+                let rel = path
+                    .strip_prefix(&root)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Some((root, rel));
+            }
+        }
+        cur = p.parent();
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    Some((parent.to_path_buf(), name.to_string()))
+}
+
 /// 根据路径推导该诱饵的期望 SHA-256 指纹；非当前命名规则返回 None
 pub fn canary_expected_hash(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    let parent = path.parent()?;
-    let is_nested = parent
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| CANARY_SUBDIRS.iter().any(|s| n.eq_ignore_ascii_case(s)))
-        .unwrap_or(false);
-    let dir = if is_nested { parent.parent()? } else { parent };
-    let (root_names, nested_names) = canary_names(dir);
-    let known = if is_nested { &nested_names } else { &root_names };
-    if !known.iter().any(|n| n == name) {
-        return None;
-    }
-    Some(sha256_bytes(&canary_payload(name, dir)))
+    let (dir, rel_path) = locate_canary_root(path)?;
+    let spec = canary_specs(&dir)
+        .into_iter()
+        .find(|s| s.rel_path == rel_path)?;
+    Some(sha256_bytes(&canary_payload_for_spec(&spec, &dir)))
 }
 
 /// 校验诱饵当前状态：返回 (是否被篡改, 当前熵值)
@@ -143,64 +454,47 @@ fn write_canaries(dirs: &[String], overwrite: bool) -> usize {
         if !dir.is_dir() {
             continue;
         }
-        let (root_names, nested_names) = canary_names(dir);
-        for name in &root_names {
-            let path: PathBuf = dir.join(name);
+        for spec in canary_specs(dir) {
+            let path: PathBuf = dir.join(&spec.rel_path);
             if overwrite || !path.exists() {
-                if std::fs::write(&path, canary_payload(name, dir)).is_err() {
+                if let Some(parent) = path.parent() {
+                    if !parent.is_dir() && std::fs::create_dir_all(parent).is_err() {
+                        continue;
+                    }
+                }
+                if std::fs::write(&path, canary_payload_for_spec(&spec, dir)).is_err() {
                     continue;
                 }
             }
             count += 1;
         }
-        for sub in CANARY_SUBDIRS {
-            let subdir = dir.join(sub);
-            if !subdir.is_dir() && std::fs::create_dir_all(&subdir).is_err() {
-                continue;
-            }
-            for name in &nested_names {
-                let path: PathBuf = subdir.join(name);
-                if overwrite || !path.exists() {
-                    if std::fs::write(&path, canary_payload(name, dir)).is_err() {
-                        continue;
-                    }
-                }
-                count += 1;
-            }
-        }
     }
     count
 }
 
-fn canary_state(path: &Path) -> &'static str {
-    if !path.exists() {
-        return "已被删除";
-    }
-    let (tampered, _) = verify_canary(path);
-    if tampered {
-        "已被篡改"
-    } else {
-        "已布防"
-    }
-}
-
-fn canary_info(path: PathBuf, dir: &Path, name: &str, nested_dir: Option<&str>) -> CanaryInfo {
-    let state = canary_state(&path).to_string();
+fn canary_info_from_spec(dir: &Path, spec: &CanarySpec) -> CanaryInfo {
+    let path = dir.join(&spec.rel_path);
+    let exists = path.exists();
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let ext = name
-        .rsplit('.')
-        .next()
-        .unwrap_or("txt")
-        .to_ascii_lowercase();
+    let state = if !exists {
+        "已被删除"
+    } else {
+        let expected = sha256_bytes(&canary_payload_for_spec(spec, dir));
+        match sha256_file(&path) {
+            Ok(actual) if actual == expected => "已布防",
+            _ => "已被篡改",
+        }
+    };
     CanaryInfo {
         path: path.display().to_string(),
         dir: dir.display().to_string(),
-        name: name.to_string(),
-        ext,
+        name: spec.name.clone(),
+        ext: spec.ext.clone(),
         size,
-        nested: nested_dir.is_some(),
-        nested_dir: nested_dir.unwrap_or("").to_string(),
-        state,
+        nested: !spec.nested_dir.is_empty(),
+        nested_dir: spec.nested_dir.clone(),
+        category: spec.category.to_string(),
+        state: state.to_string(),
         ..Default::default()
     }
 }
@@ -266,19 +560,8 @@ pub fn list_canaries(dirs: &[String]) -> Vec<CanaryInfo> {
         if !dir.is_dir() {
             continue;
         }
-        let (root_names, nested_names) = canary_names(dir);
-        for name in &root_names {
-            out.push(canary_info(dir.join(name), dir, name, None));
-        }
-        for sub in CANARY_SUBDIRS {
-            for name in &nested_names {
-                out.push(canary_info(
-                    dir.join(sub).join(name),
-                    dir,
-                    name,
-                    Some(sub),
-                ));
-            }
+        for spec in canary_specs(dir) {
+            out.push(canary_info_from_spec(dir, &spec));
         }
     }
     out
@@ -296,7 +579,31 @@ mod tests {
         assert!(is_canary_path(Path::new(
             "/tmp/.RansomGuard_Canary_2.xlsx"
         )));
+        assert!(is_canary_path(Path::new(
+            "/Users/a/Documents/.ransomguard_canary_box/middleware/redis/node-01/dump.rdb"
+        )));
         assert!(!is_canary_path(Path::new("/Users/a/Documents/report.docx")));
+    }
+
+    #[test]
+    fn themed_canary_catalog_has_expected_categories() {
+        let specs = themed_canary_specs();
+        assert_eq!(specs.len(), THEMED_CANARY_COUNT);
+        let count = |cat: &str| specs.iter().filter(|s| s.category == cat).count();
+        assert_eq!(count("数据库"), 60);
+        assert_eq!(count("Redis"), 40);
+        assert_eq!(count("Kafka"), 40);
+        assert_eq!(count("ClickHouse"), 40);
+        assert_eq!(count("中间件"), 30);
+        assert_eq!(count("金蝶"), 45);
+        assert_eq!(count("用友"), 45);
+        // 相对路径唯一，避免部署互相覆盖
+        let mut rels: Vec<&str> = specs.iter().map(|s| s.rel_path.as_str()).collect();
+        rels.sort_unstable();
+        rels.dedup();
+        assert_eq!(rels.len(), specs.len());
+        let dir = Path::new("/tmp/rg-demo-dir");
+        assert_eq!(canary_specs(dir).len(), canaries_per_dir());
     }
 
     #[test]
@@ -305,8 +612,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let dirs = vec![dir.to_string_lossy().to_string()];
-        let expected =
-            ROOT_CANARY_EXTS.len() + NESTED_CANARY_EXTS.len() * CANARY_SUBDIRS.len();
+        let expected = canaries_per_dir();
         assert_eq!(ensure_canaries(&dirs), expected);
 
         let (root_names, nested_names) = canary_names(&dir);
@@ -318,7 +624,23 @@ mod tests {
         let infos = list_canaries(&dirs);
         assert_eq!(infos.len(), expected);
         assert!(infos.iter().any(|c| c.nested && c.nested_dir == CANARY_SUBDIRS[1]));
+        assert_eq!(infos.iter().filter(|c| c.category == CANARY_CATEGORY_GENERAL).count(), 36);
         assert!(infos.iter().all(|c| c.state == "已布防"));
+        // 主题诱饵落盘在隐藏蜜罐盒内，并保持真实业务文件名与分类
+        let redis = infos
+            .iter()
+            .find(|c| c.category == "Redis" && c.name == "dump.rdb")
+            .unwrap();
+        let redis_path = PathBuf::from(&redis.path);
+        assert!(redis_path.exists());
+        assert!(is_canary_path(&redis_path));
+        let kingdee = infos.iter().find(|c| c.category == "金蝶").unwrap();
+        assert!(Path::new(&kingdee.path).exists());
+        assert_eq!(
+            sha256_file(&redis_path).unwrap(),
+            canary_expected_hash(&redis_path).unwrap()
+        );
+        assert!(!verify_canary(&redis_path).0);
         // 文件名包含目录 token
         assert!(root_names[0].contains(&canary_token(&dir)));
         // 内容含唯一 token 标记，哈希与期望一致
@@ -362,9 +684,25 @@ mod tests {
         let hit = infos.iter().find(|c| c.path == path.display().to_string()).unwrap();
         assert_eq!(hit.state, "已被删除");
 
+        // 主题诱饵被改写同样应判定篡改
+        let infos = list_canaries(&dirs);
+        let themed = PathBuf::from(
+            &infos
+                .iter()
+                .find(|c| c.category == "用友" && c.ext == "bak")
+                .unwrap()
+                .path,
+        );
+        std::fs::write(&themed, b"encrypted-by-ransomware").unwrap();
+        assert!(verify_canary(&themed).0, "主题诱饵内容变化应判定篡改");
+        let hit = list_canaries(&dirs)
+            .into_iter()
+            .find(|c| c.path == themed.display().to_string())
+            .unwrap();
+        assert_eq!(hit.state, "已被篡改");
+
         // 重新部署后恢复完整内容并回到已布防
-        let expected =
-            ROOT_CANARY_EXTS.len() + NESTED_CANARY_EXTS.len() * CANARY_SUBDIRS.len();
+        let expected = canaries_per_dir();
         assert_eq!(redeploy_canaries(&dirs), expected);
         let infos = list_canaries(&dirs);
         assert!(infos.iter().all(|c| c.state == "已布防"));

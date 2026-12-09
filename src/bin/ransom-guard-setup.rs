@@ -912,7 +912,11 @@ fn install_windows(src: &Path) -> Result<String, String> {
     if out.status.success() {
         Ok(log)
     } else {
-        Err(format!("安装脚本退出码 {:?}", out.status.code()))
+        Err(format!(
+            "安装脚本退出码 {:?}：{}",
+            out.status.code(),
+            log.trim()
+        ))
     }
 }
 
@@ -942,7 +946,11 @@ fn install_macos(src: &Path) -> Result<String, String> {
     if out.status.success() {
         Ok(log)
     } else {
-        Err(format!("安装脚本退出码 {:?}", out.status.code()))
+        Err(format!(
+            "安装脚本退出码 {:?}：{}",
+            out.status.code(),
+            log.trim()
+        ))
     }
 }
 

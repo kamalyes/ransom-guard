@@ -11,13 +11,25 @@ LABEL="com.kamalyes.ransom-guard"
 PLIST="/Library/LaunchDaemons/${LABEL}.plist"
 APP_DST="/Applications/Ransom Guard.app"
 
+clear_immutable() {
+  local target="$1"
+  if [[ -e "$target" || -L "$target" ]]; then
+    chflags -R nouchg "$target" 2>/dev/null || true
+    chflags -R noschg "$target" 2>/dev/null || true
+  fi
+}
+
 echo "[1/3] 停止并移除 LaunchDaemon..."
 launchctl bootout "system/${LABEL}" 2>/dev/null || true
 pkill -f "Ransom Guard.app/Contents/MacOS/ransom-guard" 2>/dev/null || true
 sleep 1
-rm -f "$PLIST"
+pkill -9 -f "Ransom Guard.app/Contents/MacOS/ransom-guard" 2>/dev/null || true
+clear_immutable "$PLIST"
+clear_immutable "/Library/LaunchAgents/${LABEL}.plist"
+rm -f "$PLIST" "/Library/LaunchAgents/${LABEL}.plist"
 
 echo "[2/3] 删除应用程序..."
+clear_immutable "$APP_DST"
 rm -rf "$APP_DST"
 
 if [[ "${1:-}" == "--purge" ]]; then

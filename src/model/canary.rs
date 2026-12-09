@@ -17,6 +17,8 @@ pub struct CanaryInfo {
     pub nested: bool,
     /// 隐藏子目录名（非隐藏目录为空）
     pub nested_dir: String,
+    /// 诱饵分类：通用 / 数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友
+    pub category: String,
     /// 状态：已布防 / 已被篡改 / 已被删除 / 访问触发 / 攻击已拦截
     pub state: String,
     /// 最近一次访问/攻击诱饵的进程名

@@ -18,17 +18,32 @@ if [[ ! -d "$APP_SRC" ]]; then
   exit 1
 fi
 
+clear_immutable() {
+  local target="$1"
+  if [[ -e "$target" || -L "$target" ]]; then
+    chflags -R nouchg "$target" 2>/dev/null || true
+    chflags -R noschg "$target" 2>/dev/null || true
+  fi
+}
+
 echo "[1/4] 停止旧服务..."
 launchctl bootout "system/${LABEL}" 2>/dev/null || true
 pkill -f "Ransom Guard.app/Contents/MacOS/ransom-guard" 2>/dev/null || true
 sleep 1
+pkill -9 -f "Ransom Guard.app/Contents/MacOS/ransom-guard" 2>/dev/null || true
 
-echo "[2/4] 安装应用到 $APP_DST ..."
+echo "[2/4] 清除旧版自保护不可变标记并安装应用到 $APP_DST ..."
+clear_immutable "$APP_DST"
+clear_immutable "$PLIST"
+clear_immutable "/Library/LaunchAgents/${LABEL}.plist"
 rm -rf "$APP_DST"
 cp -R "$APP_SRC" "$APP_DST"
+xattr -dr com.apple.quarantine "$APP_DST" 2>/dev/null || true
 chown -R root:wheel "$APP_DST"
 
 echo "[3/4] 写入 LaunchDaemon（KeepAlive + watchdog）..."
+clear_immutable "$PLIST"
+rm -f "$PLIST"
 cat > "$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -218,6 +218,8 @@ pub struct RansomGuardApp {
     /// 蜜罐诱饵列表搜索与筛选
     canary_search: String,
     canary_only_alert: bool,
+    canary_category: String,
+    canary_page: usize,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -264,6 +266,8 @@ impl RansomGuardApp {
             notify_preview_channel: NotifyPreviewChannel::DingTalk,
             canary_search: String::new(),
             canary_only_alert: false,
+            canary_category: "全部".to_string(),
+            canary_page: 0,
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -1968,12 +1972,14 @@ impl RansomGuardApp {
             ui.label(RichText::new("蜜罐诱饵").size(20.0).strong());
             ui.label(
                 RichText::new(format!(
-                    "共 {} 个 · {} 个监控目录 · 根目录 {} 个 + 隐藏子目录 {}×{} 个",
+                    "共 {} 个 · {} 个监控目录 · 单目录 {} 个（通用 {} + 中间件/ERP 主题 {}）",
                     d.canaries.len(),
                     dirs_count,
-                    crate::constants::canary::ROOT_CANARY_EXTS.len(),
-                    crate::constants::canary::CANARY_SUBDIRS.len(),
-                    crate::constants::canary::NESTED_CANARY_EXTS.len(),
+                    crate::core::watch::canary::canary_count_per_dir(),
+                    crate::constants::canary::ROOT_CANARY_EXTS.len()
+                        + crate::constants::canary::NESTED_CANARY_EXTS.len()
+                            * crate::constants::canary::CANARY_SUBDIRS.len(),
+                    crate::constants::canary::THEMED_CANARY_COUNT,
                 ))
                 .size(12.0)
                 .color(c_muted()),
@@ -1982,7 +1988,7 @@ impl RansomGuardApp {
         ui.add_space(2.0);
         ui.label(
             RichText::new(
-                "每个监控目录自动部署随机化诱饵：文件被访问 / 修改 / 改名 / 删除即记录攻击进程并触发严重告警；双击卡片可复制完整路径",
+                "每个监控目录自动部署诱饵：覆盖数据库 / Redis / Kafka / ClickHouse 等常用中间件与金蝶 / 用友 ERP 账套备份；文件被访问 / 修改 / 改名 / 删除即记录攻击进程并触发严重告警，双击卡片可复制完整路径",
             )
             .size(11.5)
             .color(c_muted()),
@@ -2020,17 +2026,12 @@ impl RansomGuardApp {
             );
             let _ = stat_card(
                 &mut cols[3],
-                format!(
-                    "{}",
-                    crate::constants::canary::ROOT_CANARY_EXTS.len()
-                        + crate::constants::canary::NESTED_CANARY_EXTS.len()
-                            * crate::constants::canary::CANARY_SUBDIRS.len()
-                ),
+                format!("{}", crate::core::watch::canary::canary_count_per_dir()),
                 "单目录布防",
                 c_blue(),
                 format!(
-                    "根目录 + {} 个隐藏子目录",
-                    crate::constants::canary::CANARY_SUBDIRS.len()
+                    "通用 + {} 类中间件 / ERP 主题",
+                    crate::constants::canary::CANARY_CATEGORIES.len()
                 ),
                 118.0,
             );
@@ -2103,8 +2104,41 @@ impl RansomGuardApp {
                     s.log(format!("已重新部署蜜罐诱饵: {count} 个"));
                 }
             }
+            self.canary_page = 0;
             self.show_toast(format!("已重新部署 {count} 个诱饵"), false);
         }
+        // 分类筛选：通用 / 数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友
+        let mut cat_tabs: Vec<(String, usize)> = vec![("全部".to_string(), d.canaries.len())];
+        for cat in std::iter::once(crate::constants::canary::CANARY_CATEGORY_GENERAL)
+            .chain(crate::constants::canary::CANARY_CATEGORIES.iter().copied())
+        {
+            let n = d.canaries.iter().filter(|c| c.category == cat).count();
+            if n > 0 {
+                cat_tabs.push((cat.to_string(), n));
+            }
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (cat, n) in &cat_tabs {
+                let active = self.canary_category == *cat;
+                if ui
+                    .selectable_label(
+                        active,
+                        RichText::new(format!("{cat} ({n})")).size(11.5).color(if active {
+                            c_accent()
+                        } else {
+                            c_muted()
+                        }),
+                    )
+                    .clicked()
+                    && !active
+                {
+                    self.canary_category = cat.clone();
+                    self.canary_page = 0;
+                }
+            }
+        });
         ui.add_space(8.0);
 
         if d.canaries.is_empty() {
@@ -2160,8 +2194,14 @@ impl RansomGuardApp {
                         ui.label(RichText::new(c.short_time()).size(11.0).color(c_muted()));
                         ui.label(RichText::new(action).size(11.0).strong().color(col));
                         ui.label(RichText::new(&proc).size(11.5).strong().color(c_text()));
+                        let cat_prefix = if c.category.is_empty() || c.category == "通用" {
+                            String::new()
+                        } else {
+                            format!("[{}] ", c.category)
+                        };
                         let rest = format!(
-                            "诱饵 {} · {}{}",
+                            "诱饵 {}{} · {}{}",
+                            cat_prefix,
                             c.name,
                             c.state,
                             if c.last_process_detail.is_empty() {
@@ -2189,30 +2229,34 @@ impl RansomGuardApp {
         ui.add_space(8.0);
 
         let q = self.canary_search.trim().to_lowercase();
-        let mut groups: Vec<(String, Vec<&CanaryInfo>)> = Vec::new();
-        for c in &d.canaries {
-            if self.canary_only_alert && !c.is_alert() {
-                continue;
-            }
-            if !q.is_empty()
-                && !c.name.to_lowercase().contains(&q)
-                && !c.dir.to_lowercase().contains(&q)
-                && !c.path.to_lowercase().contains(&q)
-                && !c.last_process.to_lowercase().contains(&q)
-                && !c.last_process_detail.to_lowercase().contains(&q)
-            {
-                continue;
-            }
-            if let Some(g) = groups.iter_mut().find(|g| g.0 == c.dir) {
-                g.1.push(c);
-            } else {
-                groups.push((c.dir.clone(), vec![c]));
-            }
-        }
-        if groups.is_empty() {
+        let filtered: Vec<&CanaryInfo> = d
+            .canaries
+            .iter()
+            .filter(|c| {
+                if self.canary_only_alert && !c.is_alert() {
+                    return false;
+                }
+                if self.canary_category != "全部" && c.category != self.canary_category {
+                    return false;
+                }
+                if !q.is_empty() {
+                    let hit = c.name.to_lowercase().contains(&q)
+                        || c.dir.to_lowercase().contains(&q)
+                        || c.path.to_lowercase().contains(&q)
+                        || c.category.to_lowercase().contains(&q)
+                        || c.last_process.to_lowercase().contains(&q)
+                        || c.last_process_detail.to_lowercase().contains(&q);
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        if filtered.is_empty() {
             card(ui, "筛选结果", |ui| {
                 ui.label(
-                    RichText::new("没有匹配的诱饵，调整搜索关键字或关闭「仅看异常」")
+                    RichText::new("没有匹配的诱饵，调整搜索关键字、分类或关闭「仅看异常」")
                         .size(13.0)
                         .color(c_muted()),
                 );
@@ -2220,13 +2264,34 @@ impl RansomGuardApp {
             return;
         }
 
+        let page_count = ((filtered.len() + CANARY_PAGE_SIZE - 1) / CANARY_PAGE_SIZE).max(1);
+        let mut page = self.canary_page.min(page_count - 1);
+        if page_count > 1 {
+            if let Some(p) = canary_pager(ui, page, page_count, filtered.len()) {
+                page = p;
+            }
+            ui.add_space(6.0);
+        }
+        self.canary_page = page;
+        let start = page * CANARY_PAGE_SIZE;
+        let end = (start + CANARY_PAGE_SIZE).min(filtered.len());
+        let mut groups: Vec<(String, Vec<&CanaryInfo>)> = Vec::new();
+        for c in &filtered[start..end] {
+            let c = *c;
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == c.dir) {
+                g.1.push(c);
+            } else {
+                groups.push((c.dir.clone(), vec![c]));
+            }
+        }
+
         let mut copied: Option<String> = None;
         for (dir, items) in &groups {
             let abnormal_n = items.iter().filter(|c| c.is_alert()).count();
             let title = if abnormal_n > 0 {
-                format!("{} · {} 个诱饵 · {} 异常", dir, items.len(), abnormal_n)
+                format!("{} · 本页 {} 个诱饵 · {} 异常", dir, items.len(), abnormal_n)
             } else {
-                format!("{} · {} 个诱饵", dir, items.len())
+                format!("{} · 本页 {} 个诱饵", dir, items.len())
             };
             card(ui, &title, |ui| {
                 let avail = ui.available_width().max(240.0);
@@ -2247,6 +2312,12 @@ impl RansomGuardApp {
                 }
             });
             ui.add_space(8.0);
+        }
+        if page_count > 1 {
+            if let Some(p) = canary_pager(ui, page, page_count, filtered.len()) {
+                self.canary_page = p;
+            }
+            ui.add_space(4.0);
         }
         if let Some(path) = copied {
             ui.output_mut(|o| o.copied_text = path.clone());
@@ -6372,6 +6443,46 @@ fn proc_sort_value(sort: ProcSort, p: &ProcInfo, act: Option<&ProcActivity>) -> 
     }
 }
 
+/// 蜜罐列表分页大小（避免 1000+ 诱饵一次性渲染卡顿）
+const CANARY_PAGE_SIZE: usize = 120;
+
+/// 蜜罐分页条：返回新的页码（用户点击翻页时）
+fn canary_pager(ui: &mut egui::Ui, page: usize, page_count: usize, total: usize) -> Option<usize> {
+    let mut next = page;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "共 {total} 个诱饵 · 第 {}/{} 页 · 每页 {} 个",
+                page + 1,
+                page_count,
+                CANARY_PAGE_SIZE
+            ))
+            .size(11.5)
+            .color(c_muted()),
+        );
+        if ui
+            .add_enabled(page > 0, egui::Button::new(RichText::new("上一页").size(11.5)))
+            .clicked()
+        {
+            next = page - 1;
+        }
+        if ui
+            .add_enabled(
+                page + 1 < page_count,
+                egui::Button::new(RichText::new("下一页").size(11.5)),
+            )
+            .clicked()
+        {
+            next = page + 1;
+        }
+    });
+    if next != page {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 /// 蜜罐诱饵卡片：状态点 + 文件名 + 状态 + 目录类型/大小，被访问/攻击时追加进程行，双击复制完整路径
 fn canary_tile(ui: &mut egui::Ui, info: &CanaryInfo, width: f32) -> bool {
     let tile_h = if info.hit_count > 0 { 78.0 } else { 58.0 };
@@ -6407,7 +6518,9 @@ fn canary_tile(ui: &mut egui::Ui, info: &CanaryInfo, width: f32) -> bool {
         FontId::proportional(10.0),
         color,
     );
-    let kind = if info.nested {
+    let kind = if !info.category.is_empty() && info.category != "通用" {
+        format!("{} · {} · .{}", info.category, fmt_size(info.size), info.ext)
+    } else if info.nested {
         format!(
             "隐藏目录 {} · {}",
             fit_text_width(&info.nested_dir, 110.0, 10.0),
@@ -6528,6 +6641,9 @@ fn canary_tile_tooltip(ui: &mut egui::Ui, info: &CanaryInfo) {
         ui.label(RichText::new(&info.state).size(10.5).color(color));
     });
     ui.add_space(4.0);
+    if !info.category.is_empty() && info.category != "通用" {
+        tooltip_row(ui, "分类", &info.category, c_accent());
+    }
     tooltip_row(ui, "路径", &info.path, c_muted());
     if info.hit_count > 0 {
         ui.add_space(4.0);
@@ -7276,6 +7392,8 @@ mod layout_tests {
             notify_preview_channel: NotifyPreviewChannel::DingTalk,
             canary_search: String::new(),
             canary_only_alert: false,
+            canary_category: "全部".to_string(),
+            canary_page: 0,
             doc_shots: None,
         }
     }

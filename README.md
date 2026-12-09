@@ -62,7 +62,7 @@
 | **进程与执行链检测** | 伪装 Chrome 组件的 Temp 可执行文件、ProgramData 伪装目录、`w3wp → MSBuild` 异常执行链、macOS `/tmp` `/Users/Shared` `/Library/Caches` 可疑执行 |
 | **活动监视与异常占用检测** | 按进程采集 CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗 / GPU（macOS `libproc` + `nettop`；Windows PowerShell 性能计数器 best effort）；「活动监视」页支持搜索、表头排序、「仅看异常」筛选、Top 概览卡片、阈值高亮、点击进程查看详情 / 复制路径命令行 / 二次确认结束进程、导出 JSON；`--activity` 命令行两次采样输出实时速率；连续 2 个采样周期命中阈值触发异常告警（高 CPU、高内存、持续高磁盘写入疑似批量加密、高网络外发、高 GPU 疑似挖矿），最高为高危不自动处置 |
 | **命令行规则** | 41 条 Windows + 13 条 macOS 内置外置规则，覆盖卷影删除、备份破坏、日志清除、Defender / 防火墙篡改、PowerShell 编码与下载执行、SIP / Gatekeeper / Time Machine 篡改等，支持 MITRE ATT&CK 技术与 Sigma 风格 `tags` 标注 |
-| **蜜罐诱饵** | 每个监控目录部署 36 个随机化诱饵（根目录 12 个 + 3 个隐藏子目录各 8 个），SHA-256 内容指纹校验 + Shannon 熵采样；记录每个诱饵最近访问/攻击进程（PID、进程名、命令行、操作、时间、命中次数）；「蜜罐诱饵」页面可查看诱饵状态、访问与攻击溯源列表、搜索进程/文件名、双击复制路径并一键重新部署 |
+| **蜜罐诱饵** | 每个监控目录部署 336 个诱饵（通用 36 个 + 中间件/ERP 主题 300 个，默认三目录约 1000+ 个）：覆盖数据库（MySQL / PostgreSQL / Oracle / SQL Server / MongoDB）、Redis、Kafka、ClickHouse、常用中间件（Elasticsearch / ZooKeeper / RabbitMQ / Nacos / etcd / MinIO / RocketMQ / Nginx）及金蝶（EAS / K3 / 云星空）、用友（U8 / NC / YonBIP）账套备份与配置文件，隐藏蜜罐盒内使用真实业务文件名；SHA-256 内容指纹校验 + Shannon 熵采样；记录每个诱饵最近访问/攻击进程（PID、进程名、命令行、操作、时间、命中次数）；「蜜罐诱饵」页面支持分类筛选、分页、搜索、访问与攻击溯源列表、双击复制路径并一键重新部署 |
 | **行为场景引擎** | CrowdSec 风格 leaky bucket：全局 10 秒突发、目录级批量重命名 / 删除，distinct 去重 + blackhole 冷却，降低单文件反复写入误报 |
 | **事件流向关联** | 按同 PID（2 小时）、父子 / 同进程树（1 小时）、同源 IP（30 分钟）、文件事件（60 秒）自动成链，贝塞尔箭头 + 流动光点展示攻击路径 |
 | **持久化监控** | Windows 7045 新服务事件、服务可疑路径、`schtasks /create`；macOS LaunchAgents / LaunchDaemons plist 扫描与目录变更监听 |

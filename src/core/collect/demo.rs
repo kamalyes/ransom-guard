@@ -254,12 +254,10 @@ fn demo_services() -> Vec<ServiceInfo> {
     ]
 }
 
-/// 演示模式：按监控目录生成模拟蜜罐诱饵清单（不落盘），含 1 个被篡改与 1 个被删除样例
+/// 演示模式：按监控目录生成模拟蜜罐诱饵清单（不落盘），含通用诱饵与中间件 / ERP 主题诱饵及若干命中样例
 pub fn demo_canaries(dirs: &[String]) -> Vec<CanaryInfo> {
-    use crate::constants::canary::{
-        canary_target_size, CANARY_SUBDIRS, NESTED_CANARY_EXTS, ROOT_CANARY_EXTS,
-    };
-    use crate::core::watch::canary::canary_names;
+    use crate::constants::canary::{canaries_per_dir, canary_target_size, CANARY_SUBDIRS};
+    use crate::core::watch::canary::{canary_names, canary_specs};
 
     let now = chrono::Local::now()
         .format("%Y-%m-%d %H:%M:%S")
@@ -268,21 +266,50 @@ pub fn demo_canaries(dirs: &[String]) -> Vec<CanaryInfo> {
     for (di, d) in dirs.iter().enumerate() {
         let dir = std::path::Path::new(d);
         let (root_names, nested_names) = canary_names(dir);
-        for (i, name) in root_names.iter().enumerate() {
-            let ext = name.rsplit('.').next().unwrap_or("txt").to_string();
-            let tampered = di == 0 && i == 0;
+        let deleted_rel = format!("{}/{}", CANARY_SUBDIRS[1], nested_names[2]);
+        for spec in canary_specs(dir) {
             let mut info = CanaryInfo {
-                path: dir.join(name).display().to_string(),
+                path: dir.join(&spec.rel_path).display().to_string(),
                 dir: d.clone(),
-                name: name.clone(),
-                size: canary_target_size(&ext) as u64,
-                ext,
-                nested: false,
-                nested_dir: String::new(),
-                state: if tampered { "已被篡改" } else { "已布防" }.to_string(),
+                name: spec.name.clone(),
+                size: canary_target_size(&spec.ext) as u64,
+                ext: spec.ext.clone(),
+                nested: !spec.nested_dir.is_empty(),
+                nested_dir: spec.nested_dir.clone(),
+                category: spec.category.to_string(),
+                state: "已布防".to_string(),
                 ..Default::default()
             };
-            if tampered {
+            if di == 0 && !spec.themed && spec.rel_path == root_names[0] {
+                info.state = "已被篡改".to_string();
+                info.record_hit(
+                    Some(31736),
+                    "Chrome-Helper.exe",
+                    &demo_chrome_command(),
+                    "写入修改",
+                    &now,
+                );
+            } else if di == 0 && !spec.themed && spec.rel_path == deleted_rel {
+                info.state = "已被删除".to_string();
+                info.size = 0;
+                info.record_hit(
+                    Some(8888),
+                    "powershell.exe",
+                    &demo_shadow_command(),
+                    "删除",
+                    &now,
+                );
+            } else if di == 0 && spec.rel_path.ends_with("middleware/redis/node-01/dump.rdb") {
+                info.state = "访问触发".to_string();
+                info.record_hit(
+                    Some(8888),
+                    "powershell.exe",
+                    &demo_shadow_command(),
+                    "读取访问",
+                    &now,
+                );
+            } else if di == 0 && spec.category == "金蝶" && spec.name == "金蝶EAS_账套备份_01.bak" {
+                info.state = "已被篡改".to_string();
                 info.record_hit(
                     Some(31736),
                     "Chrome-Helper.exe",
@@ -293,40 +320,8 @@ pub fn demo_canaries(dirs: &[String]) -> Vec<CanaryInfo> {
             }
             out.push(info);
         }
-        for (si, sub) in CANARY_SUBDIRS.iter().enumerate() {
-            for (i, name) in nested_names.iter().enumerate() {
-                let ext = name.rsplit('.').next().unwrap_or("txt").to_string();
-                let deleted = di == 0 && si == 1 && i == 2;
-                let mut info = CanaryInfo {
-                    path: dir.join(sub).join(name).display().to_string(),
-                    dir: d.clone(),
-                    name: name.clone(),
-                    size: canary_target_size(&ext) as u64,
-                    ext,
-                    nested: true,
-                    nested_dir: sub.to_string(),
-                    state: if deleted { "已被删除" } else { "已布防" }.to_string(),
-                    ..Default::default()
-                };
-                if deleted {
-                    info.size = 0;
-                    info.record_hit(
-                        Some(8888),
-                        "powershell.exe",
-                        &demo_shadow_command(),
-                        "删除",
-                        &now,
-                    );
-                }
-                out.push(info);
-            }
-        }
     }
-    debug_assert_eq!(
-        dirs.len()
-            * (ROOT_CANARY_EXTS.len() + NESTED_CANARY_EXTS.len() * CANARY_SUBDIRS.len()),
-        out.len()
-    );
+    debug_assert_eq!(dirs.len() * canaries_per_dir(), out.len());
     out
 }
 
