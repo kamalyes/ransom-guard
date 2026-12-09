@@ -46,8 +46,8 @@ pub(super) fn detect_activity(
 
     for act in &snap.act {
         let pid = act.process_id;
-        // 跳过内核/Idle 等伪进程（Windows PID 0/4、macOS kernel_task）
-        if pid <= 4 {
+        // 跳过内核/Idle 等伪进程（Windows PID 0/4、macOS kernel_task）与自身进程
+        if pid <= 4 || pid == std::process::id() {
             continue;
         }
         let pname = if !act.name.is_empty() {
@@ -324,6 +324,21 @@ mod tests {
         b.cpu_percent = Some(500.0);
         let snap = Snapshot {
             act: vec![a, b],
+            ..Default::default()
+        };
+        evaluate(&shared, &snap);
+        evaluate(&shared, &snap);
+        assert!(activity_alert_titles(&shared).is_empty());
+    }
+
+    #[test]
+    fn skips_self_process() {
+        let shared = test_shared();
+        let mut a = activity(std::process::id(), "ransom-guard");
+        a.cpu_percent = Some(500.0);
+        a.memory_bytes = Some(8 * 1024 * 1024 * 1024);
+        let snap = Snapshot {
+            act: vec![a],
             ..Default::default()
         };
         evaluate(&shared, &snap);

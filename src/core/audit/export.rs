@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::{config_dir, write_atomic};
-use crate::constants::storage::ALERTS_EXPORT_PREFIX;
-use crate::model::Alert;
+use crate::constants::storage::{ACTIVITIES_EXPORT_PREFIX, ALERTS_EXPORT_PREFIX};
+use crate::model::{Alert, ProcActivity};
 
 /// 导出告警为 JSON 文件（写入程序数据目录）
 pub fn export_alerts(alerts: &[Alert]) -> Result<PathBuf, String> {
@@ -17,6 +17,22 @@ pub fn export_alerts(alerts: &[Alert]) -> Result<PathBuf, String> {
     ));
     write_atomic(&path, text.as_bytes())?;
     Ok(path)
+}
+
+/// 导出进程活动指标为 JSON 文件（写入程序数据目录）
+pub fn export_activities(activities: &[ProcActivity]) -> Result<PathBuf, String> {
+    let text = activities_to_json(activities)?;
+    let path = config_dir().join(format!(
+        "{}{}.json",
+        ACTIVITIES_EXPORT_PREFIX,
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    write_atomic(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+fn activities_to_json(activities: &[ProcActivity]) -> Result<String, String> {
+    serde_json::to_string_pretty(activities).map_err(|e| format!("序列化活动指标失败: {e}"))
 }
 
 fn alerts_to_json(alerts: &[Alert]) -> Result<String, String> {
@@ -67,5 +83,19 @@ mod tests {
         assert!(text.contains("\"ip\": \"1.2.3.4\""));
         assert!(text.contains("\"attack\""));
         assert!(text.contains("T1486"));
+    }
+
+    #[test]
+    fn activities_to_json_roundtrip() {
+        let acts = vec![ProcActivity {
+            process_id: 9,
+            name: "demo".into(),
+            cpu_percent: Some(12.5),
+            memory_bytes: Some(1024),
+            ..Default::default()
+        }];
+        let text = activities_to_json(&acts).unwrap();
+        let parsed: Vec<ProcActivity> = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, acts);
     }
 }

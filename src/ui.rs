@@ -10,7 +10,7 @@ pub mod theme;
 
 use self::theme::*;
 use crate::config::{audit_path, config_path, sanitize_settings, save_settings};
-use crate::core::audit::export_alerts;
+use crate::core::audit::{export_activities, export_alerts};
 use crate::core::intel;
 use crate::core::license;
 use crate::core::memscan;
@@ -28,6 +28,19 @@ use crate::platform;
 enum NotifyPreviewChannel {
     DingTalk,
     WeCom,
+}
+
+/// 活动监视表排序字段
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcSort {
+    Cpu,
+    Memory,
+    Threads,
+    Disk,
+    Net,
+    Energy,
+    Pid,
+    Name,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,13 +131,14 @@ struct ShotScene {
     kind: ShotKind,
 }
 
-const DOC_SHOT_SCENES: [ShotScene; 9] = [
+const DOC_SHOT_SCENES: [ShotScene; 10] = [
     ShotScene { name: "01-overview", kind: ShotKind::Png },
     ShotScene { name: "02-flow", kind: ShotKind::Png },
     ShotScene { name: "03-alerts", kind: ShotKind::Png },
     ShotScene { name: "04-checks", kind: ShotKind::Png },
     ShotScene { name: "05-settings", kind: ShotKind::Png },
     ShotScene { name: "06-canaries", kind: ShotKind::Png },
+    ShotScene { name: "07-activity", kind: ShotKind::Png },
     ShotScene {
         name: "demo-bigscreen",
         kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
@@ -175,6 +189,10 @@ pub struct RansomGuardApp {
     shared: Arc<Mutex<Shared>>,
     tab: Tab,
     proc_filter: String,
+    proc_sort: ProcSort,
+    proc_sort_desc: bool,
+    proc_only_abnormal: bool,
+    proc_selected: Option<u32>,
     alert_filter: Option<Severity>,
     settings_draft: Settings,
     blacklist_text: String,
@@ -224,6 +242,10 @@ impl RansomGuardApp {
             shared,
             tab: Tab::Overview,
             proc_filter: String::new(),
+            proc_sort: ProcSort::Cpu,
+            proc_sort_desc: true,
+            proc_only_abnormal: false,
+            proc_selected: None,
             alert_filter: None,
             settings_draft: settings,
             blacklist_text,
@@ -272,16 +294,17 @@ impl RansomGuardApp {
             3 => Tab::Checks,
             4 => Tab::Settings,
             5 => Tab::Canaries,
+            6 => Tab::Process,
             _ => Tab::Overview,
         };
         match idx {
-            6 => {
+            7 => {
                 self.big_screen = true;
             }
-            7 => {
+            8 => {
                 self.lock_cleared_for = 0;
             }
-            8 => {
+            9 => {
                 // 彩蛋截图：关闭大屏红色预警分支，让暴走彩蛋遮罩可展示
                 self.settings_draft.shield_enabled = false;
                 self.big_screen = true;
@@ -962,7 +985,22 @@ impl RansomGuardApp {
             .activity_net_tx_mbps
             .saturating_mul(1024 * 1024);
         let gpu_thr = self.settings_draft.activity_gpu_threshold as f32;
-
+        let abnormal_count = d
+            .procs
+            .iter()
+            .filter(|p| {
+                d.danger.contains_key(&p.process_id)
+                    || proc_metrics_abnormal(
+                        act_map.get(&p.process_id).copied(),
+                        cpu_thr,
+                        mem_thr,
+                        disk_thr,
+                        net_thr,
+                        gpu_thr,
+                    )
+            })
+            .count();
+        let mut export_clicked = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("活动监视").size(20.0).strong());
             ui.label(
@@ -970,14 +1008,64 @@ impl RansomGuardApp {
                     .size(12.0)
                     .color(c_muted()),
             );
+            if abnormal_count > 0 {
+                ui.label(
+                    RichText::new(format!("{abnormal_count} 个异常"))
+                        .size(12.0)
+                        .strong()
+                        .color(c_yellow()),
+                );
+            }
             ui.add_space(10.0);
             text_input(
                 ui,
                 &mut self.proc_filter,
                 "搜索进程名称 / 路径 / 命令行",
-                240.0,
+                220.0,
             );
+            let abnormal_label = if abnormal_count > 0 {
+                format!("仅看异常 ({abnormal_count})")
+            } else {
+                "仅看异常".to_string()
+            };
+            if ui
+                .selectable_label(
+                    self.proc_only_abnormal,
+                    RichText::new(abnormal_label).size(12.0).color(if self.proc_only_abnormal {
+                        c_accent()
+                    } else {
+                        c_muted()
+                    }),
+                )
+                .on_hover_text("仅显示命中风险判定或指标超过阈值的进程")
+                .clicked()
+            {
+                self.proc_only_abnormal = !self.proc_only_abnormal;
+            }
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(
+                    !d.activities.is_empty(),
+                    egui::Button::new(RichText::new("导出 JSON").size(12.0))
+                        .rounding(Rounding::same(6.0)),
+                )
+                .on_hover_text("将当前活动监视指标导出为 JSON 文件")
+                .clicked()
+            {
+                export_clicked = true;
+            }
         });
+        if export_clicked {
+            let (msg, err) = match export_activities(&d.activities) {
+                Ok(p) => (
+                    format!("已导出 {} 条活动指标 → {}", d.activities.len(), p.display()),
+                    false,
+                ),
+                Err(e) => (format!("导出活动指标失败：{e}"), true),
+            };
+            self.shared.lock().unwrap().log(msg.clone());
+            self.show_toast(msg, err);
+        }
         ui.add_space(2.0);
         ui.label(
             RichText::new("每 2 秒采样 · CPU / 磁盘 / 网络速率按相邻采样差值计算 · — 表示平台或权限不支持")
@@ -1075,11 +1163,124 @@ impl RansomGuardApp {
         });
         ui.add_space(10.0);
 
+        // 选中进程详情面板：展示完整路径 / 命令行 / 指标，支持复制与二次确认结束进程
+        let selected_info = self.proc_selected.and_then(|pid| {
+            d.procs
+                .iter()
+                .find(|p| p.process_id == pid)
+                .map(|p| (p, act_map.get(&pid).copied()))
+        });
+        if let Some((p, act)) = selected_info {
+            let mut close_detail = false;
+            let mut kill_requested = false;
+            let mut copied_note: Option<String> = None;
+            let path = p.executable_path.clone().unwrap_or_default();
+            let cmd = p.command_line.clone().unwrap_or_default();
+            let reason = d
+                .danger
+                .get(&p.process_id)
+                .cloned()
+                .unwrap_or_else(|| "未命中".to_string());
+            card(
+                ui,
+                &format!("进程详情 · {} (PID {})", p.name, p.process_id),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("路径").size(11.5).color(c_muted()));
+                        let shown = if path.is_empty() { "—" } else { &path };
+                        if copyable_label(ui, shown, &truncate(shown, 120), 11.5, c_text()) {
+                            copied_note = Some("已复制进程路径".to_string());
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("命令行").size(11.5).color(c_muted()));
+                        let shown = if cmd.is_empty() { "—" } else { &cmd };
+                        if copyable_label(ui, shown, &truncate(shown, 140), 11.5, c_text()) {
+                            copied_note = Some("已复制进程命令行".to_string());
+                        }
+                    });
+                    let cpu = act
+                        .and_then(|a| a.cpu_percent)
+                        .map(|v| format!("{v:.1}%"))
+                        .unwrap_or_else(|| "—".into());
+                    let mem = act
+                        .and_then(|a| a.memory_bytes)
+                        .map(fmt_mem)
+                        .unwrap_or_else(|| "—".into());
+                    let threads = act
+                        .and_then(|a| a.threads)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "—".into());
+                    let disk = fmt_disk_cell(act);
+                    let net = fmt_net_cell(act);
+                    let energy = act
+                        .and_then(|a| a.energy_watts)
+                        .map(|v| format!("{v:.1} W"))
+                        .unwrap_or_else(|| "—".into());
+                    let gpu = act
+                        .and_then(|a| a.gpu_percent)
+                        .map(|v| format!("{v:.0}%"))
+                        .unwrap_or_else(|| "—".into());
+                    ui.label(
+                        RichText::new(format!(
+                            "CPU {cpu} · 内存 {mem} · 线程 {threads} · 磁盘 {disk} · 网络 {net} · 能耗 {energy} · GPU {gpu} · 风险 {reason}"
+                        ))
+                        .size(11.5)
+                        .color(c_text()),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("结束进程").size(11.5))
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .on_hover_text("结束进程需二次确认；自动处置仍仅作用于严重告警")
+                            .clicked()
+                        {
+                            kill_requested = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("收起详情").size(11.5))
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .clicked()
+                        {
+                            close_detail = true;
+                        }
+                    });
+                },
+            );
+            if close_detail {
+                self.proc_selected = None;
+            }
+            if kill_requested {
+                self.confirm = Some(ConfirmAction::Kill {
+                    pid: p.process_id,
+                    name: p.name.clone(),
+                });
+            }
+            if let Some(note) = copied_note {
+                self.show_toast(note, false);
+            }
+            ui.add_space(10.0);
+        }
+
         let filter = self.proc_filter.trim().to_ascii_lowercase();
+        let sort = self.proc_sort;
+        let sort_desc = self.proc_sort_desc;
+        let only_abnormal = self.proc_only_abnormal;
         let mut rows: Vec<(&ProcInfo, Option<&ProcActivity>)> = d
             .procs
             .iter()
             .filter_map(|p| {
+                let act = act_map.get(&p.process_id).copied();
+                let hot = d.danger.contains_key(&p.process_id)
+                    || proc_metrics_abnormal(act, cpu_thr, mem_thr, disk_thr, net_thr, gpu_thr);
+                if only_abnormal && !hot {
+                    return None;
+                }
                 let path = p.executable_path.as_deref().unwrap_or("");
                 let cmd = p.command_line.as_deref().unwrap_or("");
                 if !filter.is_empty() {
@@ -1088,41 +1289,85 @@ impl RansomGuardApp {
                         return None;
                     }
                 }
-                Some((p, act_map.get(&p.process_id).copied()))
+                Some((p, act))
             })
             .collect();
-        // 默认按 CPU 占用降序，其次内存降序，无活动指标时保持 PID 顺序
         rows.sort_by(|(pa, aa), (pb, ab)| {
-            let ca = aa.and_then(|x| x.cpu_percent).unwrap_or(-1.0);
-            let cb = ab.and_then(|x| x.cpu_percent).unwrap_or(-1.0);
-            cb.partial_cmp(&ca)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    let ma = aa.and_then(|x| x.memory_bytes).unwrap_or(0);
-                    let mb = ab.and_then(|x| x.memory_bytes).unwrap_or(0);
-                    mb.cmp(&ma)
-                })
-                .then_with(|| pa.process_id.cmp(&pb.process_id))
+            let ord = if sort == ProcSort::Name {
+                pa.name
+                    .to_ascii_lowercase()
+                    .cmp(&pb.name.to_ascii_lowercase())
+            } else {
+                let va = proc_sort_value(sort, pa, *aa);
+                let vb = proc_sort_value(sort, pb, *ab);
+                va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal)
+            };
+            let ord = if sort_desc { ord.reverse() } else { ord };
+            ord.then_with(|| pa.process_id.cmp(&pb.process_id))
         });
 
         let mut shown_count = 0usize;
+        let mut header_click: Option<ProcSort> = None;
+        let mut clicked_pid: Option<u32> = None;
+        let selected_pid = self.proc_selected;
         {
             egui::Grid::new("proc_grid")
                 .num_columns(9)
                 .spacing(egui::vec2(10.0, 9.0))
                 .show(ui, |ui| {
-                    for head in [
-                        "PID",
-                        "进程",
-                        "CPU",
-                        "内存",
-                        "线程",
-                        "磁盘 读 / 写",
-                        "网络 收 / 发",
-                        "能耗 / GPU",
-                        "风险判定",
-                    ] {
-                        ui.label(RichText::new(head).size(12.0).strong().color(c_muted()));
+                    let headers: [(&str, Option<ProcSort>); 9] = [
+                        ("PID", Some(ProcSort::Pid)),
+                        ("进程", Some(ProcSort::Name)),
+                        ("CPU", Some(ProcSort::Cpu)),
+                        ("内存", Some(ProcSort::Memory)),
+                        ("线程", Some(ProcSort::Threads)),
+                        ("磁盘 读 / 写", Some(ProcSort::Disk)),
+                        ("网络 收 / 发", Some(ProcSort::Net)),
+                        ("能耗 / GPU", Some(ProcSort::Energy)),
+                        ("风险判定", None),
+                    ];
+                    for (label, kind) in headers {
+                        match kind {
+                            Some(k) => {
+                                let active = sort == k;
+                                let text = if active {
+                                    format!(
+                                        "{label} {}",
+                                        if sort_desc { "▼" } else { "▲" }
+                                    )
+                                } else {
+                                    label.to_string()
+                                };
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(text)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(if active {
+                                                    c_accent()
+                                                } else {
+                                                    c_muted()
+                                                }),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text("点击按该列排序");
+                                if resp.hovered() {
+                                    ui.output_mut(|o| {
+                                        o.cursor_icon = egui::CursorIcon::PointingHand
+                                    });
+                                }
+                                if resp.clicked() {
+                                    header_click = Some(k);
+                                }
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(label).size(12.0).strong().color(c_muted()),
+                                );
+                            }
+                        }
                     }
                     ui.end_row();
                     let mut count = 0;
@@ -1132,7 +1377,8 @@ impl RansomGuardApp {
                         let reason = d.danger.get(&p.process_id);
                         let base_col = if reason.is_some() { c_red() } else { c_text() };
                         ui.label(RichText::new(format!("{}", p.process_id)).size(12.0).color(base_col));
-                        let name_resp = ui.label(
+                        let name_resp = ui.selectable_label(
+                            selected_pid == Some(p.process_id),
                             RichText::new(truncate(&p.name, 22))
                                 .size(12.0)
                                 .strong()
@@ -1143,11 +1389,14 @@ impl RansomGuardApp {
                         } else {
                             format!("{} | {}", path, cmd)
                         };
-                        name_resp.on_hover_text(if hover.is_empty() {
-                            p.name.clone()
+                        let name_resp = name_resp.on_hover_text(if hover.is_empty() {
+                            format!("{}（点击查看详情）", p.name)
                         } else {
-                            hover
+                            format!("{hover}（点击查看详情）")
                         });
+                        if name_resp.clicked() {
+                            clicked_pid = Some(p.process_id);
+                        }
 
                         let cpu = act.and_then(|a| a.cpu_percent);
                         let cpu_col = match cpu {
@@ -1241,12 +1490,34 @@ impl RansomGuardApp {
                         }
                     }
                 });
+            if let Some(kind) = header_click {
+                if sort == kind {
+                    self.proc_sort_desc = !sort_desc;
+                } else {
+                    self.proc_sort = kind;
+                    self.proc_sort_desc = !matches!(kind, ProcSort::Name | ProcSort::Pid);
+                }
+            }
+            if let Some(pid) = clicked_pid {
+                self.proc_selected = if self.proc_selected == Some(pid) {
+                    None
+                } else {
+                    Some(pid)
+                };
+            }
+            if let Some(pid) = self.proc_selected {
+                if d.procs.iter().all(|p| p.process_id != pid) {
+                    self.proc_selected = None;
+                }
+            }
             if shown_count == 0 {
                 ui.add_space(10.0);
                 let empty = if d.procs.is_empty() {
                     "暂无进程数据，等待下一次采集"
-                } else {
+                } else if filter.is_empty() && !only_abnormal {
                     "没有匹配的进程，试试更换关键词"
+                } else {
+                    "当前筛选条件下没有进程，试试清除搜索或关闭「仅看异常」"
                 };
                 ui.label(RichText::new(empty).size(13.0).color(c_muted()));
             }
@@ -6034,6 +6305,73 @@ fn fmt_net_cell(act: Option<&ProcActivity>) -> String {
     }
 }
 
+/// 进程是否命中高风险指标阈值（用于「仅看异常」筛选与概览统计）
+#[allow(clippy::too_many_arguments)]
+fn proc_metrics_abnormal(
+    act: Option<&ProcActivity>,
+    cpu_thr: f32,
+    mem_thr: u64,
+    disk_thr: u64,
+    net_thr: u64,
+    gpu_thr: f32,
+) -> bool {
+    let Some(a) = act else {
+        return false;
+    };
+    a.cpu_percent.map(|v| v >= cpu_thr).unwrap_or(false)
+        || a.memory_bytes
+            .map(|v| mem_thr > 0 && v >= mem_thr)
+            .unwrap_or(false)
+        || a.disk_write_bps
+            .map(|v| disk_thr > 0 && v >= disk_thr)
+            .unwrap_or(false)
+        || a.net_tx_bps
+            .map(|v| net_thr > 0 && v >= net_thr)
+            .unwrap_or(false)
+        || a.gpu_percent.map(|v| v >= gpu_thr).unwrap_or(false)
+}
+
+/// 活动监视表排序键（名称单独按字符串比较）
+fn proc_sort_value(sort: ProcSort, p: &ProcInfo, act: Option<&ProcActivity>) -> f64 {
+    match sort {
+        ProcSort::Pid => p.process_id as f64,
+        ProcSort::Cpu => act
+            .and_then(|a| a.cpu_percent)
+            .map(|v| v as f64)
+            .unwrap_or(-1.0),
+        ProcSort::Memory => act
+            .and_then(|a| a.memory_bytes)
+            .map(|v| v as f64)
+            .unwrap_or(-1.0),
+        ProcSort::Threads => act
+            .and_then(|a| a.threads)
+            .map(|v| v as f64)
+            .unwrap_or(-1.0),
+        ProcSort::Disk => act
+            .map(|a| {
+                a.disk_read_bps
+                    .unwrap_or(0)
+                    .saturating_add(a.disk_write_bps.unwrap_or(0)) as f64
+            })
+            .unwrap_or(-1.0),
+        ProcSort::Net => act
+            .map(|a| {
+                a.net_rx_bps
+                    .unwrap_or(0)
+                    .saturating_add(a.net_tx_bps.unwrap_or(0)) as f64
+            })
+            .unwrap_or(-1.0),
+        ProcSort::Energy => act
+            .and_then(|a| {
+                a.energy_watts
+                    .map(|v| v as f64)
+                    .or_else(|| a.gpu_percent.map(|v| v as f64))
+            })
+            .unwrap_or(-1.0),
+        ProcSort::Name => 0.0,
+    }
+}
+
 /// 蜜罐诱饵卡片：状态点 + 文件名 + 状态 + 目录类型/大小，被访问/攻击时追加进程行，双击复制完整路径
 fn canary_tile(ui: &mut egui::Ui, info: &CanaryInfo, width: f32) -> bool {
     let tile_h = if info.hit_count > 0 { 78.0 } else { 58.0 };
@@ -6916,6 +7254,10 @@ mod layout_tests {
             shared,
             tab: Tab::Overview,
             proc_filter: String::new(),
+            proc_sort: ProcSort::Cpu,
+            proc_sort_desc: true,
+            proc_only_abnormal: false,
+            proc_selected: None,
             alert_filter: None,
             settings_draft: settings.clone(),
             blacklist_text: settings.blacklist.join(", "),

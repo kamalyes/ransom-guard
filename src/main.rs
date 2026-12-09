@@ -331,6 +331,39 @@ fn run_memory_scan(
     0
 }
 
+/// 输出活动监视 Top N（按 CPU 降序，CPU 不可用时按内存降序）
+fn print_activity_top(acts: &[ProcActivity], top_n: usize) {
+    let mut sorted: Vec<&ProcActivity> = acts.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ca = a.cpu_percent.unwrap_or(-1.0);
+        let cb = b.cpu_percent.unwrap_or(-1.0);
+        cb.partial_cmp(&ca)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.memory_bytes
+                    .unwrap_or(0)
+                    .cmp(&a.memory_bytes.unwrap_or(0))
+            })
+    });
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "-".to_string());
+    for a in sorted.iter().take(top_n) {
+        println!(
+            "[活动] pid={} name={} cpu={} mem={}MB threads={} disk_rw={}/{}B/s net_rx_tx={}/{}B/s energy={} gpu={}",
+            a.process_id,
+            a.name,
+            opt(a.cpu_percent.map(|v| format!("{v:.1}%"))),
+            opt(a.memory_bytes.map(|v| format!("{:.1}", v as f64 / (1024.0 * 1024.0)))),
+            opt(a.threads.map(|v| v.to_string())),
+            opt(a.disk_read_bps.map(|v| v.to_string())),
+            opt(a.disk_write_bps.map(|v| v.to_string())),
+            opt(a.net_rx_bps.map(|v| v.to_string())),
+            opt(a.net_tx_bps.map(|v| v.to_string())),
+            opt(a.energy_watts.map(|v| format!("{v:.1}W"))),
+            opt(a.gpu_percent.map(|v| format!("{v:.0}%"))),
+        );
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Windows 随包附带 Mesa llvmpipe 软件 OpenGL，兼容虚拟机 / 远程桌面等无 OpenGL 2.0 环境
     #[cfg(target_os = "windows")]
@@ -412,7 +445,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sync_intel = args.iter().any(|a| a == "--sync-intel");
     let scan_memory = args.iter().any(|a| a == "--scan-memory");
     let scan_pid = flag_value(&args, "--pid").and_then(|v| v.trim().parse::<u32>().ok());
-    let read_only_cli = cli_check || collect_mode || hunt_mode || sync_intel || scan_memory;
+    let activity_mode = args.iter().any(|a| a == "--activity");
+    let read_only_cli =
+        cli_check || collect_mode || hunt_mode || sync_intel || scan_memory || activity_mode;
 
     if watchdog {
         std::process::exit(run_watchdog());
@@ -606,6 +641,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // --activity [--json] [--top N]：两次采样计算实时速率并输出进程活动监视
+    if activity_mode {
+        let settings = read_only_settings(&shared);
+        if let Err(e) = collect::collect_snapshot(&settings) {
+            eprintln!("采集失败: {e}");
+            std::process::exit(1);
+        }
+        // 真实模式等待约 1 秒建立第二次采样基线（演示数据自带速率，无需等待）
+        if !settings.demo {
+            thread::sleep(Duration::from_millis(1000));
+        }
+        let snap = match collect::collect_snapshot(&settings) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("采集失败: {e}");
+                std::process::exit(1);
+            }
+        };
+        detect::evaluate(&shared, &snap);
+        if args.iter().any(|a| a == "--json") {
+            match serde_json::to_string_pretty(&snap.act) {
+                Ok(text) => println!("{text}"),
+                Err(e) => {
+                    eprintln!("序列化活动指标失败: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            let top_n = flag_value(&args, "--top")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(20)
+                .min(1000);
+            println!(
+                "platform={} acts={} (sample=1s)",
+                platform::platform_name(),
+                snap.act.len()
+            );
+            print_activity_top(&snap.act, top_n);
+        }
+        return Ok(());
+    }
+
     // --check：无界面命令行模式，适合在 Server Core / 计划任务里做一次体检
     // 体检模式为只读：禁用自动处置，避免诊断动作误杀/误封本机进程
     if cli_check {
@@ -634,35 +712,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         );
         // 活动监视 Top 5（按 CPU 降序，首次采样 CPU 不可用时按内存降序）
-        let mut acts: Vec<&ProcActivity> = s.activities.iter().collect();
-        acts.sort_by(|a, b| {
-            let ca = a.cpu_percent.unwrap_or(-1.0);
-            let cb = b.cpu_percent.unwrap_or(-1.0);
-            cb.partial_cmp(&ca)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    b.memory_bytes
-                        .unwrap_or(0)
-                        .cmp(&a.memory_bytes.unwrap_or(0))
-                })
-        });
-        let opt = |v: Option<String>| v.unwrap_or_else(|| "-".to_string());
-        for a in acts.iter().take(5) {
-            println!(
-                "[活动] pid={} name={} cpu={} mem={}MB threads={} disk_rw={}/{}B/s net_rx_tx={}/{}B/s energy={} gpu={}",
-                a.process_id,
-                a.name,
-                opt(a.cpu_percent.map(|v| format!("{v:.1}%"))),
-                opt(a.memory_bytes.map(|v| format!("{:.1}", v as f64 / (1024.0 * 1024.0)))),
-                opt(a.threads.map(|v| v.to_string())),
-                opt(a.disk_read_bps.map(|v| v.to_string())),
-                opt(a.disk_write_bps.map(|v| v.to_string())),
-                opt(a.net_rx_bps.map(|v| v.to_string())),
-                opt(a.net_tx_bps.map(|v| v.to_string())),
-                opt(a.energy_watts.map(|v| format!("{v:.1}W"))),
-                opt(a.gpu_percent.map(|v| format!("{v:.0}%"))),
-            );
-        }
+        print_activity_top(&s.activities, 5);
         for a in &s.alerts {
             println!(
                 "[{}] {} {} | {}",
