@@ -34,6 +34,14 @@ pub fn unblock_ip(ip: &str) -> Result<String, String> {
     Err(format!("当前平台不支持解除封禁 IP {ip}"))
 }
 
+pub fn unshare_path(_path: &str) -> Result<String, String> {
+    Err("当前平台不支持取消共享".into())
+}
+
+pub fn reveal_path(_path: &str) -> Result<String, String> {
+    Err("当前平台不支持打开位置".into())
+}
+
 pub fn persistence_watch_dirs() -> Vec<String> {
     Vec::new()
 }

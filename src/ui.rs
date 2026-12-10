@@ -50,6 +50,7 @@ enum Tab {
     Alerts,
     Checks,
     Canaries,
+    Intel,
     Process,
     Network,
     Response,
@@ -62,6 +63,8 @@ enum UiAction {
     Kill(u32),
     Block(String),
     Unblock(u64),
+    FocusPid(u32),
+    Unshare(String),
 }
 
 /// 设置页可批量编辑的列表字段
@@ -101,6 +104,7 @@ enum ConfirmAction {
     Kill { pid: u32, name: String },
     Block { ip: String },
     Unblock { id: u64, target: String },
+    Unshare { path: String },
 }
 
 struct Toast {
@@ -131,7 +135,7 @@ struct ShotScene {
     kind: ShotKind,
 }
 
-const DOC_SHOT_SCENES: [ShotScene; 10] = [
+const DOC_SHOT_SCENES: [ShotScene; 13] = [
     ShotScene { name: "01-overview", kind: ShotKind::Png },
     ShotScene { name: "02-flow", kind: ShotKind::Png },
     ShotScene { name: "03-alerts", kind: ShotKind::Png },
@@ -139,6 +143,9 @@ const DOC_SHOT_SCENES: [ShotScene; 10] = [
     ShotScene { name: "05-settings", kind: ShotKind::Png },
     ShotScene { name: "06-canaries", kind: ShotKind::Png },
     ShotScene { name: "07-activity", kind: ShotKind::Png },
+    ShotScene { name: "08-intel", kind: ShotKind::Png },
+    ShotScene { name: "09-network", kind: ShotKind::Png },
+    ShotScene { name: "10-response", kind: ShotKind::Png },
     ShotScene {
         name: "demo-bigscreen",
         kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
@@ -183,6 +190,16 @@ struct Data {
     posture_error: String,
     flow_chains: Vec<FlowChain>,
     decisions: Vec<Decision>,
+    intel_updated_at: String,
+    intel_source_label: String,
+    intel_ips: usize,
+    intel_domains: usize,
+    intel_urls: usize,
+    intel_hashes: usize,
+    intel_verdicts: usize,
+    intel_sources: Vec<intel::SourceStatus>,
+    intel_scan: Option<crate::core::intel_scan::LocalIntelReport>,
+    intel_scan_running: bool,
 }
 
 pub struct RansomGuardApp {
@@ -193,6 +210,8 @@ pub struct RansomGuardApp {
     proc_sort_desc: bool,
     proc_only_abnormal: bool,
     proc_selected: Option<u32>,
+    /// 事件流向中展开详情的链路 ID
+    expanded_chain: Option<String>,
     alert_filter: Option<Severity>,
     settings_draft: Settings,
     blacklist_text: String,
@@ -220,6 +239,10 @@ pub struct RansomGuardApp {
     canary_only_alert: bool,
     canary_category: String,
     canary_page: usize,
+    /// 威胁情报 IOC 搜索与类型筛选
+    intel_search: String,
+    intel_type_filter: String,
+    intel_show_subs: bool,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -248,6 +271,7 @@ impl RansomGuardApp {
             proc_sort_desc: true,
             proc_only_abnormal: false,
             proc_selected: None,
+            expanded_chain: None,
             alert_filter: None,
             settings_draft: settings,
             blacklist_text,
@@ -268,6 +292,9 @@ impl RansomGuardApp {
             canary_only_alert: false,
             canary_category: "全部".to_string(),
             canary_page: 0,
+            intel_search: String::new(),
+            intel_type_filter: "全部".to_string(),
+            intel_show_subs: false,
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -299,16 +326,19 @@ impl RansomGuardApp {
             4 => Tab::Settings,
             5 => Tab::Canaries,
             6 => Tab::Process,
+            7 => Tab::Intel,
+            8 => Tab::Network,
+            9 => Tab::Response,
             _ => Tab::Overview,
         };
         match idx {
-            7 => {
+            10 => {
                 self.big_screen = true;
             }
-            8 => {
+            11 => {
                 self.lock_cleared_for = 0;
             }
-            9 => {
+            12 => {
                 // 彩蛋截图：关闭大屏红色预警分支，让暴走彩蛋遮罩可展示
                 self.settings_draft.shield_enabled = false;
                 self.big_screen = true;
@@ -481,6 +511,16 @@ impl RansomGuardApp {
             posture_error: g.posture_error.clone(),
             flow_chains: g.flow_chains.clone(),
             decisions: g.decisions.clone(),
+            intel_updated_at: g.intel.updated_at.clone(),
+            intel_source_label: g.intel.source.clone(),
+            intel_ips: g.intel.ips.len(),
+            intel_domains: g.intel.domains.len(),
+            intel_urls: g.intel.urls.len(),
+            intel_hashes: g.intel.sha256.len(),
+            intel_verdicts: g.intel.verdicts.len(),
+            intel_sources: g.intel.sources.clone(),
+            intel_scan: g.intel_scan.clone(),
+            intel_scan_running: g.intel_scan_running,
         }
     }
 
@@ -560,6 +600,27 @@ impl RansomGuardApp {
                             (msg, true)
                         }
                     };
+                    self.show_toast(msg, err);
+                }
+                UiAction::FocusPid(pid) => {
+                    self.tab = Tab::Process;
+                    self.proc_selected = Some(pid);
+                    self.show_toast(format!("已定位到活动监视进程 PID {pid}"), false);
+                }
+                UiAction::Unshare(path) => {
+                    let demo = self.shared.lock().unwrap().settings.demo;
+                    let (msg, err) = if demo {
+                        (
+                            format!("演示模式已跳过取消共享：{}", truncate(&path, 48)),
+                            false,
+                        )
+                    } else {
+                        match platform::unshare_path(&path) {
+                            Ok(m) => (format!("手动处置: {m}"), false),
+                            Err(e) => (format!("取消共享失败: {e}"), true),
+                        }
+                    };
+                    self.shared.lock().unwrap().log(msg.clone());
                     self.show_toast(msg, err);
                 }
             }
@@ -969,6 +1030,536 @@ impl RansomGuardApp {
                     };
                     ui.label(RichText::new(empty).size(13.0).color(c_muted()));
                 }
+        }
+    }
+
+    fn tab_intel(&mut self, ui: &mut egui::Ui, d: &Data) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("威胁情报").size(20.0).strong());
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("多源 IOC 订阅明细、IOC 检索与本地是否中招排查")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+        });
+        ui.add_space(8.0);
+
+        let total_iocs = d.intel_ips + d.intel_domains + d.intel_urls + d.intel_hashes;
+        let failed_sources = d
+            .intel_sources
+            .iter()
+            .filter(|s| s.status == "失败")
+            .count();
+        let sub_failed: usize = d
+            .intel_sources
+            .iter()
+            .flat_map(|s| s.children.iter())
+            .filter(|c| c.status != "成功")
+            .count();
+        let mut sync_clicked = false;
+        let mut scan_clicked = false;
+        card(ui, "情报概览与本地排查", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                let items = [
+                    ("IOC 总量", total_iocs.to_string(), c_accent()),
+                    ("IP", d.intel_ips.to_string(), c_blue()),
+                    ("域名", d.intel_domains.to_string(), c_blue()),
+                    ("URL", d.intel_urls.to_string(), c_yellow()),
+                    ("SHA-256", d.intel_hashes.to_string(), c_red()),
+                    ("信誉缓存", d.intel_verdicts.to_string(), c_muted()),
+                    (
+                        "情报源",
+                        format!(
+                            "{} 成功 / {} 失败",
+                            d.intel_sources
+                                .iter()
+                                .filter(|s| s.status == "成功")
+                                .count(),
+                            failed_sources
+                        ),
+                        if failed_sources > 0 { c_yellow() } else { c_green() },
+                    ),
+                ];
+                for (k, v, col) in items {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(k).size(10.5).color(c_muted()));
+                        ui.label(RichText::new(v).size(14.0).strong().color(col));
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "最近更新：{} · 来源：{}",
+                    if d.intel_updated_at.is_empty() {
+                        "-"
+                    } else {
+                        &d.intel_updated_at
+                    },
+                    if d.intel_source_label.is_empty() {
+                        "-"
+                    } else {
+                        &d.intel_source_label
+                    }
+                ))
+                .size(11.0)
+                .color(c_muted()),
+            );
+            if sub_failed > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "聚合源子源失败 {sub_failed} 个，详见下方「情报源状态」"
+                    ))
+                    .size(11.0)
+                    .color(c_yellow()),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("同步威胁情报").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("重新拉取全部已启用情报源并刷新来源明细")
+                    .clicked()
+                {
+                    sync_clicked = true;
+                }
+                let scan_label = if d.intel_scan_running {
+                    "本地排查中..."
+                } else {
+                    "排查本机是否中招"
+                };
+                if ui
+                    .add_enabled(
+                        !d.intel_scan_running,
+                        egui::Button::new(RichText::new(scan_label).size(11.5))
+                            .fill(c_accent_dim())
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text(
+                        "比对活跃连接、进程命令行、进程文件哈希、已有告警与蜜罐命中记录",
+                    )
+                    .clicked()
+                {
+                    scan_clicked = true;
+                }
+                ui.label(
+                    RichText::new("排查只读取本机信息与本地情报库，不修改系统配置")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+            });
+        });
+        if sync_clicked {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = intel::sync_and_report(&shared) {
+                    if let Ok(mut s) = shared.lock() {
+                        s.log(format!("威胁情报同步失败: {e}"));
+                    }
+                }
+            });
+            self.show_toast(
+                "已开始同步威胁情报，完成后在情报源状态与 IOC 列表查看",
+                false,
+            );
+        }
+        if scan_clicked {
+            match crate::core::intel_scan::start_local_scan(&self.shared) {
+                Ok(()) => self.show_toast("已开始本地中招排查，完成后在下方查看报告", false),
+                Err(e) => self.show_toast(e, true),
+            }
+        }
+        ui.add_space(10.0);
+
+        // 本地中招排查结果
+        card(ui, "本地中招排查结果", |ui| {
+            if d.intel_scan_running {
+                ui.label(
+                    RichText::new("正在检查活跃连接、进程命令行、进程文件哈希、告警与蜜罐命中...")
+                        .size(12.0)
+                        .color(c_accent()),
+                );
+                return;
+            }
+            let Some(rep) = &d.intel_scan else {
+                ui.label(
+                    RichText::new(
+                        "尚未执行本地排查；点击上方「排查本机是否中招」分析本机是否命中情报或出现蜜罐访问",
+                    )
+                    .size(12.0)
+                    .color(c_muted()),
+                );
+                return;
+            };
+            let clean = rep.is_clean();
+            let col = if clean { c_green() } else { c_red() };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(if clean {
+                        "未发现本地中招迹象"
+                    } else {
+                        "发现本地中招 / 可疑迹象"
+                    })
+                    .size(14.0)
+                    .strong()
+                    .color(col),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "发现 {} 项 · 连接 {} / 进程 {} / 哈希 {} / 告警 {} / 蜜罐 {}",
+                        rep.findings.len(),
+                        rep.checked_conns,
+                        rep.checked_procs,
+                        rep.hashed_files,
+                        rep.checked_alerts,
+                        rep.checked_canaries
+                    ))
+                    .size(11.5)
+                    .color(c_text()),
+                );
+            });
+            ui.label(
+                RichText::new(format!(
+                    "排查时间：{} · 情报 IOC {} 条",
+                    rep.scanned_at, rep.ioc_total
+                ))
+                .size(11.0)
+                .color(c_muted()),
+            );
+            for n in &rep.notes {
+                ui.label(RichText::new(format!("• {n}")).size(10.5).color(c_yellow()));
+            }
+            if rep.findings.is_empty() {
+                ui.label(
+                    RichText::new("本机当前连接、进程命令、文件哈希、告警与蜜罐记录均未命中威胁情报")
+                        .size(11.5)
+                        .color(c_green()),
+                );
+                return;
+            }
+            ui.add_space(4.0);
+            for f in rep.findings.iter().take(60) {
+                let fcol = match f.severity.as_str() {
+                    "严重" => c_red(),
+                    "高危" => c_yellow(),
+                    _ => c_accent(),
+                };
+                egui::Frame::none()
+                    .fill(c_card2())
+                    .rounding(Rounding::same(8.0))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(fcol, 110)))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(&f.severity)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(fcol),
+                            );
+                            ui.label(
+                                RichText::new(&f.kind)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(c_accent()),
+                            );
+                            ui.label(
+                                RichText::new(&f.process)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(c_text()),
+                            );
+                            ui.label(
+                                RichText::new(truncate(&f.target, 72))
+                                    .size(11.0)
+                                    .color(c_text()),
+                            );
+                            for tag in &f.attack {
+                                ui.label(
+                                    RichText::new(tag).size(10.0).color(c_muted()),
+                                );
+                            }
+                        });
+                        ui.label(
+                            RichText::new(truncate(&f.detail, 160))
+                                .size(10.5)
+                                .color(c_muted()),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+            if rep.findings.len() > 60 {
+                ui.label(
+                    RichText::new(format!(
+                        "仅展示前 60 / {} 条线索，完整结果可通过 --intel-check --json 导出",
+                        rep.findings.len()
+                    ))
+                    .size(11.0)
+                    .color(c_muted()),
+                );
+            }
+        });
+        ui.add_space(10.0);
+
+        // 情报源状态与子源明细
+        card(
+            ui,
+            &format!("情报源状态 · {} 个来源", d.intel_sources.len()),
+            |ui| {
+                if d.intel_sources.is_empty() {
+                    ui.label(
+                        RichText::new("暂无同步记录；点击上方「同步威胁情报」拉取后查看来源明细")
+                            .size(12.0)
+                            .color(c_muted()),
+                    );
+                    return;
+                }
+                let mut any_children = false;
+                for src in &d.intel_sources {
+                    if !src.children.is_empty() {
+                        any_children = true;
+                    }
+                    let col = match src.status.as_str() {
+                        "成功" => c_green(),
+                        "跳过" => c_yellow(),
+                        _ => c_red(),
+                    };
+                    egui::Frame::none()
+                        .fill(c_card2())
+                        .rounding(Rounding::same(8.0))
+                        .stroke(Stroke::new(1.0_f32, c_border()))
+                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new(&src.name)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(c_text()),
+                                );
+                                ui.label(
+                                    RichText::new(&src.status)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(col),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{} IOC", src.count))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(c_accent()),
+                                );
+                                ui.label(
+                                    RichText::new(&src.detail).size(11.0).color(c_muted()),
+                                );
+                                if !src.updated_at.is_empty() {
+                                    ui.label(
+                                        RichText::new(&src.updated_at)
+                                            .size(10.5)
+                                            .color(c_muted()),
+                                    );
+                                }
+                            });
+                            if !src.children.is_empty() {
+                                let failed: Vec<&intel::SourceStatus> = src
+                                    .children
+                                    .iter()
+                                    .filter(|c| c.status != "成功")
+                                    .collect();
+                                for c in failed {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "失败子源：{}",
+                                                c.name
+                                            ))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(c_red()),
+                                        );
+                                        ui.label(
+                                            RichText::new(truncate(&c.detail, 180))
+                                                .size(10.5)
+                                                .color(c_red()),
+                                        );
+                                    });
+                                }
+                                if self.intel_show_subs {
+                                    let ok_list: Vec<String> = src
+                                        .children
+                                        .iter()
+                                        .filter(|c| c.status == "成功")
+                                        .map(|c| format!("{}({})", c.name, c.count))
+                                        .collect();
+                                    if !ok_list.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "成功子源：{}",
+                                                ok_list.join(" · ")
+                                            ))
+                                            .size(10.5)
+                                            .color(c_muted()),
+                                        );
+                                    }
+                                } else {
+                                    let ok_n = src
+                                        .children
+                                        .iter()
+                                        .filter(|c| c.status == "成功")
+                                        .count();
+                                    if ok_n > 0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "成功子源 {ok_n} 个（点击下方展开全部子源明细）"
+                                            ))
+                                            .size(10.5)
+                                            .color(c_muted()),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+                if any_children {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if self.intel_show_subs {
+                                    "收起子源明细"
+                                } else {
+                                    "展开全部子源明细"
+                                })
+                                .size(11.0),
+                            )
+                            .rounding(Rounding::same(6.0)),
+                        )
+                        .clicked()
+                    {
+                        self.intel_show_subs = !self.intel_show_subs;
+                    }
+                }
+                if d.intel_sources
+                    .iter()
+                    .any(|s| s.name == "ThreatFeeds.io" && s.children.is_empty())
+                {
+                    ui.label(
+                        RichText::new(
+                            "当前保存的情报为旧格式，重新同步后可查看 ThreatFeeds.io 每个免费源的成功 / 失败原因",
+                        )
+                        .size(10.5)
+                        .color(c_yellow()),
+                    );
+                }
+            },
+        );
+        ui.add_space(10.0);
+
+        // IOC 浏览与搜索
+        let mut copied_ioc: Option<String> = None;
+        card(ui, &format!("IOC 浏览 · 共 {total_iocs} 条"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                text_input(
+                    ui,
+                    &mut self.intel_search,
+                    "搜索 IP / 域名 / URL / SHA-256",
+                    280.0,
+                );
+                for kind in ["全部", "IP", "域名", "URL", "SHA-256"] {
+                    let selected = self.intel_type_filter == kind;
+                    let btn = egui::Button::new(
+                        RichText::new(kind)
+                            .size(11.0)
+                            .strong()
+                            .color(if selected { c_bg() } else { c_text() }),
+                    )
+                    .fill(if selected { c_accent() } else { c_card2() })
+                    .stroke(Stroke::new(1.0_f32, c_border()))
+                    .rounding(Rounding::same(6.0));
+                    if ui.add(btn).clicked() {
+                        self.intel_type_filter = kind.to_string();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            let q = self.intel_search.trim().to_ascii_lowercase();
+            let kind = self.intel_type_filter.clone();
+            let g = self.shared.lock().unwrap();
+            let sets: [(&str, &std::collections::HashSet<String>, Color32); 4] = [
+                ("IP", &g.intel.ips, c_blue()),
+                ("域名", &g.intel.domains, c_blue()),
+                ("URL", &g.intel.urls, c_yellow()),
+                ("SHA-256", &g.intel.sha256, c_red()),
+            ];
+            let mut matched = 0usize;
+            let mut shown = 0usize;
+            let limit = 150usize;
+            for (label, set, col) in sets {
+                if kind != "全部" && kind != label {
+                    continue;
+                }
+                for value in set {
+                    if !q.is_empty() && !value.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    matched += 1;
+                    if shown >= limit {
+                        continue;
+                    }
+                    shown += 1;
+                    let clicked = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(label)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(col),
+                            );
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(truncate(value, 112))
+                                        .size(11.0)
+                                        .color(c_text()),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            resp.on_hover_text(format!("{value}\n点击复制")).clicked()
+                        })
+                        .inner;
+                    if clicked {
+                        ui.output_mut(|o| o.copied_text = value.clone());
+                        copied_ioc = Some(value.clone());
+                    }
+                }
+            }
+            if matched == 0 {
+                ui.label(
+                    RichText::new("未找到匹配的 IOC；可切换类型或修改搜索关键字")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "匹配 {matched} 条 · 展示前 {shown} 条（输入搜索词可定位任意 IOC，点击复制）"
+                    ))
+                    .size(10.5)
+                    .color(c_muted()),
+                );
+            }
+        });
+        if let Some(t) = copied_ioc {
+            self.show_toast(format!("已复制 IOC：{}", truncate(&t, 64)), false);
         }
     }
 
@@ -1707,6 +2298,14 @@ impl RansomGuardApp {
 
         for chain in &d.flow_chains {
             let col = severity_color(chain.severity);
+            let pid = chain.primary_pid();
+            let path = chain.primary_path();
+            let is_expanded = self.expanded_chain.as_deref() == Some(chain.id.as_str());
+            let mut toggle_expand = false;
+            let mut focus_pid = false;
+            let mut kill_req = false;
+            let mut unshare_req = false;
+            let mut reveal_req = false;
             egui::Frame::none()
                 .fill(c_card())
                 .rounding(Rounding::same(12.0))
@@ -1743,10 +2342,189 @@ impl RansomGuardApp {
                                 .color(c_muted()),
                         );
                     });
+                    // 快捷操作单独成行并右对齐，左右各留内边距，避免窄窗口/长标题下最右侧按钮贴边被裁切
+                    ui.add_space(2.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 26.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(14.0);
+                            let mut qbtn = |label: &str, tip: &str| {
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new(label).size(11.0).color(c_text()),
+                                    )
+                                    .fill(c_card2())
+                                    .stroke(Stroke::new(1.0_f32, c_border()))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(egui::vec2(0.0, 24.0)),
+                                )
+                                .on_hover_text(tip)
+                                .clicked()
+                            };
+                            if path.is_some()
+                                && qbtn("打开位置", "在系统文件管理器中定位事件关联文件")
+                            {
+                                reveal_req = true;
+                            }
+                            if path.is_some()
+                                && qbtn(
+                                    "取消共享",
+                                    "移除与该路径关联的网络共享；无匹配时停止 SMB 文件共享服务（需管理员 / root 权限）",
+                                )
+                            {
+                                unshare_req = true;
+                            }
+                            if pid.is_some()
+                                && qbtn("结束进程", "结束链路主进程（需二次确认）")
+                            {
+                                kill_req = true;
+                            }
+                            if pid.is_some()
+                                && qbtn("定位进程", "切换到活动监视并选中该 PID")
+                            {
+                                focus_pid = true;
+                            }
+                            if qbtn(
+                                if is_expanded {
+                                    "收起详情"
+                                } else {
+                                    "展开详情"
+                                },
+                                "展开链路全部节点、PID 与关联路径详情",
+                            ) {
+                                toggle_expand = true;
+                            }
+                        },
+                    );
+                    if is_expanded {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "链路详情 · 主进程 PID {} · {} 个节点",
+                                    pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                                    chain.nodes.len()
+                                ))
+                                .size(11.5)
+                                .strong()
+                                .color(c_accent()),
+                            );
+                            if let Some(p) = &path {
+                                ui.label(
+                                    RichText::new(format!("路径 {}", truncate(p, 72)))
+                                        .size(11.0)
+                                        .color(c_muted()),
+                                );
+                            }
+                        });
+                        egui::Frame::none()
+                            .fill(c_card2())
+                            .rounding(Rounding::same(8.0))
+                            .stroke(Stroke::new(1.0_f32, c_border()))
+                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                for (i, n) in chain.nodes.iter().enumerate() {
+                                    let ncol = severity_color(n.severity);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.label(
+                                            RichText::new(format!("{}.", i + 1))
+                                                .size(11.0)
+                                                .color(c_muted()),
+                                        );
+                                        ui.label(
+                                            RichText::new(n.severity.label())
+                                                .size(10.5)
+                                                .strong()
+                                                .color(ncol),
+                                        );
+                                        ui.label(
+                                            RichText::new(n.kind.label())
+                                                .size(10.5)
+                                                .color(c_muted()),
+                                        );
+                                        ui.label(
+                                            RichText::new(&n.label)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(c_text()),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_space(18.0);
+                                        ui.label(
+                                            RichText::new(&n.sub)
+                                                .size(10.5)
+                                                .color(c_muted()),
+                                        );
+                                        if let Some(p) = &n.path {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "路径 {}",
+                                                    truncate(p, 84)
+                                                ))
+                                                .size(10.5)
+                                                .color(c_muted()),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
                     ui.add_space(6.0);
                     draw_flow_chain(ui, ctx, chain);
                     ui.add_space(8.0);
                 });
+            if toggle_expand {
+                self.expanded_chain = if is_expanded {
+                    None
+                } else {
+                    Some(chain.id.clone())
+                };
+            }
+            if focus_pid {
+                if let Some(p) = pid {
+                    self.tab = Tab::Process;
+                    self.proc_selected = Some(p);
+                    self.show_toast(format!("已定位到活动监视进程 PID {p}"), false);
+                }
+            }
+            if kill_req {
+                if let Some(p) = pid {
+                    let name = d
+                        .procs
+                        .iter()
+                        .find(|x| x.process_id == p)
+                        .map(|x| x.name.clone())
+                        .unwrap_or_else(|| format!("链路进程 PID {p}"));
+                    self.confirm = Some(ConfirmAction::Kill { pid: p, name });
+                }
+            }
+            if unshare_req {
+                if let Some(p) = path.clone() {
+                    self.confirm = Some(ConfirmAction::Unshare { path: p });
+                }
+            }
+            if reveal_req {
+                if let Some(p) = path {
+                    let (msg, err) = if d.demo {
+                        (
+                            format!("演示模式已跳过打开位置：{}", truncate(&p, 48)),
+                            false,
+                        )
+                    } else {
+                        match platform::reveal_path(&p) {
+                            Ok(m) => (format!("手动处置: {m}"), false),
+                            Err(e) => (format!("打开位置失败: {e}"), true),
+                        }
+                    };
+                    self.shared.lock().unwrap().log(msg.clone());
+                    self.show_toast(msg, err);
+                }
+            }
             ui.add_space(10.0);
         }
 
@@ -4638,6 +5416,21 @@ impl RansomGuardApp {
                     },
                     "查看蜜罐诱饵文件与布防状态",
                 );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Intel,
+                    "威胁情报",
+                    {
+                        let total = d.intel_ips + d.intel_domains + d.intel_urls + d.intel_hashes;
+                        if total == 0 {
+                            String::new()
+                        } else {
+                            format!("{total}")
+                        }
+                    },
+                    "查看情报源明细、IOC 列表并排查本地是否中招",
+                );
                 nav_section(ui, "终端");
                 nav_item(
                     ui,
@@ -4836,6 +5629,7 @@ impl RansomGuardApp {
                                     Tab::Alerts => self.tab_alerts(ui, &d, &mut actions),
                                     Tab::Checks => self.tab_checks(ui, &d),
                                     Tab::Canaries => self.tab_canaries(ui, &d),
+                                    Tab::Intel => self.tab_intel(ui, &d),
                                     Tab::Process => self.tab_process(ui, &d),
                                     Tab::Network => self.tab_network(ui, &d),
                                     Tab::Response => self.tab_response(ui, &d),
@@ -5153,6 +5947,28 @@ impl RansomGuardApp {
                                             .color(c_muted()),
                                         );
                                     }
+                                    ConfirmAction::Unshare { path } => {
+                                        ui.label(
+                                            RichText::new("取消关联文件共享")
+                                                .size(15.0)
+                                                .strong()
+                                                .color(c_yellow()),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(truncate(path, 72))
+                                                .size(12.5)
+                                                .strong()
+                                                .color(c_text()),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "将移除匹配的网络共享点；无匹配时停止 SMB 文件共享服务，需管理员 / root 权限",
+                                            )
+                                            .size(11.5)
+                                            .color(c_muted()),
+                                        );
+                                    }
                                 }
                                 if d.demo {
                                     ui.add_space(4.0);
@@ -5177,6 +5993,7 @@ impl RansomGuardApp {
                                         ConfirmAction::Kill { .. } => "确认结束",
                                         ConfirmAction::Block { .. } => "确认封禁",
                                         ConfirmAction::Unblock { .. } => "确认解除",
+                                        ConfirmAction::Unshare { .. } => "确认取消共享",
                                     };
                                     if ui
                                         .add(
@@ -5203,6 +6020,9 @@ impl RansomGuardApp {
                             ConfirmAction::Kill { pid, .. } => actions.push(UiAction::Kill(pid)),
                             ConfirmAction::Block { ip } => actions.push(UiAction::Block(ip)),
                             ConfirmAction::Unblock { id, .. } => actions.push(UiAction::Unblock(id)),
+                            ConfirmAction::Unshare { path } => {
+                                actions.push(UiAction::Unshare(path))
+                            }
                         }
                     }
                 }
@@ -7144,6 +7964,13 @@ fn draw_nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
             p.line_segment([c + egui::vec2(0.0, -6.2), c + egui::vec2(0.0, -2.8)], s);
             p.line_segment([c + egui::vec2(0.0, 2.8), c + egui::vec2(0.0, 6.2)], s);
         }
+        Tab::Intel => {
+            // 情报：地球经纬线 + 中心提示点
+            p.circle_stroke(c, 6.2, s);
+            p.line_segment([c + egui::vec2(-6.2, 0.0), c + egui::vec2(6.2, 0.0)], s);
+            p.circle_stroke(c + egui::vec2(0.0, 0.0), 2.8, s);
+            p.circle_filled(c, 1.2, col);
+        }
         Tab::Process => {
             for i in -1..=1 {
                 let y = i as f32 * 4.4;
@@ -7418,6 +8245,18 @@ fn alert_row(
                         if let Some(pid) = a.pid {
                             if ui
                                 .add(
+                                    egui::Button::new(RichText::new("定位进程").size(11.5))
+                                        .fill(c_card2())
+                                        .stroke(Stroke::new(1.0_f32, c_border()))
+                                        .rounding(Rounding::same(6.0)),
+                                )
+                                .on_hover_text(format!("切换到活动监视并定位 PID {pid}"))
+                                .clicked()
+                            {
+                                actions.push(UiAction::FocusPid(pid));
+                            }
+                            if ui
+                                .add(
                                     egui::Button::new(RichText::new("结束进程").size(11.5))
                                         .fill(c_accent_dim())
                                         .rounding(Rounding::same(6.0)),
@@ -7442,6 +8281,24 @@ fn alert_row(
                                 .clicked()
                             {
                                 *confirm = Some(ConfirmAction::Block { ip: ip.clone() });
+                            }
+                        }
+                        if let Some(path) =
+                            crate::model::flow::extract_path_from_detail(&a.detail)
+                        {
+                            let low = path.to_ascii_lowercase();
+                            if low.starts_with("/users/shared") || a.title.contains("共享目录") {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("取消共享").size(11.5))
+                                            .fill(c_accent_dim())
+                                            .rounding(Rounding::same(6.0)),
+                                    )
+                                    .on_hover_text("移除与该路径关联的网络共享（需二次确认）")
+                                    .clicked()
+                                {
+                                    *confirm = Some(ConfirmAction::Unshare { path });
+                                }
                             }
                         }
                     });
@@ -7534,6 +8391,8 @@ mod layout_tests {
                 sub: "22:21:46 · PID 24548".into(),
                 kind,
                 severity: Severity::Critical,
+                pid: Some(24548),
+                path: Some("/tmp/msbuild_payload.exe".into()),
             };
             g.flow_chains.push(FlowChain {
                 id: "test-chain".into(),
@@ -7563,6 +8422,7 @@ mod layout_tests {
             proc_sort_desc: true,
             proc_only_abnormal: false,
             proc_selected: None,
+            expanded_chain: None,
             alert_filter: None,
             settings_draft: settings.clone(),
             blacklist_text: settings.blacklist.join(", "),
@@ -7583,6 +8443,9 @@ mod layout_tests {
             canary_only_alert: false,
             canary_category: "全部".to_string(),
             canary_page: 0,
+            intel_search: String::new(),
+            intel_type_filter: "全部".to_string(),
+            intel_show_subs: false,
             doc_shots: None,
         }
     }
@@ -7675,6 +8538,7 @@ mod layout_tests {
             (Tab::Alerts, "告警中心"),
             (Tab::Checks, "安全自检"),
             (Tab::Canaries, "蜜罐诱饵"),
+            (Tab::Intel, "威胁情报"),
             (Tab::Process, "进程"),
             (Tab::Network, "网络"),
             (Tab::Response, "响应记录"),

@@ -187,6 +187,8 @@ pub fn build_chains(snap: &Snapshot, alerts: &[Alert]) -> Vec<FlowChain> {
                 sub: format!("{} · {}", a.time, extra),
                 kind: classify(a),
                 severity: a.severity,
+                pid: a.pid,
+                path: crate::model::flow::extract_path_from_detail(&a.detail),
             });
         }
         let mut edges = Vec::new();

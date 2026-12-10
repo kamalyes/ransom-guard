@@ -60,6 +60,9 @@ pub struct SourceStatus {
     pub count: usize,
     pub detail: String,
     pub updated_at: String,
+    /// 聚合源的子源明细（如 ThreatFeeds.io 下每个免费源的成功/失败与原因）
+    #[serde(default)]
+    pub children: Vec<SourceStatus>,
 }
 
 /// 威胁情报存储（持久化到 intel.json）
@@ -1114,7 +1117,70 @@ fn fetch_tweetfeed() -> Result<Indicators, String> {
     parse_bytes(&resp.body).map_err(|e| format!("TweetFeed {e}"))
 }
 
-fn fetch_threatfeeds() -> Result<(Indicators, String), String> {
+/// 聚合 ThreatFeeds.io 各免费源结果，生成合并指标、摘要与逐子源状态
+fn summarize_threatfeeds(
+    total: usize,
+    collected: Vec<Vec<(String, Result<Indicators, String>)>>,
+) -> Result<(Indicators, String, Vec<SourceStatus>), String> {
+    let mut merged = Indicators::default();
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    let mut children: Vec<SourceStatus> = Vec::new();
+    for group in collected {
+        for (name, result) in group {
+            match result {
+                Ok(ind) => {
+                    ok += 1;
+                    let count = ind.len();
+                    merged.merge_capped(ind);
+                    children.push(SourceStatus {
+                        name,
+                        status: "成功".into(),
+                        count,
+                        detail: format!("{count} IOC"),
+                        updated_at: now_text(),
+                        children: Vec::new(),
+                    });
+                }
+                Err(e) => {
+                    failed += 1;
+                    children.push(SourceStatus {
+                        name,
+                        status: "失败".into(),
+                        count: 0,
+                        detail: truncate(&e, 180),
+                        updated_at: now_text(),
+                        children: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    // 失败子源排在前面，便于界面直接定位问题源
+    children.sort_by(|a, b| {
+        let fa = a.status != "成功";
+        let fb = b.status != "成功";
+        fb.cmp(&fa).then_with(|| a.name.cmp(&b.name))
+    });
+    if ok == 0 {
+        let failed_names: Vec<String> = children
+            .iter()
+            .take(5)
+            .map(|c| format!("{}({})", c.name, truncate(&c.detail, 48)))
+            .collect();
+        return Err(format!(
+            "ThreatFeeds.io 全部免费源拉取失败: {}",
+            failed_names.join("; ")
+        ));
+    }
+    let mut detail = format!("成功 {ok}/{total} 个免费源");
+    if failed > 0 {
+        detail.push_str(&format!("，失败 {failed}"));
+    }
+    Ok((merged, detail, children))
+}
+
+fn fetch_threatfeeds() -> Result<(Indicators, String, Vec<SourceStatus>), String> {
     let page = http::get(THREATFEEDS_PAGE, &[], MAX_SUBFEED_BYTES)
         .map_err(|e| format!("ThreatFeeds.io {e}"))?;
     if page.status != 200 {
@@ -1153,37 +1219,7 @@ fn fetch_threatfeeds() -> Result<(Indicators, String), String> {
             .filter_map(|h| h.join().ok())
             .collect()
     });
-    let mut merged = Indicators::default();
-    let mut ok = 0usize;
-    let mut failed = 0usize;
-    let mut failed_names: Vec<String> = Vec::new();
-    for group in collected {
-        for (name, result) in group {
-            match result {
-                Ok(ind) => {
-                    ok += 1;
-                    merged.merge_capped(ind);
-                }
-                Err(e) => {
-                    failed += 1;
-                    if failed_names.len() < 3 {
-                        failed_names.push(format!("{name}({})", truncate(&e, 40)));
-                    }
-                }
-            }
-        }
-    }
-    if ok == 0 {
-        return Err(format!(
-            "ThreatFeeds.io 全部免费源拉取失败: {}",
-            failed_names.join("; ")
-        ));
-    }
-    let mut detail = format!("成功 {ok}/{total} 个免费源");
-    if failed > 0 {
-        detail.push_str(&format!("，失败 {failed}"));
-    }
-    Ok((merged, detail))
+    summarize_threatfeeds(total, collected)
 }
 
 /// 是否已配置至少一个可执行的情报源（供启动与定时刷新判断）
@@ -1237,6 +1273,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
                 count: 0,
                 detail: format!("未配置 abuse.ch Auth-Key（{ABUSECH_AUTH_HELP} 免费申请）"),
                 updated_at: now_text(),
+                children: Vec::new(),
             });
             return;
         }
@@ -1251,6 +1288,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
                     count,
                     detail,
                     updated_at: now_text(),
+                    children: Vec::new(),
                 });
             }
             Err(e) => {
@@ -1261,6 +1299,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
                     count: 0,
                     detail: truncate(&e, 160),
                     updated_at: now_text(),
+                    children: Vec::new(),
                 });
             }
         }
@@ -1313,7 +1352,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
     let tf_enabled = settings.intel_source_threatfeeds;
     if tf_enabled {
         match fetch_threatfeeds() {
-            Ok((ind, detail)) => {
+            Ok((ind, detail, children)) => {
                 let count = ind.len();
                 merged.merge_capped(ind);
                 success_names.push(format!("ThreatFeeds.io({count})"));
@@ -1323,6 +1362,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
                     count,
                     detail,
                     updated_at: now_text(),
+                    children,
                 });
             }
             Err(e) => {
@@ -1333,6 +1373,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
                     count: 0,
                     detail: truncate(&e, 160),
                     updated_at: now_text(),
+                    children: Vec::new(),
                 });
             }
         }
@@ -1349,6 +1390,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
                     count,
                     detail: truncate(settings.intel_feed_url.trim(), 120),
                     updated_at: now_text(),
+                    children: Vec::new(),
                 });
             }
             Err(e) => {
@@ -1359,6 +1401,7 @@ pub fn sync_all_into(settings: &Settings, path: &Path) -> Result<SyncOutcome, St
                     count: 0,
                     detail: truncate(&e, 160),
                     updated_at: now_text(),
+                    children: Vec::new(),
                 });
             }
         }
@@ -2126,6 +2169,40 @@ id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter\n\
         )
         .unwrap();
         assert!(!clean.malicious);
+    }
+
+    #[test]
+    fn threatfeeds_summary_keeps_failed_children_and_reasons() {
+        let mut ok1 = Indicators::default();
+        ok1.ips.insert("203.0.113.9".into());
+        let mut ok2 = Indicators::default();
+        ok2.domains.insert("evil.example".into());
+        let collected = vec![
+            vec![
+                ("feed-a".to_string(), Ok(ok1)),
+                (
+                    "feed-b".to_string(),
+                    Err("HTTP 503 服务不可用".to_string()),
+                ),
+            ],
+            vec![
+                ("feed-c".to_string(), Ok(ok2)),
+                ("feed-d".to_string(), Err("未解析到有效 IOC".to_string())),
+            ],
+        ];
+        let (merged, detail, children) = summarize_threatfeeds(4, collected).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert!(detail.contains("成功 2/4"), "detail={detail}");
+        assert!(detail.contains("失败 2"), "detail={detail}");
+        assert_eq!(children.len(), 4);
+        assert_eq!(children[0].status, "失败");
+        assert_eq!(children[1].status, "失败");
+        assert!(children.iter().any(|c| c.name == "feed-b"
+            && c.status == "失败"
+            && c.detail.contains("HTTP 503")));
+        assert!(children.iter().any(|c| c.name == "feed-a"
+            && c.status == "成功"
+            && c.count == 1));
     }
 
     #[test]

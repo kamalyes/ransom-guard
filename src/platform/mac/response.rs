@@ -1,5 +1,6 @@
 //! macOS 响应执行 / macOS response execution
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::core::respond::guard;
@@ -85,4 +86,172 @@ pub fn unblock_ip(ip: &str) -> Result<String, String> {
         "解除封禁出站 IP {ip} 失败: {}",
         truncate(err.trim(), 160)
     ))
+}
+
+/// 解析 `/usr/sbin/sharing -l` 输出中的共享目录路径
+fn parse_share_paths(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            t.strip_prefix("path:")
+                .map(str::trim)
+                .filter(|p| p.starts_with('/'))
+                .map(|p| p.to_string())
+        })
+        .collect()
+}
+
+/// 找出与目标路径存在父子目录关系的共享点
+fn matching_share_paths(share_paths: &[String], target: &str) -> Vec<String> {
+    let target = target.trim().trim_end_matches('/');
+    if target.is_empty() {
+        return Vec::new();
+    }
+    share_paths
+        .iter()
+        .filter(|sp| {
+            let sp = sp.trim().trim_end_matches('/');
+            !sp.is_empty()
+                && (target == sp
+                    || target.starts_with(&format!("{sp}/"))
+                    || sp.starts_with(&format!("{target}/")))
+        })
+        .cloned()
+        .collect()
+}
+
+/// 取消与路径关联的文件共享：移除匹配的共享点；无匹配时停止 SMB 文件共享服务
+pub fn unshare_path(path: &str) -> Result<String, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("缺少路径信息，无法取消共享".into());
+    }
+    let out = Command::new("/usr/sbin/sharing")
+        .arg("-l")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("执行 sharing -l 失败: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "读取共享列表失败: {}",
+            truncate(err.trim(), 160)
+        ));
+    }
+    let listed = parse_share_paths(&String::from_utf8_lossy(&out.stdout));
+    let matched = matching_share_paths(&listed, path);
+    if !matched.is_empty() {
+        let mut done: Vec<String> = Vec::new();
+        let mut errs: Vec<String> = Vec::new();
+        for sp in &matched {
+            let out = Command::new("/usr/sbin/sharing")
+                .args(["-r", sp.as_str()])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("执行 sharing -r 失败: {e}"))?;
+            if out.status.success() {
+                done.push(sp.clone());
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr);
+                errs.push(format!("{sp}: {}", truncate(err.trim(), 120)));
+            }
+        }
+        if done.is_empty() {
+            return Err(format!(
+                "取消共享失败（需管理员 / root 权限）: {}",
+                errs.join("；")
+            ));
+        }
+        return Ok(format!(
+            "已取消共享 {} 个：{}",
+            done.len(),
+            done.join(", ")
+        ));
+    }
+    let svc = Command::new("/bin/launchctl")
+        .args(["print", "system/com.apple.smbd"])
+        .stdin(Stdio::null())
+        .output();
+    let running = svc
+        .as_ref()
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).contains("state = running")
+        })
+        .unwrap_or(false);
+    if running {
+        let _ = Command::new("/bin/launchctl")
+            .args(["disable", "system/com.apple.smbd"])
+            .stdin(Stdio::null())
+            .output();
+        let out = Command::new("/bin/launchctl")
+            .args(["bootout", "system/com.apple.smbd"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("停止文件共享服务失败: {e}"))?;
+        if out.status.success() {
+            return Ok("已停止文件共享服务 smbd".into());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "停止文件共享服务失败（需 root 权限）: {}",
+            truncate(err.trim(), 160)
+        ));
+    }
+    Ok(format!(
+        "未发现与 {} 匹配的网络共享点，文件共享服务未运行",
+        truncate(path, 120)
+    ))
+}
+
+/// 在 Finder 中定位文件；路径已不存在时打开其父目录
+pub fn reveal_path(path: &str) -> Result<String, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("缺少路径信息".into());
+    }
+    let p = Path::new(raw);
+    let (flag, target) = if p.exists() {
+        ("-R", p.to_path_buf())
+    } else if let Some(parent) = p.parent().filter(|d| d.exists()) {
+        ("", parent.to_path_buf())
+    } else {
+        return Err(format!("路径不存在: {}", truncate(raw, 160)));
+    };
+    let target_s = target.to_string_lossy().into_owned();
+    let out = Command::new("/usr/bin/open")
+        .args(if flag.is_empty() {
+            vec![target_s.as_str()]
+        } else {
+            vec![flag, target_s.as_str()]
+        })
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("打开位置失败: {e}"))?;
+    if out.status.success() {
+        Ok(format!("已在 Finder 中定位 {}", truncate(raw, 120)))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(format!("打开位置失败: {}", truncate(err.trim(), 160)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_match_share_points() {
+        let sample = "List of Share Points\nname:\tPublic\npath:\t/Users/a/Public\n\tname:\tShared\n\tpath:\t/Users/Shared\n";
+        let paths = parse_share_paths(sample);
+        assert_eq!(paths, vec!["/Users/a/Public", "/Users/Shared"]);
+        let m = matching_share_paths(&paths, "/Users/Shared/evil/payload.bin");
+        assert_eq!(m, vec!["/Users/Shared"]);
+        assert!(matching_share_paths(&paths, "/tmp/payload").is_empty());
+        assert_eq!(
+            matching_share_paths(&paths, "/Users/a/Public/sub/file.txt"),
+            vec!["/Users/a/Public"]
+        );
+    }
 }

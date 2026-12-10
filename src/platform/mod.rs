@@ -60,6 +60,16 @@ pub fn unblock_ip(ip: &str) -> Result<String, String> {
     imp::unblock_ip(ip)
 }
 
+/// 取消与路径关联的网络共享（macOS 移除共享点 / Windows 移除 SMB 共享）
+pub fn unshare_path(path: &str) -> Result<String, String> {
+    imp::unshare_path(path)
+}
+
+/// 在系统文件管理器中定位文件
+pub fn reveal_path(path: &str) -> Result<String, String> {
+    imp::reveal_path(path)
+}
+
 /// 监听持久化目录（macOS LaunchAgents / LaunchDaemons，Windows 无文件级持久化目录）
 pub fn persistence_watch_dirs() -> Vec<String> {
     imp::persistence_watch_dirs()

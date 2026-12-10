@@ -25,7 +25,7 @@
 
 ![RansomGuard 界面巡览](docs/images/demo-tour.gif)
 
-*界面巡览：总览 → 事件流向 → 告警中心 → 安全自检 → 防护设置 → 蜜罐诱饵 → 活动监视 → 实时大屏*
+*界面巡览：总览 → 事件流向 → 告警中心 → 安全自检 → 蜜罐诱饵 → 威胁情报 → 活动监视 → 网络连接 → 响应记录 → 防护设置 → 实时大屏*
 
 ### 实时大屏：红色预警 + 事件关联流水线 + 小守卫
 
@@ -51,9 +51,15 @@
 | --- | --- |
 | ![防护设置](docs/images/05-settings.png) | ![蜜罐诱饵](docs/images/06-canaries.png) |
 
-| 活动监视 | |
+| 活动监视 | 威胁情报 |
 | --- | --- |
-| ![活动监视](docs/images/07-activity.png) | 按进程查看 CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗与 GPU，支持表头排序、仅看异常、详情结束进程与导出 JSON |
+| ![活动监视](docs/images/07-activity.png) | ![威胁情报](docs/images/08-intel.png) |
+| 按进程查看 CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗与 GPU，支持排序、仅看异常、详情结束进程与导出 JSON | 查看多源情报状态与子源失败原因、搜索浏览 IOC、排查本机是否中招并输出线索报告 |
+
+| 网络连接 | 响应记录 |
+| --- | --- |
+| ![网络连接](docs/images/09-network.png) | ![响应记录](docs/images/10-response.png) |
+| 查看活跃 TCP 连接与关联进程，快捷封禁 / 解除出站 IP | 查看自动处置与手动操作日志、生效封禁决策与剩余 TTL |
 
 ## 核心能力
 
@@ -64,10 +70,10 @@
 | **命令行规则** | 41 条 Windows + 13 条 macOS 内置外置规则，覆盖卷影删除、备份破坏、日志清除、Defender / 防火墙篡改、PowerShell 编码与下载执行、SIP / Gatekeeper / Time Machine 篡改等，支持 MITRE ATT&CK 技术与 Sigma 风格 `tags` 标注 |
 | **蜜罐诱饵** | 每个监控目录部署 336 个诱饵（通用 36 个 + 中间件/ERP 主题 300 个，默认三目录约 1000+ 个）：覆盖数据库（MySQL / PostgreSQL / Oracle / SQL Server / MongoDB）、Redis、Kafka、ClickHouse、常用中间件（Elasticsearch / ZooKeeper / RabbitMQ / Nacos / etcd / MinIO / RocketMQ / Nginx）及金蝶（EAS / K3 / 云星空）、用友（U8 / NC / YonBIP）账套备份与配置文件，隐藏蜜罐盒内使用真实业务文件名；SHA-256 内容指纹校验 + Shannon 熵采样；「蜜罐访问与攻击溯源」按攻击者进程聚合画像（PID、命中次数、涉及分类、最近目标与命令行），自动映射攻击阶段与 ATT&CK 技术（数据破坏 T1486 / 凭据收集 T1552 / 诱饵探测 T1005），支持搜索/分类筛选时间线、导出溯源报告 JSON 及 `--canary-report [--json] [--top N]` 命令行分析；「蜜罐诱饵」页面支持分类筛选、分页、搜索、双击复制路径并一键重新部署 |
 | **行为场景引擎** | CrowdSec 风格 leaky bucket：全局 10 秒突发、目录级批量重命名 / 删除，distinct 去重 + blackhole 冷却，降低单文件反复写入误报 |
-| **事件流向关联** | 按同 PID（2 小时）、父子 / 同进程树（1 小时）、同源 IP（30 分钟）、文件事件（60 秒）自动成链，贝塞尔箭头 + 流动光点展示攻击路径 |
+| **事件流向关联** | 按同 PID（2 小时）、父子 / 同进程树（1 小时）、同源 IP（30 分钟）、文件事件（60 秒）自动成链，贝塞尔箭头 + 流动光点展示攻击路径；每条链路提供快捷操作：展开详情（全部节点 / PID / 路径）、定位进程（跳转活动监视并选中 PID）、结束进程、取消共享（移除匹配网络共享点 / 停止 SMB 文件共享服务）、打开位置（Finder / 资源管理器定位） |
 | **持久化监控** | Windows 7045 新服务事件、服务可疑路径、`schtasks /create`；macOS LaunchAgents / LaunchDaemons plist 扫描与目录变更监听 |
 | **安全自检 / 漏洞预警** | Wazuh SCA 风格外置策略：5 分钟缓存采集 OS 补丁、SMBv1、RDP、WinRM、防火墙、Defender、IIS、监听端口、IOC 残留，macOS 检查 SIP / FileVault / Gatekeeper |
-| **云端威胁情报** | 内置 MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io 五源订阅 + 自定义订阅，按间隔自动刷新；解析存储 IP / 域名 / URL / SHA-256，检测规则接入 IP（网络连接）与 SHA-256（进程可执行文件）匹配，命中生成严重告警并触发钉钉 / 企业微信通知；支持 VirusTotal / AbuseIPDB 在线信誉查询与 12 小时 TTL 缓存 |
+| **云端威胁情报** | 内置 MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io 五源订阅 + 自定义订阅，按间隔自动刷新；解析存储 IP / 域名 / URL / SHA-256，检测规则接入 IP（网络连接）与 SHA-256（进程可执行文件）匹配，命中生成严重告警并触发钉钉 / 企业微信通知；支持 VirusTotal / AbuseIPDB 在线信誉查询与 12 小时 TTL 缓存；「威胁情报」页面展示每个聚合源的逐子源成功 / 失败明细（ThreatFeeds.io 28 个免费源全部可查失败原因）、支持按类型与关键字搜索复制 IOC，并支持「排查本机是否中招」比对活跃连接、进程命令行、进程文件哈希、已有告警与蜜罐命中，输出结构化线索报告（CLI `--intel-check [--json]`） |
 | **macOS 代码签名策略** | Santa 风格规则（`binary` / `certificate` / `team_id` / `signing_id` / `cdhash` / `identifier`），支持白名单默认拒绝、通配符与规则级 `paths` / `exclude_paths` 路径作用域；优先级 `binary` > `certificate` > `team_id` > `signing_id` > `cdhash` > `identifier` |
 | **ESF 事件流与 AUTH 决策** | `--esf-feed` 接入外部已授权 ESF 客户端 JSONL 事件流（`exec` 含事件签名 / `mmap` / `close(modified)` / `mount` / `unmount` / `fork` / `exit` / `rename` / `write` / `unlink` / `auth_*`）；`--esf-response` 返回 `allow` / `deny` 文件操作与 `auth_exec` 执行拦截决策；fork/exit 维护进程链并在告警中展示，设置页展示 ESF 事件流统计 |
 | **SQLite 事件存储** | 可选开启（默认）：告警、确认状态与自动处置结果写入 `events.db`（WAL 模式），重启后恢复最近告警并延续编号，按保留天数（默认 30 天，可配 1–365）启动与手动清理过期事件，数据库异常自动回退内存并提示状态 |
@@ -88,11 +94,12 @@
 - **实时大屏**：隐藏侧栏自动全屏，展示事件吞吐、防护管线、风险仪表、关联流水线拓扑、风险与扰动热力格、实时事件；`Esc` 退出
 - **红色预警全屏锁定**：存在未处理严重告警且防护开启时自动进入 —— 警示射线、扫描线、滚动警示条、巨型暴走小守卫，确认后不再重复弹窗
 - **小守卫宠物**：按风险与告警切换安心 / 警戒 / 担心 / 狂暴表情；大屏顶栏点击触发 5 秒暴走彩蛋
-- **事件流向**：按关联规则自动成链，展示节点事件类型、级别、时间、进程或 IP 与关联关系
+- **事件流向**：按关联规则自动成链，展示节点事件类型、级别、时间、进程或 IP 与关联关系；链路卡片支持展开详情、定位进程、结束进程、取消共享与打开位置快捷处置，告警中心同样支持定位进程与共享目录告警的取消共享
 - **安全自检**：补丁滞后、暴露面、防护状态、远控工具、IOC 残留逐项评估与处置建议
 - **告警中心**：级别筛选、ATT&CK 标签、标记处理 / 结束进程 / 封禁 IP（危险操作二次确认）、导出 JSON
 - **活动监视**：按进程展示 PID / 进程 / CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗与 GPU / 风险判定，顶部概览卡片展示进程总数、CPU / 内存 / 磁盘写入最高进程；支持搜索、点击表头切换排序、仅看异常筛选、点击进程名展开详情（完整路径 / 命令行双击复制、结束进程二次确认）、导出活动 JSON，超过阈值的指标高亮
 - **防护设置**：防护开关、自动处置、取证与通知、多源威胁情报开关与每源状态、活动监视阈值、Webhook 模板预览、黑名单 / 监控目录 / 勒索后缀（标签自动换行、单条添加、弹窗批量编辑）
+- **威胁情报**：多源同步状态与子源失败原因明细、IOC 分类搜索浏览与点击复制、一键本地中招排查（连接 / 进程命令 / 进程哈希 / 告警 / 蜜罐）与线索报告
 - 进程 / 网络 / 运行信息路径支持**双击复制**；列表条目支持 hover 高亮与手型提示
 
 ## 架构总览
@@ -232,6 +239,7 @@ ransom-guard --verify-auth-code "RG1.xxx.xxx"
 | `--collect [目录]` | 只读离线取证包：`snapshot.json` / `alerts.json` / `summary.txt` / `manifest.json` |
 | `--hunt <关键字> [--json]` | 本地威胁狩猎：检索进程、连接、服务、事件、告警与自检 IOC |
 | `--sync-intel` | 同步威胁情报 IOC 订阅到 `intel.json` |
+| `--intel-check [--json]` | 本地中招排查：比对活跃连接、进程命令行、进程文件哈希、告警与蜜罐命中与本地威胁情报；打印摘要或完整报告 JSON |
 | `--scan-memory [--pid N] [--json]` | 扫描进程内存与 `forensics/` 转储文件 |
 | `--esf-feed <路径>` / `--esf-response <路径>` | 接入外部 ESF JSONL 事件流并写回 AUTH `allow` / `deny` 决策；`--esf-feed` 也读取环境变量 `RANSOM_GUARD_ESF_FEED`，`--esf-response` 缺省为 `-`（stdout），也可指定追加写入文件 |
 | `--mode panel --control <URL> [--token T] [--check]` | 集群远程控制台（只访问 Control HTTP/API），查看 Agent / 告警 / 策略漂移 / Hunt / 命令 / 审计 |

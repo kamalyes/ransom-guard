@@ -7,7 +7,9 @@ use ransom_guard::app::args::{arg_or_env, flag_value};
 use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
-use ransom_guard::core::{collect, detect, esf, hunt, intel, license, memscan, selfprotect, watch};
+use ransom_guard::core::{
+    collect, detect, esf, hunt, intel, intel_scan, license, memscan, selfprotect, watch,
+};
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
 
@@ -447,13 +449,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scan_pid = flag_value(&args, "--pid").and_then(|v| v.trim().parse::<u32>().ok());
     let activity_mode = args.iter().any(|a| a == "--activity");
     let canary_report = args.iter().any(|a| a == "--canary-report");
+    let intel_check = args.iter().any(|a| a == "--intel-check");
     let read_only_cli = cli_check
         || collect_mode
         || hunt_mode
         || sync_intel
         || scan_memory
         || activity_mode
-        || canary_report;
+        || canary_report
+        || intel_check;
 
     if watchdog {
         std::process::exit(run_watchdog());
@@ -589,6 +593,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => {
                 eprintln!("威胁情报同步失败: {e}");
                 std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    // --intel-check [--json]：比对本地连接 / 命令行 / 哈希 / 告警 / 蜜罐与威胁情报，输出中招排查报告
+    if intel_check {
+        let settings = read_only_settings(&shared);
+        let (procs, conns, canaries) = if demo {
+            let s = shared.lock().unwrap();
+            (s.procs.clone(), s.conns.clone(), s.canaries.clone())
+        } else {
+            let snap = match collect::collect_snapshot(&settings) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("采集失败: {e}");
+                    std::process::exit(1);
+                }
+            };
+            detect::evaluate(&shared, &snap);
+            let canaries = watch::canary::list_canaries(&settings.watch_dirs);
+            (snap.procs, snap.con, canaries)
+        };
+        let (intel_store, alerts) = {
+            let s = shared.lock().unwrap();
+            (s.intel.clone(), s.alerts.clone())
+        };
+        let report = intel_scan::analyze_local(&intel_store, &procs, &conns, &alerts, &canaries);
+        if args.iter().any(|a| a == "--json") {
+            match serde_json::to_string_pretty(&report) {
+                Ok(text) => println!("{text}"),
+                Err(e) => {
+                    eprintln!("输出排查报告失败: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!(
+                "intel-check: ioc_total={} conns={} procs={} hashes={} alerts={} canaries={} findings={}",
+                report.ioc_total,
+                report.checked_conns,
+                report.checked_procs,
+                report.hashed_files,
+                report.checked_alerts,
+                report.checked_canaries,
+                report.findings.len()
+            );
+            println!("verdict: {}", report.summary());
+            for n in &report.notes {
+                println!("note: {n}");
+            }
+            for f in &report.findings {
+                println!(
+                    "finding: [{}] {} {} | {} | {}",
+                    f.severity, f.kind, f.process, f.target, f.detail
+                );
             }
         }
         return Ok(());

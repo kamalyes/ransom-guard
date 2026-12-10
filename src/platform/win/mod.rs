@@ -18,7 +18,7 @@ pub use collect::collect_snapshot;
 pub use persist::persistence_watch_dirs;
 pub use posture::collect_posture;
 pub use process::{kill_process, process_alive, process_identity};
-pub use response::{block_ip, unblock_ip};
+pub use response::{block_ip, reveal_path, unblock_ip, unshare_path};
 
 /// 读取代码签名（仅 macOS 支持，Windows 返回 None）
 pub fn inspect_code_signature(_path: &str) -> Option<crate::model::CodeSignature> {

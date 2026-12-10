@@ -88,6 +88,10 @@ pub struct Shared {
     pub intel: crate::core::intel::IntelStore,
     /// 威胁情报状态摘要（供 UI 展示）
     pub intel_status: String,
+    /// 最近一次本地中招排查报告
+    pub intel_scan: Option<crate::core::intel_scan::LocalIntelReport>,
+    /// 本地中招排查是否进行中
+    pub intel_scan_running: bool,
     /// SQLite 事件存储（可选，演示/关闭/打开失败时为 None）
     pub store: Option<crate::core::store::EventStore>,
     /// SQLite 事件存储状态摘要（供 UI 展示）
@@ -174,6 +178,8 @@ impl Shared {
             next_decision_id: 0,
             intel,
             intel_status,
+            intel_scan: None,
+            intel_scan_running: false,
             store,
             sqlite_status,
             esf_stats: EsfStats::default(),
