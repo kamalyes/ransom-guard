@@ -10,7 +10,7 @@ pub mod theme;
 
 use self::theme::*;
 use crate::config::{audit_path, config_path, sanitize_settings, save_settings};
-use crate::core::audit::{export_activities, export_alerts};
+use crate::core::audit::{export_activities, export_alerts, export_canary_trace};
 use crate::core::intel;
 use crate::core::license;
 use crate::core::memscan;
@@ -2038,8 +2038,9 @@ impl RansomGuardApp {
         });
         ui.add_space(10.0);
 
-        // 工具栏：搜索、仅看异常、重新部署
+        // 工具栏：搜索、仅看异常、导出溯源报告、重新部署
         let mut redeploy = false;
+        let mut export_trace = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let resp = text_input(ui, &mut self.canary_search, "搜索文件名、目录或进程", 300.0);
@@ -2078,8 +2079,34 @@ impl RansomGuardApp {
                 {
                     redeploy = true;
                 }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("导出溯源报告").size(12.5).color(c_text()),
+                        )
+                        .fill(c_card2())
+                        .stroke(Stroke::new(1.0_f32, c_border()))
+                        .rounding(Rounding::same(8.0))
+                        .min_size(egui::vec2(0.0, 34.0)),
+                    )
+                    .on_hover_text("导出攻击溯源报告 JSON：攻击者画像、分类统计、ATT&CK 阶段与命中记录")
+                    .clicked()
+                {
+                    export_trace = true;
+                }
             });
         });
+        if export_trace {
+            let (msg, err) = match export_canary_trace(&d.canaries) {
+                Ok(p) => (
+                    format!("已导出蜜罐溯源报告 → {}", p.display()),
+                    false,
+                ),
+                Err(e) => (format!("导出蜜罐溯源报告失败：{e}"), true),
+            };
+            self.shared.lock().unwrap().log(msg.clone());
+            self.show_toast(msg, err);
+        }
         if redeploy {
             let dirs = self
                 .shared
@@ -2156,22 +2183,163 @@ impl RansomGuardApp {
             return;
         }
 
-        // 蜜罐访问与攻击溯源：按最近时间倒序展示被访问/篡改的诱饵与对应进程
-        let mut hits: Vec<&CanaryInfo> = d.canaries.iter().filter(|c| c.hit_count > 0).collect();
+        // 蜜罐访问与攻击溯源：攻击者画像 + 攻击阶段映射 + 命中时间线
+        let q = self.canary_search.trim().to_lowercase();
+        let trace_now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let report = crate::core::watch::canary::build_canary_trace(&d.canaries, &trace_now);
+        let mut hits: Vec<&CanaryInfo> = d
+            .canaries
+            .iter()
+            .filter(|c| c.hit_count > 0)
+            .filter(|c| self.canary_category == "全部" || c.category == self.canary_category)
+            .filter(|c| {
+                q.is_empty()
+                    || c.name.to_lowercase().contains(&q)
+                    || c.dir.to_lowercase().contains(&q)
+                    || c.path.to_lowercase().contains(&q)
+                    || c.category.to_lowercase().contains(&q)
+                    || c.last_process.to_lowercase().contains(&q)
+                    || c.last_process_detail.to_lowercase().contains(&q)
+            })
+            .collect();
         hits.sort_by(|a, b| b.last_time.cmp(&a.last_time));
-        let trace_title = if hits.is_empty() {
+        let trace_title = if report.hit_canaries == 0 {
             "蜜罐访问与攻击溯源".to_string()
         } else {
-            format!("蜜罐访问与攻击溯源 · {} 条记录", hits.len())
+            format!(
+                "蜜罐访问与攻击溯源 · {} 个命中诱饵 · {} 次访问",
+                report.hit_canaries, report.total_hits
+            )
         };
         card(ui, &trace_title, |ui| {
-            if hits.is_empty() {
+            if report.hit_canaries == 0 {
                 ui.label(
                     RichText::new(
                         "暂未发现诱饵被访问或篡改；接入 --esf-feed 事件流可精确记录攻击进程 PID 与命令行",
                     )
                     .size(12.5)
                     .color(c_muted()),
+                );
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(format!("活跃攻击进程 {}", report.attackers.len()))
+                        .size(11.5)
+                        .strong()
+                        .color(c_accent()),
+                );
+                ui.label(
+                    RichText::new(format!("命中诱饵 {}", report.hit_canaries))
+                        .size(11.5)
+                        .strong()
+                        .color(c_text()),
+                );
+                ui.label(
+                    RichText::new(format!("累计访问 {} 次", report.total_hits))
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+                for stat in report.categories.iter().filter(|s| s.hit > 0) {
+                    ui.label(
+                        RichText::new(format!("{} {} 个", stat.category, stat.hit))
+                            .size(10.5)
+                            .color(c_muted()),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("攻击者画像")
+                    .size(12.0)
+                    .strong()
+                    .color(c_accent()),
+            );
+            for att in report.attackers.iter().take(4) {
+                let phase_col = match att.phase.as_str() {
+                    "数据破坏 / 勒索" => c_red(),
+                    "凭据 / 数据收集" => c_yellow(),
+                    _ => c_accent(),
+                };
+                egui::Frame::none()
+                    .fill(c_card2())
+                    .rounding(Rounding::same(8.0))
+                    .stroke(Stroke::new(1.0_f32, c_border()))
+                    .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let proc_label = match att.pid {
+                                Some(pid) => format!("{} (PID {})", att.process, pid),
+                                None => att.process.clone(),
+                            };
+                            ui.label(
+                                RichText::new(proc_label)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(c_text()),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} {}", att.phase, att.attack))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(phase_col),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "命中 {} 次 · {} 个诱饵",
+                                    att.total_hits, att.hit_canaries
+                                ))
+                                .size(11.0)
+                                .color(c_muted()),
+                            );
+                            if !att.categories.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "涉及分类：{}",
+                                        att.categories.join(" / ")
+                                    ))
+                                    .size(11.0)
+                                    .color(c_muted()),
+                                );
+                            }
+                            let latest = if att.latest_time.len() >= 19 {
+                                &att.latest_time[5..]
+                            } else {
+                                att.latest_time.as_str()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "最近 {} · {} · {}",
+                                    latest, att.latest_action, att.latest_target
+                                ))
+                                .size(11.0)
+                                .color(c_muted()),
+                            );
+                        });
+                        if !att.detail.is_empty() {
+                            ui.label(
+                                RichText::new(clean_process_detail(&att.detail, 160))
+                                    .size(10.5)
+                                    .color(c_muted()),
+                            );
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("访问与攻击时间线")
+                    .size(12.0)
+                    .strong()
+                    .color(c_accent()),
+            );
+            if hits.is_empty() {
+                ui.label(
+                    RichText::new("当前搜索或分类筛选下暂无命中记录")
+                        .size(11.5)
+                        .color(c_muted()),
                 );
                 return;
             }
@@ -2189,11 +2357,25 @@ impl RansomGuardApp {
                         c.last_action.as_str()
                     };
                     let proc = c.attacker_label();
+                    let (phase_short, phase_col) = match c.attack_phase().1 {
+                        "T1486" => ("破坏 T1486", c_red()),
+                        "T1552" => ("收集 T1552", c_yellow()),
+                        "T1005" => ("探测 T1005", c_accent()),
+                        _ => ("", c_muted()),
+                    };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(RichText::new(c.short_time()).size(11.0).color(c_muted()));
                         ui.label(RichText::new(action).size(11.0).strong().color(col));
                         ui.label(RichText::new(&proc).size(11.5).strong().color(c_text()));
+                        if !phase_short.is_empty() {
+                            ui.label(
+                                RichText::new(phase_short)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(phase_col),
+                            );
+                        }
                         let cat_prefix = if c.category.is_empty() || c.category == "通用" {
                             String::new()
                         } else {
@@ -2219,16 +2401,18 @@ impl RansomGuardApp {
                 }
                 if hits.len() > 30 {
                     ui.label(
-                        RichText::new(format!("仅显示最近 30 / {} 条记录", hits.len()))
-                            .size(11.0)
-                            .color(c_muted()),
+                        RichText::new(format!(
+                            "仅显示最近 30 / {} 条匹配记录（全部命中 {} 条）",
+                            hits.len(),
+                            report.hit_canaries
+                        ))
+                        .size(11.0)
+                        .color(c_muted()),
                     );
                 }
             });
         });
         ui.add_space(8.0);
-
-        let q = self.canary_search.trim().to_lowercase();
         let filtered: Vec<&CanaryInfo> = d
             .canaries
             .iter()
@@ -6619,6 +6803,11 @@ fn canary_trace_tooltip(ui: &mut egui::Ui, c: &CanaryInfo, action: &str, proc: &
     });
     ui.add_space(4.0);
     tooltip_row(ui, "诱饵", &c.name, c_text());
+    if !c.category.is_empty() && c.category != "通用" {
+        tooltip_row(ui, "分类", &c.category, c_accent());
+    }
+    let (phase, attack) = c.attack_phase();
+    tooltip_row(ui, "阶段", &format!("{phase} · {attack}"), state_col);
     tooltip_row(ui, "路径", &c.path, c_muted());
     tooltip_row(ui, "操作", action, state_col);
     tooltip_row(ui, "状态", &c.state, state_col);

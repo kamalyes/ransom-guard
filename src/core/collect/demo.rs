@@ -308,7 +308,28 @@ pub fn demo_canaries(dirs: &[String]) -> Vec<CanaryInfo> {
                     "读取访问",
                     &now,
                 );
+            } else if di == 0 && spec.rel_path.ends_with("mysql/node-01/mysql_dump_01.sql") {
+                info.state = "访问触发".to_string();
+                info.record_hit(
+                    Some(8888),
+                    "powershell.exe",
+                    &demo_shadow_command(),
+                    "读取访问",
+                    &now,
+                );
             } else if di == 0 && spec.category == "金蝶" && spec.name == "金蝶EAS_账套备份_01.bak" {
+                info.state = "已被篡改".to_string();
+                info.record_hit(
+                    Some(31736),
+                    "Chrome-Helper.exe",
+                    &demo_chrome_command(),
+                    "写入修改",
+                    &now,
+                );
+            } else if di == 0
+                && spec.category == "用友"
+                && spec.name == "用友U8_账套备份_01.bak"
+            {
                 info.state = "已被篡改".to_string();
                 info.record_hit(
                     Some(31736),

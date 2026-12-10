@@ -5,13 +5,16 @@
 //! - 每个诱饵带 SHA-256 内容指纹，事件发生时校验是否被篡改或删除
 //! - 诱饵内容为低熵业务文本，被加密后会呈现高熵特征
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::constants::canary::{
-    canaries_per_dir, canary_target_size, CANARY_CATEGORY_GENERAL, CANARY_CONTENT, CANARY_PREFIX,
-    CANARY_SUBDIR, CANARY_SUBDIRS, NESTED_CANARY_EXTS, ROOT_CANARY_EXTS, THEMED_CANARY_COUNT,
+    canaries_per_dir, canary_target_size, CANARY_CATEGORIES, CANARY_CATEGORY_GENERAL,
+    CANARY_CONTENT, CANARY_PREFIX, CANARY_SUBDIR, CANARY_SUBDIRS, NESTED_CANARY_EXTS,
+    ROOT_CANARY_EXTS, THEMED_CANARY_COUNT,
 };
 use crate::core::util::file::{sha256_bytes, sha256_file};
 use crate::core::util::text::truncate;
@@ -567,9 +570,257 @@ pub fn list_canaries(dirs: &[String]) -> Vec<CanaryInfo> {
     out
 }
 
+/// 溯源报告中的攻击者画像（按进程名 + PID 聚合）
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CanaryAttacker {
+    pub process: String,
+    pub pid: Option<u32>,
+    pub hit_canaries: usize,
+    pub total_hits: u32,
+    pub categories: Vec<String>,
+    pub latest_time: String,
+    pub latest_action: String,
+    pub latest_target: String,
+    pub phase: String,
+    pub attack: String,
+    pub detail: String,
+}
+
+/// 溯源报告中的单条诱饵命中记录
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CanaryHitRecord {
+    pub path: String,
+    pub name: String,
+    pub category: String,
+    pub dir: String,
+    pub state: String,
+    pub action: String,
+    pub process: String,
+    pub pid: Option<u32>,
+    pub detail: String,
+    pub time: String,
+    pub hit_count: u32,
+    pub phase: String,
+    pub attack: String,
+}
+
+/// 分类统计
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CanaryCategoryStat {
+    pub category: String,
+    pub total: usize,
+    pub hit: usize,
+    pub abnormal: usize,
+}
+
+/// 蜜罐访问与攻击溯源报告
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CanaryTraceReport {
+    pub generated_at: String,
+    pub total_canaries: usize,
+    pub armed_canaries: usize,
+    pub abnormal_canaries: usize,
+    pub hit_canaries: usize,
+    pub total_hits: u32,
+    pub attackers: Vec<CanaryAttacker>,
+    pub categories: Vec<CanaryCategoryStat>,
+    pub hits: Vec<CanaryHitRecord>,
+}
+
+fn phase_rank(phase: &str) -> u8 {
+    match phase {
+        "数据破坏 / 勒索" => 3,
+        "凭据 / 数据收集" => 2,
+        "诱饵访问 / 探测" => 1,
+        _ => 0,
+    }
+}
+
+/// 聚合蜜罐命中记录，生成攻击者画像、分类统计与攻击阶段映射报告
+pub fn build_canary_trace(canaries: &[CanaryInfo], generated_at: &str) -> CanaryTraceReport {
+    let mut report = CanaryTraceReport {
+        generated_at: generated_at.to_string(),
+        total_canaries: canaries.len(),
+        ..Default::default()
+    };
+    for c in canaries {
+        if c.state == "已布防" {
+            report.armed_canaries += 1;
+        }
+        if c.is_alert() {
+            report.abnormal_canaries += 1;
+        }
+    }
+    let ordered: Vec<&str> = std::iter::once(CANARY_CATEGORY_GENERAL)
+        .chain(CANARY_CATEGORIES.iter().copied())
+        .collect();
+    for cat in &ordered {
+        let items: Vec<&CanaryInfo> = canaries.iter().filter(|c| c.category == *cat).collect();
+        if items.is_empty() {
+            continue;
+        }
+        report.categories.push(CanaryCategoryStat {
+            category: (*cat).to_string(),
+            total: items.len(),
+            hit: items.iter().filter(|c| c.hit_count > 0).count(),
+            abnormal: items.iter().filter(|c| c.is_alert()).count(),
+        });
+    }
+
+    let mut hits: Vec<CanaryHitRecord> = Vec::new();
+    let mut attackers_map: HashMap<(String, Option<u32>), CanaryAttacker> = HashMap::new();
+    for c in canaries.iter().filter(|c| c.hit_count > 0) {
+        report.hit_canaries += 1;
+        report.total_hits = report.total_hits.saturating_add(c.hit_count);
+        let action = if c.last_action.is_empty() {
+            c.state.clone()
+        } else {
+            c.last_action.clone()
+        };
+        let (phase, attack) = c.attack_phase();
+        let process = if c.last_process.is_empty() {
+            "未知进程".to_string()
+        } else {
+            c.last_process.clone()
+        };
+        hits.push(CanaryHitRecord {
+            path: c.path.clone(),
+            name: c.name.clone(),
+            category: c.category.clone(),
+            dir: c.dir.clone(),
+            state: c.state.clone(),
+            action: action.clone(),
+            process: process.clone(),
+            pid: c.last_pid,
+            detail: c.last_process_detail.clone(),
+            time: c.last_time.clone(),
+            hit_count: c.hit_count,
+            phase: phase.to_string(),
+            attack: attack.to_string(),
+        });
+        let key = (process.clone(), c.last_pid);
+        let attacker = attackers_map
+            .entry(key)
+            .or_insert_with(|| CanaryAttacker {
+                process,
+                pid: c.last_pid,
+                ..Default::default()
+            });
+        attacker.hit_canaries += 1;
+        attacker.total_hits = attacker.total_hits.saturating_add(c.hit_count);
+        if !c.category.is_empty() && !attacker.categories.contains(&c.category) {
+            attacker.categories.push(c.category.clone());
+        }
+        let newer = c.last_time > attacker.latest_time;
+        if newer || attacker.latest_action.is_empty() {
+            if newer {
+                attacker.latest_time = c.last_time.clone();
+            }
+            attacker.latest_action = action;
+            attacker.latest_target = c.name.clone();
+            attacker.detail = c.last_process_detail.clone();
+        }
+        if phase_rank(phase) > phase_rank(&attacker.phase)
+            || (phase_rank(phase) == phase_rank(&attacker.phase) && newer)
+        {
+            attacker.phase = phase.to_string();
+            attacker.attack = attack.to_string();
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.time
+            .cmp(&a.time)
+            .then_with(|| b.hit_count.cmp(&a.hit_count))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut attackers: Vec<CanaryAttacker> = attackers_map.into_values().collect();
+    attackers.sort_by(|a, b| {
+        b.total_hits
+            .cmp(&a.total_hits)
+            .then_with(|| b.latest_time.cmp(&a.latest_time))
+            .then_with(|| a.process.cmp(&b.process))
+    });
+    report.attackers = attackers;
+    report.hits = hits;
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_report_groups_attackers_categories_and_phases() {
+        let mut redis = CanaryInfo {
+            path: "/tmp/d/.ransomguard_canary_box/middleware/redis/node-01/dump.rdb".into(),
+            dir: "/tmp/d".into(),
+            name: "dump.rdb".into(),
+            category: "Redis".into(),
+            ext: "rdb".into(),
+            state: "访问触发".into(),
+            hit_count: 3,
+            last_process: "powershell.exe".into(),
+            last_pid: Some(8888),
+            last_action: "读取访问".into(),
+            last_time: "2026-12-19 12:00:00".into(),
+            last_process_detail: "powershell -enc abc".into(),
+            ..Default::default()
+        };
+        redis.record_hit(
+            Some(8888),
+            "powershell.exe",
+            "powershell -enc abc",
+            "读取访问",
+            "2026-12-19 12:00:00",
+        );
+        let kingdee = CanaryInfo {
+            path: "/tmp/d/.ransomguard_canary_box/erp/kingdee/eas/金蝶EAS_账套备份_01.bak".into(),
+            dir: "/tmp/d".into(),
+            name: "金蝶EAS_账套备份_01.bak".into(),
+            category: "金蝶".into(),
+            ext: "bak".into(),
+            state: "已被篡改".into(),
+            hit_count: 1,
+            last_process: "Chrome-Helper.exe".into(),
+            last_pid: Some(31736),
+            last_action: "写入修改".into(),
+            last_time: "2026-12-19 12:05:00".into(),
+            last_process_detail: "Chrome-Helper.exe --write".into(),
+            ..Default::default()
+        };
+        let armed = CanaryInfo {
+            path: "/tmp/d/.ransomguard_canary_ab12cd34_01.docx".into(),
+            dir: "/tmp/d".into(),
+            name: ".ransomguard_canary_ab12cd34_01.docx".into(),
+            category: "通用".into(),
+            state: "已布防".into(),
+            ..Default::default()
+        };
+        let report = build_canary_trace(&[redis, kingdee, armed], "2026-12-19 12:10:00");
+        assert_eq!(report.total_canaries, 3);
+        assert_eq!(report.armed_canaries, 1);
+        assert_eq!(report.abnormal_canaries, 2);
+        assert_eq!(report.hit_canaries, 2);
+        assert_eq!(report.total_hits, 5);
+        assert_eq!(report.attackers.len(), 2);
+        let top = &report.attackers[0];
+        assert_eq!(top.process, "powershell.exe");
+        assert_eq!(top.pid, Some(8888));
+        assert_eq!(top.total_hits, 4);
+        assert!(top.categories.contains(&"Redis".to_string()));
+        assert_eq!(top.phase, "凭据 / 数据收集");
+        assert_eq!(top.attack, "T1552");
+        let hit = report
+            .hits
+            .iter()
+            .find(|h| h.category == "金蝶")
+            .unwrap();
+        assert_eq!(hit.attack, "T1486");
+        assert!(report
+            .categories
+            .iter()
+            .any(|c| c.category == "Redis" && c.total == 1 && c.hit == 1));
+    }
 
     #[test]
     fn canary_paths_are_recognized() {

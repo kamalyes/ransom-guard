@@ -1,7 +1,7 @@
 # Ransom Guard 概览
 
 - 代码基线：当前工作树，`Cargo.toml` 版本 `0.2.0`，Rust edition 2021；Windows / macOS 双平台，GUI 使用 `eframe 0.27` + `egui 0.27`
-- 范围：进程、命令行、服务/7045 事件、TCP 连接、文件系统与诱饵文件六类采集；检测规则（含 ATT&CK 标签）、macOS 代码签名策略（Santa 风格）与自动处置（Decision TTL 封禁）；严重告警自动取证（内存转储 / 调用栈）与钉钉 / 企业微信通知；事件关联流水线（同 PID / 父子进程树 / 同 IP / 文件事件聚合为攻击链）；ESF 外部 JSONL 事件流（`--esf-feed`）与 AUTH 文件操作拦截决策（`--esf-response`）；云端威胁情报（IOC 订阅 + VirusTotal / AbuseIPDB 在线查询）；进程内存与取证转储扫描（`--scan-memory`）；egui 深色石板风界面（实时大屏 / 红色预警全屏锁定 / 小守卫宠物）与图形化安装向导，侧栏「蜜罐诱饵」页面可查看 336 个/目录诱饵（含数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友主题诱饵）的分类、分页、状态与重新部署；CLI（`--demo` / `--check` / `--verify-audit` / `--sync-intel` / `--scan-memory` / `--daemon` / `--watchdog`）；P8b 分布式集群（Master PostgreSQL 持久化 / Control 多副本 / Agent outbox / 策略回滚与漂移 / Hunt / 远程命令审批与审计 / 远程面板）；P8c 集群安全与留存（内部 gRPC mTLS、证书 CN 绑定 Agent 与吊销列表/热加载、Control HTTPS、RBAC 查看/操作/审批/管理分离、OIDC JWT/JWKS、保留策略与审计锚点）
+- 范围：进程、命令行、服务/7045 事件、TCP 连接、文件系统与诱饵文件六类采集；检测规则（含 ATT&CK 标签）、macOS 代码签名策略（Santa 风格）与自动处置（Decision TTL 封禁）；严重告警自动取证（内存转储 / 调用栈）与钉钉 / 企业微信通知；事件关联流水线（同 PID / 父子进程树 / 同 IP / 文件事件聚合为攻击链）；ESF 外部 JSONL 事件流（`--esf-feed`）与 AUTH 文件操作拦截决策（`--esf-response`）；云端威胁情报（IOC 订阅 + VirusTotal / AbuseIPDB 在线查询）；进程内存与取证转储扫描（`--scan-memory`）；egui 深色石板风界面（实时大屏 / 红色预警全屏锁定 / 小守卫宠物）与图形化安装向导，侧栏「蜜罐诱饵」页面可查看 336 个/目录诱饵（含数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友主题诱饵）的分类、分页、状态与重新部署，「蜜罐访问与攻击溯源」提供攻击者画像、ATT&CK 阶段映射与报告导出；CLI（`--demo` / `--check` / `--verify-audit` / `--canary-report` / `--sync-intel` / `--scan-memory` / `--daemon` / `--watchdog`）；P8b 分布式集群（Master PostgreSQL 持久化 / Control 多副本 / Agent outbox / 策略回滚与漂移 / Hunt / 远程命令审批与审计 / 远程面板）；P8c 集群安全与留存（内部 gRPC mTLS、证书 CN 绑定 Agent 与吊销列表/热加载、Control HTTPS、RBAC 查看/操作/审批/管理分离、OIDC JWT/JWKS、保留策略与审计锚点）
 - 只写现在的实现；macOS 原生 ESF 架构见 [macOS EDR 架构方案](architecture/macos-edr.md)，分布式目标见 [分布式架构设计](architecture/distributed.md)
 - 路径缩写（只在表格里用）：
 
@@ -48,6 +48,7 @@
 | 离线取证包 | `--collect <目录>` | 只读采集并检测一次，写入 `snapshot.json`、`alerts.json`、`summary.txt`、`manifest.json`（含每个文件字节数与 SHA-256）；未指定目录时写入 `<数据目录>/collect-<时间戳>` |
 | 本地狩猎 | `--hunt <关键字> [--json]` | 只读采集并检测一次，在进程（PID/名称/路径/命令行）、连接、服务、事件、告警（含 ATT&CK/自动处置）与自检 IOC 中大小写不敏感检索，标注命中字段；`--json` 输出结构化报告 |
 | 外部 ESF 事件流 | `--esf-feed <路径>` 或 `RANSOM_GUARD_ESF_FEED`；`--esf-response <路径\|->` | 非演示、非只读模式下后台消费外部已授权 ESF 采集端输出的 JSONL 事件（文件、FIFO 或 `-` 表示 stdin）；`exec` 执行签名策略与命令行规则检测（支持事件自带签名字段），`mmap` 检测可执行内存映射，`rename` / `write` / `unlink` 执行诱饵哈希、勒索后缀与熵值检测；`auth_*`（含 `auth_exec`）事件返回 allow / deny 决策（默认写 stdout，可用 `--esf-response` 指定追加写入文件）；未指定时记录 entitlement 检测状态 |
+| 蜜罐溯源报告 | `--canary-report [--json] [--top N]` | 只读聚合蜜罐命中记录：按进程名 + PID 生成攻击者画像（命中次数、涉及分类、最近目标与命令详情）、分类统计、攻击阶段与 ATT&CK 映射（T1486 数据破坏 / T1552 凭据收集 / T1005 诱饵探测）及命中时间线；`--json` 输出完整结构化报告，供告警联动或外部 SIEM 消费 |
 | 威胁情报同步 | `--sync-intel` | 按配置同步内置源（MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io）与自定义 `intel_feed_url`，解析 IP / 域名 / URL / SHA-256 并持久化到 `intel.json` 后退出，逐源状态写入 `intel.json` 与响应记录；全部失败退出码 1 |
 | 内存扫描 | `--scan-memory [--pid N] [--json]` | 扫描指定 PID（未指定时扫描快照前 64 个可访问进程与自身进程）及 `forensics/` 下的转储文件，匹配黑名单/情报 IP 与勒索标记字符串；`--json` 输出结构化报告 |
 | 看门狗 | `--watchdog` | 拉起自身（去掉 `--watchdog` 参数）；主进程退出码非 0 时写审计日志并 3 秒后重启，退出码 0 时看门狗退出；安装后由计划任务 / launchd 兜底拉起 |
@@ -60,7 +61,7 @@
 
 | 模块 | 做什么 |
 |---|---|
-| `main` | 参数解析与模式分发（`standalone` / `panel`）、单实例锁（`create_new` 锁文件 + 存活探测，陈旧锁自动清理）、后台采集循环、启动文件监控与 ESF 事件流（`--esf-feed` / `--esf-response`）、启动异步威胁情报同步并按配置间隔后台自动刷新、`--sync-intel` / `--scan-memory` 只读命令行模式、`ui::run` |
+| `main` | 参数解析与模式分发（`standalone` / `panel`）、单实例锁（`create_new` 锁文件 + 存活探测，陈旧锁自动清理）、后台采集循环、启动文件监控与 ESF 事件流（`--esf-feed` / `--esf-response`）、启动异步威胁情报同步并按配置间隔后台自动刷新、`--sync-intel` / `--scan-memory` / `--canary-report` 只读命令行模式、`ui::run` |
 | `lib.rs` | 共享库入口：导出 `core` / `model` / `config` / `constants` / `platform` / `protocol` / `ui` 与 `agent` / `master` / `controlapi` / `app`，供各 bin 复用 |
 | `app/` | `args.rs`：`--flag value` 读取、布尔开关、参数/环境变量/默认值优先级 |
 | `agent/` | Agent 出站守护：`mod.rs` 长连接、重连退避与 outbox 冲刷；`outbox.rs` SQLite 告警/本地审计哈希链/命令结果队列与确认清理；`policy_sync.rs` 策略哈希与 YAML 校验、原子落盘与版本记录；`hunt.rs` 本地限时检索与分块回传；`commands.rs` 命令 TTL/nonce 校验与本地护栏执行 |
@@ -120,7 +121,8 @@
 
 - 监控目录取 `settings.watch_dirs`（Windows 默认 `C:\`、`D:\`；macOS 默认 `~/Documents`、`~/Desktop`、`~/Downloads`）；macOS 额外监听 `platform::persistence_watch_dirs()` 返回的 LaunchAgents / LaunchDaemons（非递归）
 - 启动时按目录 token（目录路径 SHA-256 前 8 位）在各监控目录创建 336 个诱饵（默认 Documents / Desktop / Downloads 三目录约 1000+ 个）：通用 36 个（根部 12 个 `.ransomguard_canary_<token>_01..12.{docx,xlsx,pdf,txt,csv,sql,bak,jpg,pptx,png,zip,key}` + 3 个隐藏子目录 `.ransomguard_canary_box/`、`.ransomguard_canary_vault/`、`.ransomguard_canary_backup/` 各 8 个 `{zip,pdf,sql,jpg,docx,xlsx,bak,key}`），以及 `.ransomguard_canary_box/` 内的 300 个中间件 / ERP 主题诱饵：数据库 60（MySQL / PostgreSQL / Oracle / SQL Server / MongoDB 配置与转储）、Redis 40（dump.rdb / appendonly.aof / redis.conf / nodes.conf / users.acl）、Kafka 40（server.properties / JAAS / 分区日志 / ZooKeeper）、ClickHouse 40（config.xml / users.xml / 备份 SQL / system 表导出）、常用中间件 30（Elasticsearch / ZooKeeper / RabbitMQ / Nacos / etcd / MinIO / RocketMQ / Nginx）、金蝶 45（EAS / K3 / 云星空账套备份、凭证、许可）、用友 45（U8 / NC / YonBIP 账套备份、凭证、许可）；主题诱饵使用真实业务文件名与按分类生成的伪配置文件头，内容仍由目录 token 与相对路径确定性生成并携带唯一 token 标记，按扩展名生成 256B–8KB 不同大小；`is_canary_path` 同时识别前缀诱饵与隐藏蜜罐盒内任意深度主题诱饵；`Shared.canary_count` 与 `Shared.canaries` 记录数量、分类及每个诱饵状态
-- 界面查看：侧栏「监控中心 → 蜜罐诱饵」页面展示诱饵总数 / 已布防 / 异常 / 单目录布防统计，支持按「全部 / 通用 / 数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友」分类筛选与每页 120 个分页，按监控目录分组以卡片列出诱饵（文件名、分类、大小、状态、最近攻击进程），上方提供「蜜罐访问与攻击溯源」记录列表（时间、操作、进程名与 PID、进程命令行、诱饵分类/名称与命中次数）；支持搜索文件名 / 目录 / 分类 / 进程、仅看异常、双击复制完整路径与「重新部署诱饵」（覆盖恢复全部诱饵内容并回到已布防）
+- 界面查看：侧栏「监控中心 → 蜜罐诱饵」页面展示诱饵总数 / 已布防 / 异常 / 单目录布防统计，支持按「全部 / 通用 / 数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友」分类筛选与每页 120 个分页，按监控目录分组以卡片列出诱饵（文件名、分类、大小、状态、最近攻击进程）；上方「蜜罐访问与攻击溯源」卡片展示活跃攻击进程 / 命中诱饵 / 累计访问与分类命中统计、攻击者画像（按进程名 + PID 聚合，含命中次数、涉及分类、最近目标 / 操作 / 时间与命令行摘要）与访问时间线（时间、操作、进程、ATT&CK 阶段标签、诱饵分类与名称）；时间线随搜索与分类筛选联动；支持导出溯源报告 JSON、搜索文件名 / 目录 / 分类 / 进程、仅看异常、双击复制完整路径与「重新部署诱饵」（覆盖恢复全部诱饵内容并回到已布防）
+- 攻击溯源报告：`build_canary_trace` 聚合生成 `CanaryTraceReport`（生成时间、诱饵总数 / 已布防 / 异常 / 命中诱饵数、累计命中次数、按命中次数排序的攻击者画像、分类统计、按最近时间倒序的命中记录）；`attack_phase()` 按状态 / 操作与诱饵主题映射攻击阶段与 ATT&CK 技术（篡改 / 删除 / 拦截或写入改名操作 → 数据破坏 / 勒索 T1486；中间件 / 数据库 / ERP 主题诱饵的读取访问 → 凭据 / 数据收集 T1552；通用诱饵访问 → 诱饵访问 / 探测 T1005）；界面「导出溯源报告」写入数据目录 `canary-trace-<时间戳>.json` 并写审计日志，`--canary-report [--json] [--top N]` 可在无界面环境输出摘要或完整 JSON
 - 进程归因：ESF 事件流与 AUTH 拦截携带 PID，通过 `platform::process_identity` 解析进程名与可执行路径并关联快照中的命令行，精确记录访问 / 写入 / 改名 / 删除 / 已拦截操作；普通文件系统事件无 PID 时按命令行引用匹配或唯一已知危险进程尽力归因，并在详情中标注需接入 `--esf-feed` 以精确归因；大屏「蜜罐诱饵」节点与防护管线「蜜罐诱饵」行、安全自检行支持点击跳转到对应菜单
 - 事件过滤：忽略 `Access` 与 `Modify(Metadata)`；路径以本程序数据目录开头的忽略，避免自身写审计/配置触发误报
 - 行为场景（CrowdSec leaky bucket）：`file-burst` 全局 10 秒容量 = `burst_threshold`、blackhole 60 秒；`dir-rename-burst` 与 `dir-delete-burst` 按父目录分组、容量 = `max(threshold/2, 5)`、blackhole 300 秒；同一窗口内同一路径仅计一次，溢出产生严重告警并附 ATT&CK 标签（T1486 / T1485）

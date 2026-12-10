@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::{config_dir, write_atomic};
-use crate::constants::storage::{ACTIVITIES_EXPORT_PREFIX, ALERTS_EXPORT_PREFIX};
-use crate::model::{Alert, ProcActivity};
+use crate::constants::storage::{
+    ACTIVITIES_EXPORT_PREFIX, ALERTS_EXPORT_PREFIX, CANARY_TRACE_EXPORT_PREFIX,
+};
+use crate::core::watch::canary::build_canary_trace;
+use crate::model::{Alert, CanaryInfo, ProcActivity};
 
 /// 导出告警为 JSON 文件（写入程序数据目录）
 pub fn export_alerts(alerts: &[Alert]) -> Result<PathBuf, String> {
@@ -33,6 +36,28 @@ pub fn export_activities(activities: &[ProcActivity]) -> Result<PathBuf, String>
 
 fn activities_to_json(activities: &[ProcActivity]) -> Result<String, String> {
     serde_json::to_string_pretty(activities).map_err(|e| format!("序列化活动指标失败: {e}"))
+}
+
+/// 序列化蜜罐攻击溯源报告（供界面导出与 CLI --canary-report 共用）
+pub fn canary_trace_to_json(
+    canaries: &[CanaryInfo],
+    generated_at: &str,
+) -> Result<String, String> {
+    let report = build_canary_trace(canaries, generated_at);
+    serde_json::to_string_pretty(&report).map_err(|e| format!("序列化蜜罐溯源报告失败: {e}"))
+}
+
+/// 导出蜜罐攻击溯源报告为 JSON 文件（写入程序数据目录）
+pub fn export_canary_trace(canaries: &[CanaryInfo]) -> Result<PathBuf, String> {
+    let now = chrono::Local::now();
+    let text = canary_trace_to_json(canaries, &now.format("%Y-%m-%d %H:%M:%S").to_string())?;
+    let path = config_dir().join(format!(
+        "{}{}.json",
+        CANARY_TRACE_EXPORT_PREFIX,
+        now.format("%Y%m%d-%H%M%S")
+    ));
+    write_atomic(&path, text.as_bytes())?;
+    Ok(path)
 }
 
 fn alerts_to_json(alerts: &[Alert]) -> Result<String, String> {
@@ -83,6 +108,29 @@ mod tests {
         assert!(text.contains("\"ip\": \"1.2.3.4\""));
         assert!(text.contains("\"attack\""));
         assert!(text.contains("T1486"));
+    }
+
+    #[test]
+    fn canary_trace_json_contains_attackers_and_phases() {
+        let canaries = vec![CanaryInfo {
+            path: "/tmp/d/.ransomguard_canary_box/middleware/redis/node-01/dump.rdb".into(),
+            dir: "/tmp/d".into(),
+            name: "dump.rdb".into(),
+            category: "Redis".into(),
+            state: "访问触发".into(),
+            hit_count: 1,
+            last_process: "powershell.exe".into(),
+            last_pid: Some(8888),
+            last_action: "读取访问".into(),
+            last_time: "2026-12-19 12:00:00".into(),
+            ..Default::default()
+        }];
+        let text = canary_trace_to_json(&canaries, "2026-12-19 12:10:00").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["hit_canaries"], 1);
+        assert_eq!(v["attackers"][0]["process"], "powershell.exe");
+        assert_eq!(v["hits"][0]["attack"], "T1552");
+        assert_eq!(v["hits"][0]["category"], "Redis");
     }
 
     #[test]

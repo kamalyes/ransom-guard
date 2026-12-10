@@ -83,6 +83,40 @@ impl CanaryInfo {
             t.to_string()
         }
     }
+
+    /// 攻击阶段与 ATT&CK 技术映射（用于溯源展示与报告导出）
+    pub fn attack_phase(&self) -> (&'static str, &'static str) {
+        let act = self.last_action.as_str();
+        if self.state == "已被删除"
+            || self.state == "已被篡改"
+            || self.state == "攻击已拦截"
+            || act.contains("写入")
+            || act.contains("改名")
+            || act.contains("删除")
+            || act.contains("拦截")
+        {
+            ("数据破坏 / 勒索", "T1486")
+        } else if matches!(
+            self.category.as_str(),
+            "数据库" | "Redis" | "Kafka" | "ClickHouse" | "中间件" | "金蝶" | "用友"
+        ) {
+            ("凭据 / 数据收集", "T1552")
+        } else if self.hit_count > 0 {
+            ("诱饵访问 / 探测", "T1005")
+        } else {
+            ("未触发", "")
+        }
+    }
+
+    /// 溯源风险级别：3 破坏类 / 2 数据收集类 / 1 探测类 / 0 未触发
+    pub fn trace_risk(&self) -> u8 {
+        match self.attack_phase().1 {
+            "T1486" => 3,
+            "T1552" => 2,
+            "T1005" => 1,
+            _ => 0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +148,27 @@ mod tests {
         c.record_hit(None, "", "", "读取访问", "2026-12-19 10:01:00");
         assert_eq!(c.last_process, "未知进程");
         assert_eq!(c.hit_count, 2);
+    }
+
+    #[test]
+    fn attack_phase_maps_action_and_category() {
+        let mut c = CanaryInfo::default();
+        assert_eq!(c.attack_phase().0, "未触发");
+        assert_eq!(c.trace_risk(), 0);
+        c.category = "Redis".into();
+        c.state = "访问触发".into();
+        c.hit_count = 1;
+        c.last_action = "读取访问".into();
+        assert_eq!(c.attack_phase(), ("凭据 / 数据收集", "T1552"));
+        assert_eq!(c.trace_risk(), 2);
+        c.state = "已被删除".into();
+        c.last_action = "删除".into();
+        assert_eq!(c.attack_phase(), ("数据破坏 / 勒索", "T1486"));
+        assert_eq!(c.trace_risk(), 3);
+        let mut generic = CanaryInfo::default();
+        generic.category = "通用".into();
+        generic.state = "访问触发".into();
+        generic.hit_count = 1;
+        assert_eq!(generic.attack_phase(), ("诱饵访问 / 探测", "T1005"));
     }
 }
