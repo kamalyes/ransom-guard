@@ -8,7 +8,7 @@ use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
-    collect, detect, esf, hunt, intel, intel_scan, license, memscan, selfprotect, watch,
+    collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, selfprotect, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -450,6 +450,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let activity_mode = args.iter().any(|a| a == "--activity");
     let canary_report = args.iter().any(|a| a == "--canary-report");
     let intel_check = args.iter().any(|a| a == "--intel-check");
+    let patch_scan = args.iter().any(|a| a == "--patch-scan");
+    let patch_install = args.iter().any(|a| a == "--patch-install");
     let read_only_cli = cli_check
         || collect_mode
         || hunt_mode
@@ -457,7 +459,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || scan_memory
         || activity_mode
         || canary_report
-        || intel_check;
+        || intel_check
+        || patch_scan
+        || patch_install;
 
     if watchdog {
         std::process::exit(run_watchdog());
@@ -649,6 +653,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "finding: [{}] {} {} | {} | {}",
                     f.severity, f.kind, f.process, f.target, f.detail
                 );
+            }
+        }
+        return Ok(());
+    }
+
+    // --patch-scan / --patch-install [--json]：扫描或安装系统更新后退出
+    if patch_scan || patch_install {
+        if demo {
+            println!("patch: 演示模式不执行真实系统更新扫描 / 安装");
+            return Ok(());
+        }
+        if patch_scan {
+            match platform::scan_patches() {
+                Ok(scan) => {
+                    if args.iter().any(|a| a == "--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&scan).unwrap_or_default()
+                        );
+                    } else {
+                        println!("patch-scan: total={} summary={}", scan.total, scan.summary);
+                        for u in &scan.updates {
+                            println!("update: {u}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("扫描系统更新失败: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match platform::install_patches() {
+                Ok(inst) => {
+                    if args.iter().any(|a| a == "--json") {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&inst).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "patch-install: installed={} reboot_required={} summary={}",
+                            inst.installed, inst.reboot_required, inst.summary
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("安装系统更新失败: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         return Ok(());
@@ -888,6 +942,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         s.collect_error.clear();
                     }
                     detect::evaluate(&s2, &snap);
+                    // 自动打补丁：开启配置后按周期在后台安装系统更新
+                    patch::maybe_auto_patch(&s2);
                 }
                 Err(e) => {
                     let mut s = s2.lock().unwrap();

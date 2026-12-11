@@ -1,7 +1,7 @@
 # Ransom Guard 概览
 
 - 代码基线：当前工作树，`Cargo.toml` 版本 `0.2.0`，Rust edition 2021；Windows / macOS 双平台，GUI 使用 `eframe 0.27` + `egui 0.27`
-- 范围：进程、命令行、服务/7045 事件、TCP 连接、文件系统与诱饵文件六类采集；检测规则（含 ATT&CK 标签）、macOS 代码签名策略（Santa 风格）与自动处置（Decision TTL 封禁）；严重告警自动取证（内存转储 / 调用栈）与钉钉 / 企业微信通知；事件关联流水线（同 PID / 父子进程树 / 同 IP / 文件事件聚合为攻击链）；ESF 外部 JSONL 事件流（`--esf-feed`）与 AUTH 文件操作拦截决策（`--esf-response`）；云端威胁情报（IOC 订阅 + VirusTotal / AbuseIPDB 在线查询）；进程内存与取证转储扫描（`--scan-memory`）；egui 深色石板风界面（实时大屏 / 红色预警全屏锁定 / 小守卫宠物）与图形化安装向导，侧栏「蜜罐诱饵」页面可查看 336 个/目录诱饵（含数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友主题诱饵）的分类、分页、状态与重新部署，「蜜罐访问与攻击溯源」提供攻击者画像、ATT&CK 阶段映射与报告导出；侧栏「威胁情报」页面展示逐源与子源同步明细、IOC 搜索浏览及本地中招排查报告；CLI（`--demo` / `--check` / `--verify-audit` / `--canary-report` / `--sync-intel` / `--intel-check` / `--scan-memory` / `--daemon` / `--watchdog`）；P8b 分布式集群（Master PostgreSQL 持久化 / Control 多副本 / Agent outbox / 策略回滚与漂移 / Hunt / 远程命令审批与审计 / 远程面板）；P8c 集群安全与留存（内部 gRPC mTLS、证书 CN 绑定 Agent 与吊销列表/热加载、Control HTTPS、RBAC 查看/操作/审批/管理分离、OIDC JWT/JWKS、保留策略与审计锚点）
+- 范围：进程、命令行、服务/7045 事件、TCP 连接、文件系统与诱饵文件六类采集；检测规则（含 ATT&CK 标签）、macOS 代码签名策略（Santa 风格）与自动处置（Decision TTL 封禁）；严重告警自动取证（内存转储 / 调用栈）与钉钉 / 企业微信通知；事件关联流水线（同 PID / 父子进程树 / 同 IP / 文件事件聚合为攻击链）；ESF 外部 JSONL 事件流（`--esf-feed`）与 AUTH 文件操作拦截决策（`--esf-response`）；云端威胁情报（IOC 订阅 + VirusTotal / AbuseIPDB 在线查询）；进程内存与取证转储扫描（`--scan-memory`）；系统补丁扫描 / 安装与自动打补丁（`--patch-scan` / `--patch-install` / 安全自检页 / 自动调度）；egui 深色石板风界面（实时大屏 / 红色预警全屏锁定 / 小守卫宠物）与图形化安装向导，侧栏「蜜罐诱饵」页面可查看 336 个/目录诱饵（含数据库 / Redis / Kafka / ClickHouse / 中间件 / 金蝶 / 用友主题诱饵）的分类、分页、状态与重新部署，「蜜罐访问与攻击溯源」提供攻击者画像、ATT&CK 阶段映射与报告导出；侧栏「威胁情报」页面展示逐源与子源同步明细、IOC 搜索浏览及本地中招排查报告；CLI（`--demo` / `--check` / `--verify-audit` / `--canary-report` / `--sync-intel` / `--intel-check` / `--patch-scan` / `--patch-install` / `--scan-memory` / `--daemon` / `--watchdog`）；P8b 分布式集群（Master PostgreSQL 持久化 / Control 多副本 / Agent outbox / 策略回滚与漂移 / Hunt / 远程命令审批与审计 / 远程面板）；P8c 集群安全与留存（内部 gRPC mTLS、证书 CN 绑定 Agent 与吊销列表/热加载、Control HTTPS、RBAC 查看/操作/审批/管理分离、OIDC JWT/JWKS、保留策略与审计锚点）
 - 只写现在的实现；macOS 原生 ESF 架构见 [macOS EDR 架构方案](architecture/macos-edr.md)，分布式目标见 [分布式架构设计](architecture/distributed.md)
 - 路径缩写（只在表格里用）：
 
@@ -51,6 +51,8 @@
 | 蜜罐溯源报告 | `--canary-report [--json] [--top N]` | 只读聚合蜜罐命中记录：按进程名 + PID 生成攻击者画像（命中次数、涉及分类、最近目标与命令详情）、分类统计、攻击阶段与 ATT&CK 映射（T1486 数据破坏 / T1552 凭据收集 / T1005 诱饵探测）及命中时间线；`--json` 输出完整结构化报告，供告警联动或外部 SIEM 消费 |
 | 威胁情报同步 | `--sync-intel` | 按配置同步内置源（MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io）与自定义 `intel_feed_url`，解析 IP / 域名 / URL / SHA-256 并持久化到 `intel.json` 后退出，逐源状态与 ThreatFeeds.io 逐子源成功 / 失败原因写入 `intel.json` 与响应记录；全部失败退出码 1 |
 | 本地中招排查 | `--intel-check [--json]` | 采集当前快照并执行检测后，将活跃连接远端 IP、进程命令行文本、可执行文件 SHA-256、已有告警与蜜罐命中与 `intel.json` IOC 比对，输出「未发现本地中招迹象 / 发现 N 项线索」摘要或完整 JSON 报告（线索含来源、目标、进程、ATT&CK 标签与详情） |
+| 补丁扫描 | `--patch-scan [--json]` | 调用平台更新接口扫描可用系统更新（macOS `softwareupdate --list` / Windows Update COM），输出总数、标题列表或 JSON；失败退出码 1 |
+| 补丁安装 | `--patch-install [--json]` | 调用平台更新接口安装全部可用更新（需管理员 / root 权限），输出安装数量、是否需要重启或 JSON；失败退出码 1 |
 | 内存扫描 | `--scan-memory [--pid N] [--json]` | 扫描指定 PID（未指定时扫描快照前 64 个可访问进程与自身进程）及 `forensics/` 下的转储文件，匹配黑名单/情报 IP 与勒索标记字符串；`--json` 输出结构化报告 |
 | 看门狗 | `--watchdog` | 拉起自身（去掉 `--watchdog` 参数）；主进程退出码非 0 时写审计日志并 3 秒后重启，退出码 0 时看门狗退出；安装后由计划任务 / launchd 兜底拉起 |
 | 安装向导 | `ransom-guard-setup`（Windows `ransom-guard-setup.exe` / macOS `Ransom Guard Installer.app`） | egui 图形化安装向导：选择安装位置、注册开机自启 / 后台守护（Windows 计划任务 SYSTEM + 失败重启；macOS LaunchDaemon `KeepAlive`），后台调用 `scripts/install-windows.ps1` / `scripts/install-macos.sh` 并实时显示进度与日志 |
@@ -62,7 +64,7 @@
 
 | 模块 | 做什么 |
 |---|---|
-| `main` | 参数解析与模式分发（`standalone` / `panel`）、单实例锁（`create_new` 锁文件 + 存活探测，陈旧锁自动清理）、后台采集循环、启动文件监控与 ESF 事件流（`--esf-feed` / `--esf-response`）、启动异步威胁情报同步并按配置间隔后台自动刷新、`--sync-intel` / `--scan-memory` / `--canary-report` / `--intel-check` 只读命令行模式、`ui::run` |
+| `main` | 参数解析与模式分发（`standalone` / `panel`）、单实例锁（`create_new` 锁文件 + 存活探测，陈旧锁自动清理）、后台采集循环、启动文件监控与 ESF 事件流（`--esf-feed` / `--esf-response`）、启动异步威胁情报同步并按配置间隔后台自动刷新、`--sync-intel` / `--scan-memory` / `--canary-report` / `--intel-check` / `--patch-scan` / `--patch-install` 只读命令行模式、后台自动打补丁调度、`ui::run` |
 | `lib.rs` | 共享库入口：导出 `core` / `model` / `config` / `constants` / `platform` / `protocol` / `ui` 与 `agent` / `master` / `controlapi` / `app`，供各 bin 复用 |
 | `app/` | `args.rs`：`--flag value` 读取、布尔开关、参数/环境变量/默认值优先级 |
 | `agent/` | Agent 出站守护：`mod.rs` 长连接、重连退避与 outbox 冲刷；`outbox.rs` SQLite 告警/本地审计哈希链/命令结果队列与确认清理；`policy_sync.rs` 策略哈希与 YAML 校验、原子落盘与版本记录；`hunt.rs` 本地限时检索与分块回传；`commands.rs` 命令 TTL/nonce 校验与本地护栏执行 |
@@ -81,6 +83,7 @@
 | `core/notify.rs` | 告警外发通知：在 `Shared::raise_tagged` 中对高危 / 严重告警异步推送钉钉自定义机器人与企业微信群机器人 Markdown webhook；`send_test` 供设置页一键发送测试消息；失败写处置记录 |
 | `core/intel.rs` | 云端威胁情报：`IntelStore`（`intel.json` IOC 列表 + 信誉缓存，支持 `RANSOM_GUARD_INTEL_PATH` 覆盖路径）、`parse_feed` 解析 JSON / 纯文本 IOC、`sync_feed` 拉取 HTTP(S) / `file://` / 本地文件、`SourceStatus.children` 保存 ThreatFeeds.io 每个免费源的成功 / 失败与原因、`query_ip_online`（VirusTotal 优先，AbuseIPDB 兜底）与 `query_hash_online`、12 小时 TTL 缓存、`file_sha256_cached`、`enrich_async` 对可疑外联 IP 与危险进程哈希异步查询并告警 |
 | `core/intel_scan.rs` | 本地中招排查：`analyze_local` 将活跃连接 IP、进程命令行、可执行文件 SHA-256、告警记录与蜜罐命中与情报 IOC 比对，生成 `LocalIntelReport`（扫描计数、线索、说明）；`start_local_scan` 在后台线程更新 `Shared.intel_scan` 并写审计日志 |
+| `core/patch.rs` | 系统补丁与自动打补丁：`start_scan` / `start_install` 后台调用 `platform::scan_patches` / `platform::install_patches` 并更新 `Shared.patch_status`；`auto_patch_due` 按开关、演示模式、运行中状态、基线可用性与周期冷却（1–168 小时）判定；`maybe_auto_patch` 由采集主循环调用，失败生成中危告警并写审计日志 |
 | `core/memscan.rs` | 进程内存与取证转储扫描：`patterns_from_settings` 生成黑名单/情报 IP 与勒索标记特征；`scan_bytes` / `scan_file` 支持 ASCII 与 UTF-16LE 双编码、流式分块（单文件上限 512 MiB）；Windows `OpenProcess` + `VirtualQueryEx` + `ReadProcessMemory`，macOS `task_for_pid` + `mach_vm_region` + `mach_vm_read_overwrite`（自身进程可直接扫描）；`auto_scan_danger_pids`、`scan_forensics_dir`、`scan_danger_now` 告警接入 |
 | `core/util/` | `text.rs` 按字符截断；`time.rs` 完整时间与时分秒格式化；`file.rs` SHA-256 流式摘要、Shannon 熵计算与文件熵采样 |
 | `core/collect/` | `service.rs` 调度：演示模式返回模拟快照、真实模式转平台采集，并每 5 分钟缓存 `SystemPosture` 安全基线（失败记录 `posture_error`）；`demo.rs` 按域拆演示数据；`snapshot.rs` 组装快照与 warnings |

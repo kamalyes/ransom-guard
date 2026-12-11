@@ -1,6 +1,7 @@
 //! Windows 平台实现 / Windows platform implementation
 
 pub mod collect;
+pub mod patches;
 pub mod persist;
 pub mod posture;
 pub mod process;
@@ -16,6 +17,7 @@ pub fn supported() -> bool {
 
 pub use collect::collect_snapshot;
 pub use persist::persistence_watch_dirs;
+pub use patches::{install_patches, scan_patches};
 pub use posture::collect_posture;
 pub use process::{kill_process, process_alive, process_identity};
 pub use response::{block_ip, reveal_path, unblock_ip, unshare_path};

@@ -13,6 +13,7 @@ pub mod intel_scan;
 pub mod license;
 pub mod memscan;
 pub mod notify;
+pub mod patch;
 pub mod respond;
 pub mod selfprotect;
 pub mod store;

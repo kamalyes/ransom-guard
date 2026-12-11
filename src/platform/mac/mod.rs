@@ -12,6 +12,7 @@ pub mod collect;
 pub mod esf;
 pub mod fs;
 pub mod net;
+pub mod patches;
 pub mod plist;
 pub mod posture;
 pub mod proc;
@@ -28,6 +29,7 @@ pub fn supported() -> bool {
 
 pub use collect::collect_snapshot;
 pub use fs::persistence_watch_dirs;
+pub use patches::{install_patches, scan_patches};
 pub use posture::collect_posture;
 pub use proc::{process_alive, process_identity};
 pub use response::{block_ip, kill_process, reveal_path, unblock_ip, unshare_path};

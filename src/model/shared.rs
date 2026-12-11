@@ -92,6 +92,10 @@ pub struct Shared {
     pub intel_scan: Option<crate::core::intel_scan::LocalIntelReport>,
     /// 本地中招排查是否进行中
     pub intel_scan_running: bool,
+    /// 补丁扫描 / 安装状态
+    pub patch_status: crate::model::PatchStatus,
+    /// 上次自动打补丁尝试时间（Unix 秒，用于周期冷却）
+    pub auto_patch_last_attempt: u64,
     /// SQLite 事件存储（可选，演示/关闭/打开失败时为 None）
     pub store: Option<crate::core::store::EventStore>,
     /// SQLite 事件存储状态摘要（供 UI 展示）
@@ -180,6 +184,8 @@ impl Shared {
             intel_status,
             intel_scan: None,
             intel_scan_running: false,
+            patch_status: crate::model::PatchStatus::idle(),
+            auto_patch_last_attempt: 0,
             store,
             sqlite_status,
             esf_stats: EsfStats::default(),

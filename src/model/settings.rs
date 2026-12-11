@@ -79,6 +79,10 @@ pub struct Settings {
     pub activity_net_tx_mbps: u64,
     /// 持续高 GPU 占用阈值（百分比，best effort）
     pub activity_gpu_threshold: u32,
+    /// 自动打补丁：安全基线显示补丁滞后或周期到期时自动安装系统更新（需管理员 / root 权限）
+    pub auto_patch_enabled: bool,
+    /// 自动打补丁检查并安装周期（小时，1–168）
+    pub auto_patch_interval_hours: u64,
 }
 
 impl Default for Settings {
@@ -123,6 +127,8 @@ impl Default for Settings {
             activity_disk_write_mbps: 20,
             activity_net_tx_mbps: 2,
             activity_gpu_threshold: 85,
+            auto_patch_enabled: false,
+            auto_patch_interval_hours: 24,
         }
     }
 }
@@ -142,5 +148,7 @@ mod tests {
         assert_eq!(s.burst_threshold, BURST_THRESHOLD_DEFAULT);
         assert!(!s.blacklist.is_empty());
         assert!(!s.watch_exts.is_empty());
+        assert!(!s.auto_patch_enabled);
+        assert_eq!(s.auto_patch_interval_hours, 24);
     }
 }

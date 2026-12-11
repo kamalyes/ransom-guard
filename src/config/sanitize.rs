@@ -132,6 +132,13 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
         ));
         s.activity_gpu_threshold = 85;
     }
+    if !(1..=168).contains(&s.auto_patch_interval_hours) {
+        warnings.push(format!(
+            "自动补丁间隔 {} 小时越界，已修正为 24 小时",
+            s.auto_patch_interval_hours
+        ));
+        s.auto_patch_interval_hours = 24;
+    }
 
     // 威胁情报订阅源：允许 http(s) / file:// / 绝对路径，其他值清空
     let feed = s.intel_feed_url.trim().to_string();

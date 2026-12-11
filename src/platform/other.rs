@@ -42,6 +42,14 @@ pub fn reveal_path(_path: &str) -> Result<String, String> {
     Err("当前平台不支持打开位置".into())
 }
 
+pub fn scan_patches() -> Result<crate::model::PatchScan, String> {
+    Err("当前平台不支持自动打补丁".into())
+}
+
+pub fn install_patches() -> Result<crate::model::PatchInstall, String> {
+    Err("当前平台不支持自动打补丁".into())
+}
+
 pub fn persistence_watch_dirs() -> Vec<String> {
     Vec::new()
 }

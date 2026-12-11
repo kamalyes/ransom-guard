@@ -70,6 +70,16 @@ pub fn reveal_path(path: &str) -> Result<String, String> {
     imp::reveal_path(path)
 }
 
+/// 扫描当前系统可用补丁 / 更新
+pub fn scan_patches() -> Result<crate::model::PatchScan, String> {
+    imp::scan_patches()
+}
+
+/// 安装当前系统全部可用补丁 / 更新（通常需要管理员 / root 权限）
+pub fn install_patches() -> Result<crate::model::PatchInstall, String> {
+    imp::install_patches()
+}
+
 /// 监听持久化目录（macOS LaunchAgents / LaunchDaemons，Windows 无文件级持久化目录）
 pub fn persistence_watch_dirs() -> Vec<String> {
     imp::persistence_watch_dirs()

@@ -65,6 +65,7 @@ enum UiAction {
     Unblock(u64),
     FocusPid(u32),
     Unshare(String),
+    PatchInstall,
 }
 
 /// 设置页可批量编辑的列表字段
@@ -105,6 +106,7 @@ enum ConfirmAction {
     Block { ip: String },
     Unblock { id: u64, target: String },
     Unshare { path: String },
+    InstallPatches,
 }
 
 struct Toast {
@@ -188,6 +190,7 @@ struct Data {
     posture: Option<SystemPosture>,
     posture_at: String,
     posture_error: String,
+    patch_status: PatchStatus,
     flow_chains: Vec<FlowChain>,
     decisions: Vec<Decision>,
     intel_updated_at: String,
@@ -509,6 +512,7 @@ impl RansomGuardApp {
             posture: g.posture.clone(),
             posture_at: g.posture_at.clone(),
             posture_error: g.posture_error.clone(),
+            patch_status: g.patch_status.clone(),
             flow_chains: g.flow_chains.clone(),
             decisions: g.decisions.clone(),
             intel_updated_at: g.intel.updated_at.clone(),
@@ -622,6 +626,15 @@ impl RansomGuardApp {
                     };
                     self.shared.lock().unwrap().log(msg.clone());
                     self.show_toast(msg, err);
+                }
+                UiAction::PatchInstall => {
+                    match crate::core::patch::start_install(&self.shared, true) {
+                        Ok(()) => self.show_toast(
+                            "已开始安装系统更新，完成后在安全自检页查看结果",
+                            false,
+                        ),
+                        Err(e) => self.show_toast(e, true),
+                    }
                 }
             }
         }
@@ -2552,6 +2565,125 @@ impl RansomGuardApp {
         });
         ui.add_space(8.0);
 
+        let (auto_patch_enabled, auto_patch_interval) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.settings.auto_patch_enabled,
+                s.settings.auto_patch_interval_hours,
+            )
+        };
+        let ps = &d.patch_status;
+        let pstate = if ps.state.is_empty() { "空闲" } else { ps.state.as_str() };
+        let pcol = match pstate {
+            "成功" => c_green(),
+            "失败" => c_red(),
+            "扫描中" | "安装中" => c_accent(),
+            _ => c_muted(),
+        };
+        let mut scan_clicked = false;
+        let mut install_clicked = false;
+        card(ui, "补丁管理 · 自动打补丁", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(
+                    RichText::new(format!("状态：{pstate}"))
+                        .size(12.5)
+                        .strong()
+                        .color(pcol),
+                );
+                if ps.available > 0 {
+                    ui.label(
+                        RichText::new(format!("可用更新：{} 个", ps.available))
+                            .size(12.0)
+                            .strong()
+                            .color(c_yellow()),
+                    );
+                }
+                if !ps.updated_at.is_empty() {
+                    ui.label(
+                        RichText::new(format!("最近操作：{}", ps.updated_at))
+                            .size(11.0)
+                            .color(c_muted()),
+                    );
+                }
+                if ps.reboot_required {
+                    ui.label(
+                        RichText::new("安装完成，需要重启系统生效")
+                            .size(11.5)
+                            .strong()
+                            .color(c_yellow()),
+                    );
+                }
+            });
+            ui.label(RichText::new(ps.summary()).size(11.5).color(c_muted()));
+            if !ps.updates.is_empty() {
+                let shown = ps
+                    .updates
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                ui.label(
+                    RichText::new(format!(
+                        "可用更新：{shown}{}",
+                        if ps.updates.len() > 6 { " …" } else { "" }
+                    ))
+                    .size(11.0)
+                    .color(c_muted()),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !ps.running,
+                        egui::Button::new(RichText::new("扫描可用更新").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("调用系统更新接口扫描可用补丁 / 更新")
+                    .clicked()
+                {
+                    scan_clicked = true;
+                }
+                if ui
+                    .add_enabled(
+                        !ps.running,
+                        egui::Button::new(RichText::new("立即打补丁").size(11.5))
+                            .fill(c_accent_dim())
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("下载并安装全部可用系统更新（需二次确认）")
+                    .clicked()
+                {
+                    install_clicked = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "自动打补丁：{}（间隔 {} 小时，可在防护设置中调整）",
+                        if auto_patch_enabled { "已开启" } else { "未开启" },
+                        auto_patch_interval
+                    ))
+                    .size(11.0)
+                    .color(if auto_patch_enabled { c_green() } else { c_muted() }),
+                );
+            });
+            field_hint(
+                ui,
+                "macOS 使用 softwareupdate --install --all，Windows 使用 Windows Update COM 接口；需要管理员 / root 权限，部分更新需重启生效，失败会生成补丁管理告警并写入审计日志",
+            );
+        });
+        if scan_clicked {
+            match crate::core::patch::start_scan(&self.shared) {
+                Ok(()) => self.show_toast("已开始扫描可用系统更新", false),
+                Err(e) => self.show_toast(e, true),
+            }
+        }
+        if install_clicked {
+            self.confirm = Some(ConfirmAction::InstallPatches);
+        }
+        ui.add_space(10.0);
+
         if !d.posture_error.is_empty() {
             egui::Frame::none()
                 .fill(with_alpha(c_yellow(), 26))
@@ -3534,6 +3666,28 @@ impl RansomGuardApp {
             ui.checkbox(
                 &mut self.settings_draft.demo,
                 "演示模式（仅展示模拟数据，不执行真实处置、不写审计）",
+            );
+        });
+        ui.add_space(10.0);
+        card(ui, "自动补丁", |ui| {
+            ui.checkbox(
+                &mut self.settings_draft.auto_patch_enabled,
+                "启用自动打补丁（检测到补丁滞后或周期到期时自动安装系统更新，需管理员 / root 权限）",
+            );
+            let auto_on = self.settings_draft.auto_patch_enabled;
+            ui.add_enabled_ui(auto_on, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("自动检查并安装间隔（小时）").size(12.0).color(c_muted()));
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings_draft.auto_patch_interval_hours)
+                            .clamp_range(1..=168)
+                            .speed(1.0),
+                    );
+                });
+            });
+            field_hint(
+                ui,
+                "自动补丁在后台执行：macOS 调用 softwareupdate --install --all --agree-to-license，Windows 调用 Windows Update COM 接口；安装完成后部分更新需重启生效，手动与自动操作均写入审计日志",
             );
         });
         ui.add_space(10.0);
@@ -5947,6 +6101,30 @@ impl RansomGuardApp {
                                             .color(c_muted()),
                                         );
                                     }
+                                    ConfirmAction::InstallPatches => {
+                                        ui.label(
+                                            RichText::new("安装系统更新 / 打补丁")
+                                                .size(15.0)
+                                                .strong()
+                                                .color(c_accent()),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "将调用系统更新接口扫描并安装全部可用更新",
+                                            )
+                                            .size(12.5)
+                                            .strong()
+                                            .color(c_text()),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "需要管理员 / root 权限；部分更新安装后需要重启生效，操作会写入审计日志",
+                                            )
+                                            .size(11.5)
+                                            .color(c_muted()),
+                                        );
+                                    }
                                     ConfirmAction::Unshare { path } => {
                                         ui.label(
                                             RichText::new("取消关联文件共享")
@@ -5994,6 +6172,7 @@ impl RansomGuardApp {
                                         ConfirmAction::Block { .. } => "确认封禁",
                                         ConfirmAction::Unblock { .. } => "确认解除",
                                         ConfirmAction::Unshare { .. } => "确认取消共享",
+                                        ConfirmAction::InstallPatches => "确认打补丁",
                                     };
                                     if ui
                                         .add(
@@ -6022,6 +6201,9 @@ impl RansomGuardApp {
                             ConfirmAction::Unblock { id, .. } => actions.push(UiAction::Unblock(id)),
                             ConfirmAction::Unshare { path } => {
                                 actions.push(UiAction::Unshare(path))
+                            }
+                            ConfirmAction::InstallPatches => {
+                                actions.push(UiAction::PatchInstall)
                             }
                         }
                     }
