@@ -190,6 +190,26 @@ impl SignaturePolicy {
         self.rules.iter().any(|r| r.target == Target::Certificate)
     }
 
+    /// 策略是否可能产生 deny 判定；全放行策略可整轮跳过检测，避免为每个进程拉起 codesign
+    pub fn can_deny(&self) -> bool {
+        self.default_action == Action::Deny
+            || self.rules.iter().any(|r| r.action == Action::Deny)
+    }
+
+    /// 判定 deny 是否需要读取代码签名信息（仅按路径 / 哈希 / 证书即可判定的策略可跳过 codesign）
+    pub fn needs_signature(&self) -> bool {
+        if self.default_action == Action::Deny {
+            return true;
+        }
+        self.rules.iter().any(|r| {
+            r.action == Action::Deny
+                && matches!(
+                    r.target,
+                    Target::TeamId | Target::SigningId | Target::CdHash | Target::Identifier
+                )
+        })
+    }
+
     /// 对一份代码签名与（可选的）二进制 / 叶子证书 SHA-256 执行策略判定
     pub fn evaluate(
         &self,
@@ -666,6 +686,33 @@ rules:
         // 命中 allow 规则 → 放行
         let eval2 = policy.evaluate(Some(&sample_sig()), None, None);
         assert_eq!(eval2.action, Action::Allow);
+    }
+
+    #[test]
+    fn policy_can_skip_signature_when_allow_only() {
+        let allow_all =
+            parse_policy_document("version: 1\ndefault_action: allow\nrules: []\n").unwrap();
+        assert!(!allow_all.can_deny());
+        assert!(!allow_all.needs_signature());
+
+        let deny_by_path = parse_policy_document(
+            "version: 1\ndefault_action: allow\nrules:\n  - type: identifier\n    value: \"com.evil.*\"\n    action: deny\n    paths: [\"/tmp/*\"]\n",
+        )
+        .unwrap();
+        assert!(deny_by_path.can_deny());
+        assert!(deny_by_path.needs_signature());
+
+        let deny_binary = parse_policy_document(
+            "version: 1\ndefault_action: allow\nrules:\n  - type: binary\n    value: \"abcd\"\n    action: deny\n",
+        )
+        .unwrap();
+        assert!(deny_binary.can_deny());
+        assert!(!deny_binary.needs_signature());
+
+        let default_deny =
+            parse_policy_document("version: 1\ndefault_action: deny\nrules: []\n").unwrap();
+        assert!(default_deny.can_deny());
+        assert!(default_deny.needs_signature());
     }
 
     #[test]

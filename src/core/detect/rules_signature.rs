@@ -49,7 +49,7 @@ pub fn check_path_with_sig(
     if path.is_empty() {
         return None;
     }
-    let inspected = if provided_sig.is_some() {
+    let inspected = if provided_sig.is_some() || !policy.needs_signature() {
         None
     } else {
         platform::inspect_code_signature(path)
@@ -130,6 +130,10 @@ pub fn evaluate(s: &mut Shared, snap: &Snapshot, actions: &mut Vec<Action>) {
         return;
     }
     let policy = signature_policy::policy();
+    // 默认策略为全放行时直接跳过：避免首轮扫描为每个进程拉起 codesign 子进程造成启动卡顿
+    if !policy.can_deny() {
+        return;
+    }
     for p in &snap.procs {
         let Some(path) = p.executable_path.as_deref() else {
             continue;

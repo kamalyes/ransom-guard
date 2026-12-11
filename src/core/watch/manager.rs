@@ -47,6 +47,8 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
     let persist_dirs = platform::persistence_watch_dirs();
 
     thread::spawn(move || {
+        // 启动错峰：先让界面与采集线程稳定运行，再在后台布防 / 校验蜜罐
+        thread::sleep(Duration::from_millis(800));
         let canary_count = ensure_canaries(&dirs);
         let canary_infos = list_canaries(&dirs);
         {

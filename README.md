@@ -54,7 +54,7 @@
 | 活动监视 | 威胁情报 |
 | --- | --- |
 | ![活动监视](docs/images/07-activity.png) | ![威胁情报](docs/images/08-intel.png) |
-| 按进程查看 CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗与 GPU，支持排序、仅看异常、详情结束进程与导出 JSON | 查看多源情报状态与子源失败原因、搜索浏览 IOC、排查本机是否中招并输出线索报告 |
+| 按进程查看 CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗与 GPU，支持排序、仅看异常、详情结束进程与导出 JSON；链路「定位进程」跳转后自动清筛选、滚动选中并整行高亮 | 查看多源情报状态与子源失败原因、分页浏览并搜索 IOC、排查本机是否中招并输出线索报告 |
 
 | 网络连接 | 响应记录 |
 | --- | --- |
@@ -74,6 +74,7 @@
 | **持久化监控** | Windows 7045 新服务事件、服务可疑路径、`schtasks /create`；macOS LaunchAgents / LaunchDaemons plist 扫描与目录变更监听 |
 | **安全自检 / 漏洞预警** | Wazuh SCA 风格外置策略：5 分钟缓存采集 OS 补丁、SMBv1、RDP、WinRM、防火墙、Defender、IIS、监听端口、IOC 残留，macOS 检查 SIP / FileVault / Gatekeeper |
 | **自动打补丁** | 安全自检页支持「扫描可用更新」与「立即打补丁」；开启自动打补丁后按 1–168 小时周期在后台安装系统更新（macOS `softwareupdate --install --all --agree-to-license`，Windows Update COM 接口），需管理员 / root 权限；部分更新需重启生效，失败生成补丁管理告警并写入审计日志；CLI `--patch-scan [--json]` / `--patch-install [--json]` |
+| **启动与后台性能优化** | 窗口首帧优先绘制：首轮采集错峰延迟 1.5 秒、威胁情报自动同步延迟 12 秒、蜜罐部署延迟 800 毫秒并分片写入；全放行代码签名策略跳过逐进程 `codesign`；进程文件哈希改为后台慢速预热队列（每文件间隔 120ms，用户 / 临时路径优先），检测热路径只读缓存；macOS launchd plist 扫描 30 秒 TTL 缓存；本机 `--check` 单轮采集+检测由约 9.8 秒降至约 0.9 秒 |
 | **云端威胁情报** | 内置 MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io 五源订阅 + 自定义订阅，按间隔自动刷新；解析存储 IP / 域名 / URL / SHA-256，检测规则接入 IP（网络连接）与 SHA-256（进程可执行文件）匹配，命中生成严重告警并触发钉钉 / 企业微信通知；支持 VirusTotal / AbuseIPDB 在线信誉查询与 12 小时 TTL 缓存；「威胁情报」页面展示每个聚合源的逐子源成功 / 失败明细（ThreatFeeds.io 28 个免费源全部可查失败原因）、支持按类型与关键字搜索复制 IOC，并支持「排查本机是否中招」比对活跃连接、进程命令行、进程文件哈希、已有告警与蜜罐命中，输出结构化线索报告（CLI `--intel-check [--json]`） |
 | **macOS 代码签名策略** | Santa 风格规则（`binary` / `certificate` / `team_id` / `signing_id` / `cdhash` / `identifier`），支持白名单默认拒绝、通配符与规则级 `paths` / `exclude_paths` 路径作用域；优先级 `binary` > `certificate` > `team_id` > `signing_id` > `cdhash` > `identifier` |
 | **ESF 事件流与 AUTH 决策** | `--esf-feed` 接入外部已授权 ESF 客户端 JSONL 事件流（`exec` 含事件签名 / `mmap` / `close(modified)` / `mount` / `unmount` / `fork` / `exit` / `rename` / `write` / `unlink` / `auth_*`）；`--esf-response` 返回 `allow` / `deny` 文件操作与 `auth_exec` 执行拦截决策；fork/exit 维护进程链并在告警中展示，设置页展示 ESF 事件流统计 |
@@ -100,7 +101,7 @@
 - **告警中心**：级别筛选、ATT&CK 标签、标记处理 / 结束进程 / 封禁 IP（危险操作二次确认）、导出 JSON
 - **活动监视**：按进程展示 PID / 进程 / CPU / 内存 / 线程 / 磁盘读写 / 网络收发 / 能耗与 GPU / 风险判定，顶部概览卡片展示进程总数、CPU / 内存 / 磁盘写入最高进程；支持搜索、点击表头切换排序、仅看异常筛选、点击进程名展开详情（完整路径 / 命令行双击复制、结束进程二次确认）、导出活动 JSON，超过阈值的指标高亮
 - **防护设置**：防护开关、自动处置、取证与通知、多源威胁情报开关与每源状态、活动监视阈值、Webhook 模板预览、黑名单 / 监控目录 / 勒索后缀（标签自动换行、单条添加、弹窗批量编辑）
-- **威胁情报**：多源同步状态与子源失败原因明细、IOC 分类搜索浏览与点击复制、一键本地中招排查（连接 / 进程命令 / 进程哈希 / 告警 / 蜜罐）与线索报告
+- **威胁情报**：多源同步状态与子源失败原因明细（失败子源独立告警卡片、成功子源 chip 流式换行展示各自 IOC 数）、IOC 分类搜索浏览（与蜜罐列表一致的分页条与磁贴网格，每页 60 条，点击复制）、一键本地中招排查（连接 / 进程命令 / 进程哈希 / 告警 / 蜜罐）与线索报告
 - 进程 / 网络 / 运行信息路径支持**双击复制**；列表条目支持 hover 高亮与手型提示
 
 ## 架构总览

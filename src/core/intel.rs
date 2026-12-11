@@ -7,7 +7,7 @@
 //! 2. 在线信誉查询：配置 VirusTotal / AbuseIPDB API Key 后，对可疑外联 IP 与危险进程
 //!    哈希做信誉查询，结果带 TTL 缓存并落盘，命中恶意时产生告警
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1652,32 +1652,146 @@ fn should_attempt(key: &str) -> bool {
 }
 
 /// 可执行文件 SHA-256 缓存（按路径 + mtime + 大小失效）
-pub fn file_sha256_cached(path: &str) -> Option<String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (u64, u64, Option<String>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+type HashCacheMap = HashMap<String, (u64, u64, Option<String>)>;
+
+fn hash_cache() -> &'static Mutex<HashCacheMap> {
+    static CACHE: OnceLock<Mutex<HashCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct HashQueue {
+    pending: VecDeque<String>,
+    queued: HashSet<String>,
+}
+
+fn hash_queue() -> &'static Mutex<HashQueue> {
+    static QUEUE: OnceLock<Mutex<HashQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        Mutex::new(HashQueue {
+            pending: VecDeque::new(),
+            queued: HashSet::new(),
+        })
+    })
+}
+
+fn hash_file_stamp(path: &str) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let size = meta.len();
-    if let Ok(g) = cache.lock() {
-        if let Some((m, s, h)) = g.get(path) {
-            if *m == mtime && *s == size {
-                return h.clone();
-            }
-        }
-    }
-    let hash = sha256_file(Path::new(path)).ok();
-    if let Ok(mut g) = cache.lock() {
+    Some((mtime, meta.len()))
+}
+
+fn hash_cache_get(path: &str, mtime: u64, size: u64) -> Option<Option<String>> {
+    let g = hash_cache().lock().ok()?;
+    g.get(path)
+        .filter(|(m, s, _)| *m == mtime && *s == size)
+        .map(|(_, _, h)| h.clone())
+}
+
+fn hash_cache_put(path: &str, mtime: u64, size: u64, hash: Option<String>) {
+    if let Ok(mut g) = hash_cache().lock() {
         if g.len() > MAX_CACHED_HASHES {
             g.clear();
         }
-        g.insert(path.to_string(), (mtime, size, hash.clone()));
+        g.insert(path.to_string(), (mtime, size, hash));
     }
+}
+
+/// 用户目录 / 临时目录 / 非系统盘路径优先预热哈希
+fn hash_priority_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let priority = [
+        "/users/",
+        "/applications/",
+        "/private/tmp/",
+        "/tmp/",
+        "/var/tmp/",
+        "/opt/",
+        "/usr/local/",
+        "/library/",
+    ];
+    if priority.iter().any(|pre| p.starts_with(pre)) {
+        return true;
+    }
+    // Windows：排除 C:\Windows 系统目录，其余用户/临时/应用目录优先
+    p.len() > 2
+        && p.as_bytes()[1] == b':'
+        && !p.starts_with("c:/windows/")
+}
+
+fn enqueue_hash(path: &str) {
+    if let Ok(mut q) = hash_queue().lock() {
+        if q.queued.contains(path) || q.pending.len() >= 4096 {
+            return;
+        }
+        if hash_priority_path(path) {
+            q.pending.push_front(path.to_string());
+        } else {
+            q.pending.push_back(path.to_string());
+        }
+        q.queued.insert(path.to_string());
+    }
+    ensure_hash_worker();
+}
+
+fn ensure_hash_worker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let _ = STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("rg-hash-warmup".into())
+            .spawn(|| loop {
+                let next = match hash_queue().lock() {
+                    Ok(mut q) => {
+                        let p = q.pending.pop_front();
+                        if let Some(ref path) = p {
+                            q.queued.remove(path);
+                        }
+                        p
+                    }
+                    Err(_) => None,
+                };
+                match next {
+                    Some(path) => {
+                        if let Some((mtime, size)) = hash_file_stamp(&path) {
+                            if hash_cache_get(&path, mtime, size).is_none() {
+                                let hash = sha256_file(Path::new(&path)).ok();
+                                hash_cache_put(&path, mtime, size, hash);
+                            }
+                        }
+                        // 后台慢速预热：文件之间主动让出间隔，避免启动瞬间磁盘 / CPU 抖动
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(400)),
+                }
+            });
+    });
+}
+
+pub fn file_sha256_cached(path: &str) -> Option<String> {
+    let (mtime, size) = hash_file_stamp(path)?;
+    if let Some(hit) = hash_cache_get(path, mtime, size) {
+        return hit;
+    }
+    let hash = sha256_file(Path::new(path)).ok();
+    hash_cache_put(path, mtime, size, hash.clone());
     hash
+}
+
+/// 仅返回已缓存哈希；未命中时投入后台慢速预热队列并返回 None，避免检测热路径集中计算哈希
+pub fn file_sha256_cached_or_queue(path: &str) -> Option<String> {
+    let (mtime, size) = hash_file_stamp(path)?;
+    if let Some(hit) = hash_cache_get(path, mtime, size) {
+        return hit;
+    }
+    enqueue_hash(path);
+    None
 }
 
 fn is_external_ip(ip: &str) -> bool {
@@ -1738,7 +1852,7 @@ pub fn enrich_async(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
                 .find(|p| p.process_id == *pid)
                 .and_then(|p| p.executable_path.clone())
             {
-                let Some(h) = file_sha256_cached(&exe) else {
+                let Some(h) = file_sha256_cached_or_queue(&exe) else {
                     continue;
                 };
                 if intel.sha256.contains(&h) {
@@ -2216,6 +2330,11 @@ id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter\n\
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(file_sha256_cached(&s).unwrap(), h);
+        assert_eq!(file_sha256_cached_or_queue(&s), Some(h));
+        assert!(hash_priority_path("/Users/a/evil.bin"));
+        assert!(hash_priority_path("/private/tmp/payload"));
+        assert!(!hash_priority_path("/System/Library/CoreServices/Finder.app/x"));
+        assert!(file_sha256_cached_or_queue("/no/such/file/for/hash").is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -213,6 +213,8 @@ pub struct RansomGuardApp {
     proc_sort_desc: bool,
     proc_only_abnormal: bool,
     proc_selected: Option<u32>,
+    /// 需要滚动定位到可视区域的进程 PID（来自「定位进程」快捷操作）
+    proc_scroll_to: Option<u32>,
     /// 事件流向中展开详情的链路 ID
     expanded_chain: Option<String>,
     alert_filter: Option<Severity>,
@@ -246,6 +248,8 @@ pub struct RansomGuardApp {
     intel_search: String,
     intel_type_filter: String,
     intel_show_subs: bool,
+    /// IOC 浏览分页页码（从 0 开始）
+    intel_page: usize,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -274,6 +278,7 @@ impl RansomGuardApp {
             proc_sort_desc: true,
             proc_only_abnormal: false,
             proc_selected: None,
+            proc_scroll_to: None,
             expanded_chain: None,
             alert_filter: None,
             settings_draft: settings,
@@ -298,6 +303,7 @@ impl RansomGuardApp {
             intel_search: String::new(),
             intel_type_filter: "全部".to_string(),
             intel_show_subs: false,
+            intel_page: 0,
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -608,8 +614,11 @@ impl RansomGuardApp {
                 }
                 UiAction::FocusPid(pid) => {
                     self.tab = Tab::Process;
+                    self.proc_filter.clear();
+                    self.proc_only_abnormal = false;
                     self.proc_selected = Some(pid);
-                    self.show_toast(format!("已定位到活动监视进程 PID {pid}"), false);
+                    self.proc_scroll_to = Some(pid);
+                    self.show_toast(format!("已定位并选中活动监视进程 PID {pid}"), false);
                 }
                 UiAction::Unshare(path) => {
                     let demo = self.shared.lock().unwrap().settings.demo;
@@ -1346,32 +1355,37 @@ impl RansomGuardApp {
                     };
                     egui::Frame::none()
                         .fill(c_card2())
-                        .rounding(Rounding::same(8.0))
+                        .rounding(Rounding::same(9.0))
                         .stroke(Stroke::new(1.0_f32, c_border()))
-                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            // 源标题行：名称 + 状态徽标 + IOC 数 + 更新时间
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(
                                     RichText::new(&src.name)
-                                        .size(12.0)
+                                        .size(12.5)
                                         .strong()
                                         .color(c_text()),
                                 );
-                                ui.label(
-                                    RichText::new(&src.status)
-                                        .size(11.0)
-                                        .strong()
-                                        .color(col),
-                                );
+                                egui::Frame::none()
+                                    .fill(with_alpha(col, 30))
+                                    .rounding(Rounding::same(5.0))
+                                    .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(&src.status)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(col),
+                                        );
+                                    });
                                 ui.label(
                                     RichText::new(format!("{} IOC", src.count))
                                         .size(11.0)
                                         .strong()
                                         .color(c_accent()),
-                                );
-                                ui.label(
-                                    RichText::new(&src.detail).size(11.0).color(c_muted()),
                                 );
                                 if !src.updated_at.is_empty() {
                                     ui.label(
@@ -1381,67 +1395,136 @@ impl RansomGuardApp {
                                     );
                                 }
                             });
-                            if !src.children.is_empty() {
-                                let failed: Vec<&intel::SourceStatus> = src
-                                    .children
-                                    .iter()
-                                    .filter(|c| c.status != "成功")
-                                    .collect();
+                            // 源摘要单独成行，避免与标题挤在一起
+                            if !src.detail.is_empty() {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(&src.detail)
+                                        .size(11.0)
+                                        .color(c_muted()),
+                                );
+                            }
+                            if src.children.is_empty() {
+                                return;
+                            }
+                            let failed: Vec<&intel::SourceStatus> = src
+                                .children
+                                .iter()
+                                .filter(|c| c.status != "成功")
+                                .collect();
+                            let ok_children: Vec<&intel::SourceStatus> = src
+                                .children
+                                .iter()
+                                .filter(|c| c.status == "成功")
+                                .collect();
+                            if !failed.is_empty() {
+                                ui.add_space(8.0);
                                 for c in failed {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "失败子源：{}",
-                                                c.name
-                                            ))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(c_red()),
-                                        );
-                                        ui.label(
-                                            RichText::new(truncate(&c.detail, 180))
-                                                .size(10.5)
-                                                .color(c_red()),
-                                        );
-                                    });
+                                    egui::Frame::none()
+                                        .fill(with_alpha(c_red(), 12))
+                                        .rounding(Rounding::same(7.0))
+                                        .stroke(Stroke::new(1.0_f32, with_alpha(c_red(), 58)))
+                                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    RichText::new("失败子源")
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(c_red()),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&c.name)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(c_text()),
+                                                );
+                                            });
+                                            if !c.detail.is_empty() {
+                                                ui.label(
+                                                    RichText::new(truncate(&c.detail, 180))
+                                                        .size(10.5)
+                                                        .color(mix(c_muted(), c_red(), 0.45)),
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(4.0);
                                 }
+                            }
+                            if !ok_children.is_empty() {
                                 if self.intel_show_subs {
-                                    let ok_list: Vec<String> = src
-                                        .children
-                                        .iter()
-                                        .filter(|c| c.status == "成功")
-                                        .map(|c| format!("{}({})", c.name, c.count))
-                                        .collect();
-                                    if !ok_list.is_empty() {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "成功子源：{}",
-                                                ok_list.join(" · ")
-                                            ))
-                                            .size(10.5)
-                                            .color(c_muted()),
-                                        );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "成功子源 · {} 个",
+                                            ok_children.len()
+                                        ))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(c_green()),
+                                    );
+                                    ui.add_space(4.0);
+                                    // 子源 chip 流式换行：手动按可用宽度打包成行，避免被卡片右边界裁切
+                                    let avail_w = ui.available_width().max(160.0);
+                                    let gap = 6.0_f32;
+                                    let max_chip_w = (avail_w - 2.0).max(120.0);
+                                    let mut rows: Vec<Vec<(f32, &str, usize)>> = Vec::new();
+                                    let mut cur: Vec<(f32, &str, usize)> = Vec::new();
+                                    let mut cur_w = 0.0_f32;
+                                    for c in &ok_children {
+                                        let count_w = c.count.to_string().len() as f32 * 6.0 + 2.0;
+                                        let name_w: f32 = c
+                                            .name
+                                            .chars()
+                                            .map(|ch| {
+                                                if ch.is_ascii() {
+                                                    10.5 * 0.58
+                                                } else {
+                                                    10.5
+                                                }
+                                            })
+                                            .sum();
+                                        // 预留左右内边距、名称与计数间距以及 fit_text_width 的省略号预算
+                                        let w = (name_w + count_w + 36.0).min(max_chip_w);
+                                        let needed =
+                                            if cur.is_empty() { w } else { cur_w + gap + w };
+                                        if !cur.is_empty() && needed > avail_w {
+                                            rows.push(std::mem::take(&mut cur));
+                                            cur_w = 0.0;
+                                        }
+                                        cur_w += if cur.is_empty() { w } else { gap + w };
+                                        cur.push((w, c.name.as_str(), c.count));
+                                    }
+                                    if !cur.is_empty() {
+                                        rows.push(cur);
+                                    }
+                                    for (ri, row) in rows.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            for (w, name, count) in row {
+                                                sub_chip(ui, name, *count, *w);
+                                            }
+                                        });
+                                        if ri + 1 < rows.len() {
+                                            ui.add_space(5.0);
+                                        }
                                     }
                                 } else {
-                                    let ok_n = src
-                                        .children
-                                        .iter()
-                                        .filter(|c| c.status == "成功")
-                                        .count();
-                                    if ok_n > 0 {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "成功子源 {ok_n} 个（点击下方展开全部子源明细）"
-                                            ))
-                                            .size(10.5)
-                                            .color(c_muted()),
-                                        );
-                                    }
+                                    ui.add_space(5.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "成功子源 {} 个（点击下方「展开全部子源明细」查看各自 IOC 数）",
+                                            ok_children.len()
+                                        ))
+                                        .size(10.5)
+                                        .color(c_muted()),
+                                    );
                                 }
                             }
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
                 if any_children {
                     if ui
@@ -1477,16 +1560,19 @@ impl RansomGuardApp {
         );
         ui.add_space(10.0);
 
-        // IOC 浏览与搜索
+        // IOC 浏览与搜索（分页 + 磁贴网格，与蜜罐列表体验一致）
         let mut copied_ioc: Option<String> = None;
         card(ui, &format!("IOC 浏览 · 共 {total_iocs} 条"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                text_input(
+                let search_resp = text_input(
                     ui,
                     &mut self.intel_search,
                     "搜索 IP / 域名 / URL / SHA-256",
                     280.0,
                 );
+                if search_resp.changed() {
+                    self.intel_page = 0;
+                }
                 for kind in ["全部", "IP", "域名", "URL", "SHA-256"] {
                     let selected = self.intel_type_filter == kind;
                     let btn = egui::Button::new(
@@ -1498,77 +1584,124 @@ impl RansomGuardApp {
                     .fill(if selected { c_accent() } else { c_card2() })
                     .stroke(Stroke::new(1.0_f32, c_border()))
                     .rounding(Rounding::same(6.0));
-                    if ui.add(btn).clicked() {
+                    if ui.add(btn).clicked() && !selected {
                         self.intel_type_filter = kind.to_string();
+                        self.intel_page = 0;
                     }
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let q = self.intel_search.trim().to_ascii_lowercase();
             let kind = self.intel_type_filter.clone();
-            let g = self.shared.lock().unwrap();
-            let sets: [(&str, &std::collections::HashSet<String>, Color32); 4] = [
-                ("IP", &g.intel.ips, c_blue()),
-                ("域名", &g.intel.domains, c_blue()),
-                ("URL", &g.intel.urls, c_yellow()),
-                ("SHA-256", &g.intel.sha256, c_red()),
-            ];
-            let mut matched = 0usize;
-            let mut shown = 0usize;
-            let limit = 150usize;
-            for (label, set, col) in sets {
-                if kind != "全部" && kind != label {
-                    continue;
-                }
-                for value in set {
-                    if !q.is_empty() && !value.to_ascii_lowercase().contains(&q) {
+            let matched = {
+                let g = self.shared.lock().unwrap();
+                let sets: [(&str, &std::collections::HashSet<String>); 4] = [
+                    ("IP", &g.intel.ips),
+                    ("域名", &g.intel.domains),
+                    ("URL", &g.intel.urls),
+                    ("SHA-256", &g.intel.sha256),
+                ];
+                let mut matched = 0usize;
+                for (label, set) in sets {
+                    if kind != "全部" && kind != label {
                         continue;
                     }
-                    matched += 1;
-                    if shown >= limit {
-                        continue;
-                    }
-                    shown += 1;
-                    let clicked = ui
-                        .horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(
-                                RichText::new(label)
-                                    .size(10.5)
-                                    .strong()
-                                    .color(col),
-                            );
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(truncate(value, 112))
-                                        .size(11.0)
-                                        .color(c_text()),
-                                )
-                                .sense(egui::Sense::click()),
-                            );
-                            resp.on_hover_text(format!("{value}\n点击复制")).clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        ui.output_mut(|o| o.copied_text = value.clone());
-                        copied_ioc = Some(value.clone());
+                    if q.is_empty() {
+                        matched += set.len();
+                    } else {
+                        matched += set
+                            .iter()
+                            .filter(|v| v.to_ascii_lowercase().contains(&q))
+                            .count();
                     }
                 }
-            }
+                matched
+            };
             if matched == 0 {
                 ui.label(
                     RichText::new("未找到匹配的 IOC；可切换类型或修改搜索关键字")
                         .size(11.5)
                         .color(c_muted()),
                 );
-            } else {
-                ui.label(
-                    RichText::new(format!(
-                        "匹配 {matched} 条 · 展示前 {shown} 条（输入搜索词可定位任意 IOC，点击复制）"
-                    ))
-                    .size(10.5)
-                    .color(c_muted()),
-                );
+                return;
+            }
+            let page_count = ((matched + INTEL_PAGE_SIZE - 1) / INTEL_PAGE_SIZE).max(1);
+            let mut page = self.intel_page.min(page_count - 1);
+            if let Some(p) = list_pager(
+                ui,
+                page,
+                page_count,
+                &format!(
+                    "共 {matched} 条 IOC · 每页 {} 条 · 点击条目复制",
+                    INTEL_PAGE_SIZE
+                ),
+            ) {
+                page = p;
+            }
+            self.intel_page = page;
+            ui.add_space(8.0);
+            // 仅收集当前页 IOC，避免每帧克隆全量 8 万+ 数据
+            let start = page * INTEL_PAGE_SIZE;
+            let end = (start + INTEL_PAGE_SIZE).min(matched);
+            let mut entries: Vec<(&'static str, String, Color32)> =
+                Vec::with_capacity(end - start);
+            {
+                let g = self.shared.lock().unwrap();
+                let sets: [(&'static str, &std::collections::HashSet<String>, Color32); 4] = [
+                    ("IP", &g.intel.ips, c_blue()),
+                    ("域名", &g.intel.domains, c_blue()),
+                    ("URL", &g.intel.urls, c_yellow()),
+                    ("SHA-256", &g.intel.sha256, c_red()),
+                ];
+                let mut idx = 0usize;
+                for (label, set, col) in sets {
+                    if kind != "全部" && kind != label {
+                        continue;
+                    }
+                    for value in set {
+                        if !q.is_empty() && !value.to_ascii_lowercase().contains(&q) {
+                            continue;
+                        }
+                        if idx >= start && idx < end {
+                            entries.push((label, value.clone(), col));
+                        }
+                        idx += 1;
+                        if idx >= end {
+                            break;
+                        }
+                    }
+                    if idx >= end {
+                        break;
+                    }
+                }
+            }
+            // 磁贴网格：按面板宽度自适应列数，与蜜罐列表一致
+            let avail = ui.available_width().max(240.0);
+            let gap = 8.0_f32;
+            let min_tile = 300.0_f32;
+            let cols = (((avail + gap) / (min_tile + gap)).floor() as usize).max(1);
+            let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32).max(140.0);
+            for chunk in entries.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, value, col) in chunk {
+                        if ioc_tile(ui, label, value, *col, tile_w) {
+                            ui.output_mut(|o| o.copied_text = value.clone());
+                            copied_ioc = Some(value.clone());
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            if page_count > 1 {
+                if let Some(p) = list_pager(
+                    ui,
+                    page,
+                    page_count,
+                    &format!("共 {matched} 条 IOC · 每页 {} 条", INTEL_PAGE_SIZE),
+                ) {
+                    self.intel_page = p;
+                }
             }
         });
         if let Some(t) = copied_ioc {
@@ -1914,10 +2047,20 @@ impl RansomGuardApp {
             ord.then_with(|| pa.process_id.cmp(&pb.process_id))
         });
 
+        let selected_pid = self.proc_selected;
+        let scroll_target = self.proc_scroll_to;
+        // 选中的进程若排在前 300 行之外，临时置顶，保证「定位进程」后始终可见并高亮
+        if let Some(sel) = selected_pid {
+            if let Some(pos) = rows.iter().position(|(p, _)| p.process_id == sel) {
+                if pos >= 299 {
+                    let row = rows.remove(pos);
+                    rows.insert(0, row);
+                }
+            }
+        }
         let mut shown_count = 0usize;
         let mut header_click: Option<ProcSort> = None;
         let mut clicked_pid: Option<u32> = None;
-        let selected_pid = self.proc_selected;
         {
             egui::Grid::new("proc_grid")
                 .num_columns(9)
@@ -1980,17 +2123,29 @@ impl RansomGuardApp {
                     ui.end_row();
                     let mut count = 0;
                     for (p, act) in &rows {
+                        let is_selected = selected_pid == Some(p.process_id);
+                        let row_bg = ui.painter().add(egui::Shape::Noop);
                         let path = p.executable_path.clone().unwrap_or_default();
                         let cmd = p.command_line.clone().unwrap_or_default();
                         let reason = d.danger.get(&p.process_id);
                         let base_col = if reason.is_some() { c_red() } else { c_text() };
-                        ui.label(RichText::new(format!("{}", p.process_id)).size(12.0).color(base_col));
+                        let pid_resp = ui.label(
+                            RichText::new(if is_selected {
+                                format!("▶ {}", p.process_id)
+                            } else {
+                                format!("{}", p.process_id)
+                            })
+                            .size(12.0)
+                            .strong()
+                            .color(if is_selected { c_accent() } else { base_col }),
+                        );
+                        let mut row_rect = pid_resp.rect;
                         let name_resp = ui.selectable_label(
-                            selected_pid == Some(p.process_id),
+                            false,
                             RichText::new(truncate(&p.name, 22))
                                 .size(12.0)
                                 .strong()
-                                .color(base_col),
+                                .color(if is_selected { c_accent() } else { base_col }),
                         );
                         let hover = if cmd.is_empty() {
                             path.clone()
@@ -2002,6 +2157,10 @@ impl RansomGuardApp {
                         } else {
                             format!("{hover}（点击查看详情）")
                         });
+                        row_rect = row_rect.union(name_resp.rect);
+                        if is_selected && scroll_target == Some(p.process_id) {
+                            name_resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if name_resp.clicked() {
                             clicked_pid = Some(p.process_id);
                         }
@@ -2082,15 +2241,39 @@ impl RansomGuardApp {
                                 }),
                         )
                         .on_hover_text("能耗（瓦特）/ GPU 利用率");
-                        match reason {
+                        let risk_resp = match reason {
                             Some(r) => {
-                                ui.label(RichText::new(r).size(11.0).strong().color(c_red()));
+                                ui.label(RichText::new(r).size(11.0).strong().color(c_red()))
                             }
                             None => {
-                                ui.label(RichText::new("未命中").size(11.0).color(c_green()));
+                                ui.label(RichText::new("未命中").size(11.0).color(c_green()))
                             }
-                        }
+                        };
+                        row_rect = row_rect.union(risk_resp.rect);
                         ui.end_row();
+                        if is_selected {
+                            // 选中行整行高亮：半透明强调底色 + 描边 + 左侧竖条，定位后一眼可见
+                            let rect = row_rect.expand2(egui::vec2(10.0, 4.0));
+                            ui.painter().set(
+                                row_bg,
+                                egui::Shape::rect_filled(
+                                    rect,
+                                    Rounding::same(7.0),
+                                    with_alpha(c_accent(), 36),
+                                ),
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                Rounding::same(7.0),
+                                Stroke::new(1.0_f32, with_alpha(c_accent(), 190)),
+                            );
+                            let bar = egui::Rect::from_min_size(
+                                rect.min + egui::vec2(1.0, 3.0),
+                                egui::vec2(3.0, (rect.height() - 6.0).max(4.0)),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, Rounding::same(2.0), c_accent());
+                        }
                         count += 1;
                         shown_count += 1;
                         if count >= 300 {
@@ -2105,6 +2288,9 @@ impl RansomGuardApp {
                     self.proc_sort = kind;
                     self.proc_sort_desc = !matches!(kind, ProcSort::Name | ProcSort::Pid);
                 }
+            }
+            if self.proc_scroll_to.is_some() {
+                self.proc_scroll_to = None;
             }
             if let Some(pid) = clicked_pid {
                 self.proc_selected = if self.proc_selected == Some(pid) {
@@ -2323,11 +2509,11 @@ impl RansomGuardApp {
                 .fill(c_card())
                 .rounding(Rounding::same(12.0))
                 .stroke(Stroke::new(1.0_f32, with_alpha(col, 130)))
+                .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
                             RichText::new(chain.severity.label())
                                 .size(11.5)
@@ -2340,28 +2526,25 @@ impl RansomGuardApp {
                                 .strong()
                                 .color(c_text()),
                         );
-                        ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!("{} 个事件", chain.total_events))
                                 .size(11.0)
                                 .color(c_muted()),
                         );
                     });
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(&chain.reason)
-                                .size(11.0)
-                                .color(c_muted()),
-                        );
-                    });
-                    // 快捷操作单独成行并右对齐，左右各留内边距，避免窄窗口/长标题下最右侧按钮贴边被裁切
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(&chain.reason)
+                            .size(11.0)
+                            .color(c_muted()),
+                    );
+                    // 快捷操作单独成行并右对齐，外框内边距已保证两侧不贴边
+                    ui.add_space(8.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), 26.0),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            ui.add_space(14.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let mut qbtn = |label: &str, tip: &str| {
                                 ui.add(
                                     egui::Button::new(
@@ -2411,34 +2594,57 @@ impl RansomGuardApp {
                         },
                     );
                     if is_expanded {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
+                        ui.add_space(10.0);
+                        let (sep, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 1.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            sep,
+                            Rounding::same(0.0),
+                            with_alpha(c_border(), 160),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "链路详情 · 主进程 PID {} · {} 个节点",
+                                pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                                chain.nodes.len()
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(c_accent()),
+                        );
+                        if let Some(p) = &path {
+                            ui.add_space(2.0);
                             ui.label(
-                                RichText::new(format!(
-                                    "链路详情 · 主进程 PID {} · {} 个节点",
-                                    pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-                                    chain.nodes.len()
-                                ))
-                                .size(11.5)
-                                .strong()
-                                .color(c_accent()),
+                                RichText::new(format!("主路径 {}", truncate(p, 140)))
+                                    .size(10.5)
+                                    .color(c_muted()),
                             );
-                            if let Some(p) = &path {
-                                ui.label(
-                                    RichText::new(format!("路径 {}", truncate(p, 72)))
-                                        .size(11.0)
-                                        .color(c_muted()),
-                                );
-                            }
-                        });
+                        }
+                        ui.add_space(8.0);
                         egui::Frame::none()
                             .fill(c_card2())
                             .rounding(Rounding::same(8.0))
                             .stroke(Stroke::new(1.0_f32, c_border()))
-                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 for (i, n) in chain.nodes.iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(9.0);
+                                        let (line, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 1.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            line,
+                                            Rounding::same(0.0),
+                                            with_alpha(c_border(), 120),
+                                        );
+                                        ui.add_space(9.0);
+                                    }
                                     let ncol = severity_color(n.severity);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -2465,7 +2671,9 @@ impl RansomGuardApp {
                                                 .color(c_text()),
                                         );
                                     });
+                                    ui.add_space(2.0);
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         ui.add_space(18.0);
                                         ui.label(
                                             RichText::new(&n.sub)
@@ -2485,11 +2693,12 @@ impl RansomGuardApp {
                                     });
                                 }
                             });
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
+                    } else {
+                        ui.add_space(4.0);
                     }
-                    ui.add_space(6.0);
                     draw_flow_chain(ui, ctx, chain);
-                    ui.add_space(8.0);
+                    ui.add_space(2.0);
                 });
             if toggle_expand {
                 self.expanded_chain = if is_expanded {
@@ -2501,8 +2710,11 @@ impl RansomGuardApp {
             if focus_pid {
                 if let Some(p) = pid {
                     self.tab = Tab::Process;
+                    self.proc_filter.clear();
+                    self.proc_only_abnormal = false;
                     self.proc_selected = Some(p);
-                    self.show_toast(format!("已定位到活动监视进程 PID {p}"), false);
+                    self.proc_scroll_to = Some(p);
+                    self.show_toast(format!("已定位并选中活动监视进程 PID {p}"), false);
                 }
             }
             if kill_req {
@@ -3361,7 +3573,12 @@ impl RansomGuardApp {
         let page_count = ((filtered.len() + CANARY_PAGE_SIZE - 1) / CANARY_PAGE_SIZE).max(1);
         let mut page = self.canary_page.min(page_count - 1);
         if page_count > 1 {
-            if let Some(p) = canary_pager(ui, page, page_count, filtered.len()) {
+            if let Some(p) = list_pager(
+                ui,
+                page,
+                page_count,
+                &format!("共 {} 个诱饵 · 每页 {} 个", filtered.len(), CANARY_PAGE_SIZE),
+            ) {
                 page = p;
             }
             ui.add_space(6.0);
@@ -3408,7 +3625,12 @@ impl RansomGuardApp {
             ui.add_space(8.0);
         }
         if page_count > 1 {
-            if let Some(p) = canary_pager(ui, page, page_count, filtered.len()) {
+            if let Some(p) = list_pager(
+                ui,
+                page,
+                page_count,
+                &format!("共 {} 个诱饵 · 每页 {} 个", filtered.len(), CANARY_PAGE_SIZE),
+            ) {
                 self.canary_page = p;
             }
             ui.add_space(4.0);
@@ -6449,7 +6671,8 @@ fn fit_text_width(s: &str, max_w: f32, font_size: f32) -> String {
 /// 绘制单条事件流向链：从左到右分层节点 + 贝塞尔连线 + 流动光点
 fn draw_flow_chain(ui: &mut egui::Ui, ctx: &egui::Context, chain: &FlowChain) {
     let avail_w = ui.available_width().max(200.0);
-    let pad = 12.0_f32;
+    // 卡片外框已统一留内边距，这里只保留 1px 防止节点描边被裁剪
+    let pad = 1.0_f32;
     let usable_w = (avail_w - pad * 2.0).max(120.0);
     let node_h = 74.0_f32;
     let headroom = 36.0_f32;
@@ -7632,34 +7855,50 @@ fn proc_sort_value(sort: ProcSort, p: &ProcInfo, act: Option<&ProcActivity>) -> 
 /// 蜜罐列表分页大小（避免 1000+ 诱饵一次性渲染卡顿）
 const CANARY_PAGE_SIZE: usize = 120;
 
-/// 蜜罐分页条：返回新的页码（用户点击翻页时）
-fn canary_pager(ui: &mut egui::Ui, page: usize, page_count: usize, total: usize) -> Option<usize> {
+/// IOC 浏览分页大小（避免 8 万+ IOC 一次性渲染卡顿）
+const INTEL_PAGE_SIZE: usize = 60;
+
+/// 通用分页条：返回新的页码（用户点击翻页时）
+fn list_pager(ui: &mut egui::Ui, page: usize, page_count: usize, summary: &str) -> Option<usize> {
     let mut next = page;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(
-            RichText::new(format!(
-                "共 {total} 个诱饵 · 第 {}/{} 页 · 每页 {} 个",
-                page + 1,
-                page_count,
-                CANARY_PAGE_SIZE
-            ))
-            .size(11.5)
-            .color(c_muted()),
+            RichText::new(format!("{summary} · 第 {}/{} 页", page + 1, page_count))
+                .size(11.5)
+                .color(c_muted()),
         );
-        if ui
-            .add_enabled(page > 0, egui::Button::new(RichText::new("上一页").size(11.5)))
-            .clicked()
-        {
-            next = page - 1;
-        }
-        if ui
-            .add_enabled(
-                page + 1 < page_count,
-                egui::Button::new(RichText::new("下一页").size(11.5)),
-            )
-            .clicked()
-        {
-            next = page + 1;
+        if page_count > 1 {
+            if ui
+                .add_enabled(page > 0, egui::Button::new(RichText::new("首页").size(11.5)))
+                .clicked()
+            {
+                next = 0;
+            }
+            if ui
+                .add_enabled(page > 0, egui::Button::new(RichText::new("上一页").size(11.5)))
+                .clicked()
+            {
+                next = page - 1;
+            }
+            if ui
+                .add_enabled(
+                    page + 1 < page_count,
+                    egui::Button::new(RichText::new("下一页").size(11.5)),
+                )
+                .clicked()
+            {
+                next = page + 1;
+            }
+            if ui
+                .add_enabled(
+                    page + 1 < page_count,
+                    egui::Button::new(RichText::new("末页").size(11.5)),
+                )
+                .clicked()
+            {
+                next = page_count - 1;
+            }
         }
     });
     if next != page {
@@ -7667,6 +7906,85 @@ fn canary_pager(ui: &mut egui::Ui, page: usize, page_count: usize, total: usize)
     } else {
         None
     }
+}
+
+/// 聚合源成功子源 chip：子源名称 + 各自 IOC 数
+fn sub_chip(ui: &mut egui::Ui, name: &str, count: usize, width: f32) {
+    let chip_h = 24.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, chip_h), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, Rounding::same(6.0), c_card());
+    p.rect_stroke(
+        rect,
+        Rounding::same(6.0),
+        Stroke::new(1.0_f32, with_alpha(c_green(), 55)),
+    );
+    let count_txt = count.to_string();
+    let count_w = count_txt.len() as f32 * 6.0 + 2.0;
+    let name_max_w = (width - 22.0 - count_w).max(20.0);
+    p.text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        fit_text_width(name, name_max_w, 10.5),
+        FontId::proportional(10.5),
+        c_text(),
+    );
+    p.text(
+        egui::pos2(rect.right() - 8.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        count_txt,
+        FontId::proportional(10.5),
+        c_accent(),
+    );
+    resp.on_hover_text(format!("{name} · {count} IOC"));
+}
+
+/// IOC 磁贴：左侧类型徽标 + IOC 值，悬停高亮，点击复制
+fn ioc_tile(ui: &mut egui::Ui, kind: &str, value: &str, color: Color32, width: f32) -> bool {
+    let tile_h = 34.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, tile_h), egui::Sense::click());
+    let hovered = resp.hovered();
+    let bg = if hovered { c_card_hover() } else { c_card2() };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, Rounding::same(8.0), bg);
+    p.rect_stroke(
+        rect,
+        Rounding::same(8.0),
+        Stroke::new(
+            1.0_f32,
+            if hovered {
+                with_alpha(color, 190)
+            } else {
+                c_border()
+            },
+        ),
+    );
+    let badge_w = 48.0_f32;
+    let badge_rect = egui::Rect::from_min_size(
+        rect.min + egui::vec2(6.0, 7.0),
+        egui::vec2(badge_w, tile_h - 14.0),
+    );
+    p.rect_filled(badge_rect, Rounding::same(5.0), with_alpha(color, 28));
+    p.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        kind,
+        FontId::proportional(10.0),
+        color,
+    );
+    let text_x = badge_rect.right() + 8.0;
+    let max_w = (rect.right() - 10.0 - text_x).max(40.0);
+    p.text(
+        egui::pos2(text_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        fit_text_width(value, max_w, 11.0),
+        FontId::proportional(11.0),
+        c_text(),
+    );
+    if hovered {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(format!("{value}\n点击复制")).clicked()
 }
 
 /// 蜜罐诱饵卡片：状态点 + 文件名 + 状态 + 目录类型/大小，被访问/攻击时追加进程行，双击复制完整路径
@@ -8604,6 +8922,7 @@ mod layout_tests {
             proc_sort_desc: true,
             proc_only_abnormal: false,
             proc_selected: None,
+            proc_scroll_to: None,
             expanded_chain: None,
             alert_filter: None,
             settings_draft: settings.clone(),
@@ -8628,6 +8947,7 @@ mod layout_tests {
             intel_search: String::new(),
             intel_type_filter: "全部".to_string(),
             intel_show_subs: false,
+            intel_page: 0,
             doc_shots: None,
         }
     }

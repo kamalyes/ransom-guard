@@ -1,11 +1,28 @@
 //! macOS launchd plist 解析 / macOS launchd plist parsing
 
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::model::ServiceInfo;
 
-/// 扫描 launchd plist，提取持久化程序路径用于检测
+/// 扫描 launchd plist，提取持久化程序路径用于检测（30 秒 TTL 缓存，减少每 2 秒重复读盘）
 pub fn collect_launchd_services() -> Vec<ServiceInfo> {
+    static CACHE: OnceLock<Mutex<(Instant, Vec<ServiceInfo>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), Vec::new())));
+    if let Ok(g) = cache.lock() {
+        if g.0.elapsed() < Duration::from_secs(30) {
+            return g.1.clone();
+        }
+    }
+    let out = scan_launchd_services();
+    if let Ok(mut g) = cache.lock() {
+        *g = (Instant::now(), out.clone());
+    }
+    out
+}
+
+fn scan_launchd_services() -> Vec<ServiceInfo> {
     let mut dirs: Vec<PathBuf> = vec![
         PathBuf::from("/Library/LaunchAgents"),
         PathBuf::from("/Library/LaunchDaemons"),

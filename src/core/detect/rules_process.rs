@@ -29,7 +29,7 @@ pub(super) fn detect_processes(
         // 0) 威胁情报恶意哈希：命中订阅 IOC 或在线信誉缓存中的恶意哈希
         let intel_hit = if s.settings.intel_enabled && !s.intel.sha256.is_empty() {
             p.executable_path.as_deref().and_then(|path| {
-                let hash = crate::core::intel::file_sha256_cached(path)?;
+                let hash = crate::core::intel::file_sha256_cached_or_queue(path)?;
                 s.intel.is_bad_hash(&hash).map(|reason| (hash, reason))
             })
         } else {

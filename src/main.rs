@@ -933,7 +933,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 后台采集 + 检测线程
     {
         let s2 = shared.clone();
-        thread::spawn(move || loop {
+        thread::spawn(move || {
+            // 启动错峰：让窗口先完成首帧绘制与字体加载，再开始首轮采集与检测
+            if !demo {
+                thread::sleep(Duration::from_millis(1500));
+            }
+            loop {
             let settings = { s2.lock().unwrap().settings.clone() };
             match collect::collect_snapshot(&settings) {
                 Ok(snap) => {
@@ -956,6 +961,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 到期封禁决策自动解除（Decision TTL）
             bouncer::purge_expired(&s2);
             thread::sleep(Duration::from_secs(2));
+            }
         });
     }
 
@@ -988,6 +994,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !demo {
         let s2 = shared.clone();
         thread::spawn(move || {
+            // 启动缓冲：安装后首次启动优先保证界面流畅，情报同步稍后在后台慢速进行
+            thread::sleep(Duration::from_secs(12));
             let mut last: Option<std::time::Instant> = None;
             loop {
                 let (enabled, refresh_secs) = {

@@ -470,6 +470,10 @@ fn write_canaries(dirs: &[String], overwrite: bool) -> usize {
                 }
             }
             count += 1;
+            // 分片写入并短暂让出，避免启动瞬间 1000+ 文件集中落盘造成磁盘抖动
+            if count % 24 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         }
     }
     count
