@@ -543,7 +543,7 @@ struct ShotScene {
     kind: ShotKind,
 }
 
-const DOC_SHOT_SCENES: [ShotScene; 14] = [
+const DOC_SHOT_SCENES: [ShotScene; 15] = [
     // 顺序与左侧导航从上到下完全一致
     ShotScene { name: "01-overview", kind: ShotKind::Png },
     ShotScene { name: "02-flow", kind: ShotKind::Png },
@@ -551,11 +551,12 @@ const DOC_SHOT_SCENES: [ShotScene; 14] = [
     ShotScene { name: "04-checks", kind: ShotKind::Png },
     ShotScene { name: "05-canaries", kind: ShotKind::Png },
     ShotScene { name: "06-intel", kind: ShotKind::Png },
-    ShotScene { name: "07-virus", kind: ShotKind::Png },
-    ShotScene { name: "08-activity", kind: ShotKind::Png },
-    ShotScene { name: "09-network", kind: ShotKind::Png },
-    ShotScene { name: "10-response", kind: ShotKind::Png },
-    ShotScene { name: "11-settings", kind: ShotKind::Png },
+    ShotScene { name: "07-activity", kind: ShotKind::Png },
+    ShotScene { name: "08-virus", kind: ShotKind::Png },
+    ShotScene { name: "09-behavior", kind: ShotKind::Png },
+    ShotScene { name: "10-network", kind: ShotKind::Png },
+    ShotScene { name: "11-response", kind: ShotKind::Png },
+    ShotScene { name: "12-settings", kind: ShotKind::Png },
     ShotScene {
         name: "demo-bigscreen",
         kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
@@ -871,6 +872,9 @@ impl RansomGuardApp {
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
+            // 截图统一使用「深渊红」主题，展示与主视觉一致的恐怖氛围
+            theme::set_kind(theme::ThemeKind::Abyss);
+            install_style(&cc.egui_ctx);
             app.doc_shots = Some(DocShots {
                 dir,
                 index: 0,
@@ -880,6 +884,18 @@ impl RansomGuardApp {
                 next_at: Instant::now(),
             });
             app.doc_shot_apply(0);
+            // 截图模式提前采集本进程行为画像，保证「进程行为」页面有完整内容
+            let pid = std::process::id();
+            app.behavior_pid = Some(pid);
+            app.behavior_pid_input = pid.to_string();
+            app.shared.lock().unwrap().behavior_running = true;
+            let shared = app.shared.clone();
+            std::thread::spawn(move || {
+                let b = crate::core::behavior::collect(&shared, pid);
+                let mut g = shared.lock().unwrap();
+                g.behavior = Some(b);
+                g.behavior_running = false;
+            });
         }
         // 启动后后台检查一次新版本（演示 / 截图 / 显式关闭时不打扰）
         if !app.settings_draft.demo
@@ -976,25 +992,26 @@ impl RansomGuardApp {
             3 => Tab::Checks,
             4 => Tab::Canaries,
             5 => Tab::Intel,
-            6 => Tab::Virus,
-            7 => Tab::Process,
-            8 => Tab::Network,
-            9 => Tab::Response,
-            10 => Tab::Settings,
+            6 => Tab::Process,
+            7 => Tab::Virus,
+            8 => Tab::Behavior,
+            9 => Tab::Network,
+            10 => Tab::Response,
+            11 => Tab::Settings,
             _ => Tab::Overview,
         };
         // 活动监视页：选中本进程，展示详情面板与挂起 / 恢复入口
-        if idx == 7 {
+        if idx == 6 {
             let pid = std::process::id();
             self.proc_selected = Some(pid);
             self.proc_filter.clear();
             self.proc_only_abnormal = false;
         }
         match idx {
-            11 => {
+            12 => {
                 self.big_screen = true;
             }
-            12 => {
+            13 => {
                 self.lock_cleared_for = 0;
                 // 截图用：注入一条真实结构的勒索告警，展示「勒索现场」（仅截图模式触发）
                 let pid = std::process::id();
@@ -1010,7 +1027,7 @@ impl RansomGuardApp {
                     "doc-shot-ransom-scene".to_string(),
                 );
             }
-            13 => {
+            14 => {
                 // 彩蛋截图：关闭大屏红色预警分支，让暴走彩蛋遮罩可展示
                 self.settings_draft.shield_enabled = false;
                 self.big_screen = true;
@@ -8703,6 +8720,21 @@ impl RansomGuardApp {
                     String::new(),
                     "策略、监控目录与后缀配置",
                 );
+                // 侧栏底部骷髅水印：只在深渊红主题显示，作为氛围点缀而非干扰内容
+                let panel = ui.max_rect();
+                if panel.height() > 420.0
+                    && theme::current_kind() == theme::ThemeKind::Abyss
+                {
+                    let size = (panel.width() * 0.40).clamp(56.0, 92.0);
+                    draw_skull(
+                        &ui.painter_at(panel),
+                        egui::Rect::from_center_size(
+                            egui::pos2(panel.center().x, panel.bottom() - size * 0.78),
+                            egui::vec2(size, size * 1.16),
+                        ),
+                        18,
+                    );
+                }
             });
 
         // 顶部状态栏
@@ -8715,6 +8747,18 @@ impl RansomGuardApp {
                     [r.left_bottom(), r.right_bottom()],
                     Stroke::new(1.0_f32, c_border()),
                 );
+                // 高危时顶栏底部呼吸红线，形成持续的压迫提示
+                if d.risk >= 60 {
+                    let t = ui.ctx().input(|i| i.time) as f32;
+                    let pulse = ((t * 2.4).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                    ui.painter().line_segment(
+                        [r.left_bottom(), r.right_bottom()],
+                        Stroke::new(
+                            1.5,
+                            Color32::from_rgba_unmultiplied(255, 59, 92, (55.0 + pulse * 75.0) as u8),
+                        ),
+                    );
+                }
                 // 显式留出上下内边距，避免左上角标题贴顶
                 let content = egui::Rect::from_min_max(
                     egui::pos2(r.left(), r.top() + 12.0),
@@ -8920,6 +8964,8 @@ impl RansomGuardApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(c_bg()))
             .show(ctx, |ui| {
+                // 全场景恐怖氛围层：铺在所有页面内容之下，风险越高压迫感越强
+                horror_ambience(ui, ui.max_rect(), d.risk);
                 if self.tab == Tab::Process {
                     egui::Frame::none()
                         .inner_margin(egui::Margin::symmetric(14.0, 14.0))
@@ -13364,9 +13410,69 @@ fn is_ransom_alert(a: &Alert) -> bool {
         .any(|k| a.title.contains(k) || a.detail.contains(k))
 }
 
+/// 全场景恐怖氛围层：风险驱动的血红光晕 + 骷髅水印 + 扫描线 + 警戒条纹
+///
+/// 只画在页面背景上（内容卡片绘制在其上），不改变任何交互与可读性；
+/// 浅色主题自动跳过，保证明亮场景仍然清爽。
+fn horror_ambience(ui: &egui::Ui, rect: egui::Rect, risk: u8) {
+    if theme::current_kind().is_light() || rect.width() < 360.0 || rect.height() < 240.0 {
+        return;
+    }
+    let p = ui.painter_at(rect);
+    let t = ui.ctx().input(|i| i.time) as f32;
+
+    // 顶部渐变压暗：让内容从顶部平滑过渡到深色背景
+    let band_h = (rect.height() * 0.16).max(60.0);
+    let mut step = 0.0;
+    while step < band_h {
+        let f = step / band_h;
+        let a = (6.0 * (1.0 - f)).max(0.0) as u8;
+        if a > 0 {
+            p.line_segment(
+                [
+                    egui::pos2(rect.left(), rect.top() + step),
+                    egui::pos2(rect.right(), rect.top() + step),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(6, 1, 4, a)),
+            );
+        }
+        step += 2.0;
+    }
+    // 高危：底部警戒条纹 + 边框脉冲
+    if risk >= 60 {
+        let pulse = ((t * 2.1).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let line = Color32::from_rgba_unmultiplied(255, 59, 92, (30.0 + pulse * 45.0) as u8);
+        p.rect_stroke(rect.shrink(1.0), Rounding::same(0.0), Stroke::new(1.0, line));
+        draw_hazard_stripes(&p, rect, t);
+    }
+}
+
+/// 底部警戒条纹（黑红斜纹，缓慢流动）
+fn draw_hazard_stripes(p: &egui::Painter, rect: egui::Rect, t: f32) {
+    let h = 5.0;
+    let step = 18.0;
+    let bob = (t * 10.0) % step;
+    let top = rect.bottom() - h;
+    p.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), h)),
+        Rounding::same(0.0),
+        Color32::from_rgba_unmultiplied(52, 8, 16, 110),
+    );
+    let mut x = rect.left() - step + bob;
+    while x < rect.right() {
+        p.line_segment(
+            [
+                egui::pos2(x, top),
+                egui::pos2(x + h, top + h),
+            ],
+            Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 77, 106, 70)),
+        );
+        x += step;
+    }
+}
+
 /// 绘制低透明度骷髅水印
-fn draw_skull(p: &egui::Painter, r: egui::Rect, alpha: u8) {
-    let ink = Color32::from_rgba_unmultiplied(143, 164, 196, alpha);
+fn draw_skull(p: &egui::Painter, r: egui::Rect, alpha: u8) {    let ink = Color32::from_rgba_unmultiplied(143, 164, 196, alpha);
     let dark = Color32::from_rgba_unmultiplied(6, 4, 7, alpha.saturating_add(120));
     p.circle_filled(
         egui::pos2(r.center().x, r.top() + r.height() * 0.40),

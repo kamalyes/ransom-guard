@@ -234,7 +234,8 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
         ));
         s.virus_update_hours = 24;
     }
-    let theme = s.theme.trim().to_ascii_lowercase();    if ["slate", "aurora", "violet", "ember", "light"].contains(&theme.as_str()) {
+    let theme = s.theme.trim().to_ascii_lowercase();
+    if ["slate", "aurora", "violet", "ember", "abyss", "light"].contains(&theme.as_str()) {
         s.theme = theme;
     } else {
         if !theme.is_empty() {

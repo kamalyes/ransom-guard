@@ -13,15 +13,17 @@ pub enum ThemeKind {
     Aurora,
     Violet,
     Ember,
+    Abyss,
     Light,
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 5] = [
+    pub const ALL: [ThemeKind; 6] = [
         ThemeKind::Slate,
         ThemeKind::Aurora,
         ThemeKind::Violet,
         ThemeKind::Ember,
+        ThemeKind::Abyss,
         ThemeKind::Light,
     ];
 
@@ -31,6 +33,7 @@ impl ThemeKind {
             ThemeKind::Aurora => "aurora",
             ThemeKind::Violet => "violet",
             ThemeKind::Ember => "ember",
+            ThemeKind::Abyss => "abyss",
             ThemeKind::Light => "light",
         }
     }
@@ -40,6 +43,7 @@ impl ThemeKind {
             "aurora" => ThemeKind::Aurora,
             "violet" => ThemeKind::Violet,
             "ember" => ThemeKind::Ember,
+            "abyss" => ThemeKind::Abyss,
             "light" => ThemeKind::Light,
             _ => ThemeKind::Slate,
         }
@@ -51,6 +55,7 @@ impl ThemeKind {
             ThemeKind::Aurora => "极光青",
             ThemeKind::Violet => "暗夜紫",
             ThemeKind::Ember => "暖阳琥珀",
+            ThemeKind::Abyss => "深渊红",
             ThemeKind::Light => "浅色明亮",
         }
     }
@@ -64,7 +69,8 @@ impl ThemeKind {
             ThemeKind::Slate => ThemeKind::Aurora,
             ThemeKind::Aurora => ThemeKind::Violet,
             ThemeKind::Violet => ThemeKind::Ember,
-            ThemeKind::Ember => ThemeKind::Light,
+            ThemeKind::Ember => ThemeKind::Abyss,
+            ThemeKind::Abyss => ThemeKind::Light,
             ThemeKind::Light => ThemeKind::Slate,
         }
     }
@@ -135,6 +141,23 @@ impl ThemeKind {
                 green: Color32::from_rgb(52, 211, 153),
                 blue: Color32::from_rgb(96, 165, 250),
             },
+            ThemeKind::Abyss => Palette {
+                // 深渊红：接近 README 主视觉的血黑底，卡片与文字保留足够明度差
+                bg: Color32::from_rgb(10, 6, 9),
+                panel: Color32::from_rgb(7, 4, 7),
+                card: Color32::from_rgb(28, 15, 22),
+                card2: Color32::from_rgb(38, 19, 25),
+                card_hover: Color32::from_rgb(52, 26, 35),
+                border: Color32::from_rgb(78, 36, 52),
+                text: Color32::from_rgb(249, 241, 244),
+                muted: Color32::from_rgb(203, 176, 185),
+                accent: Color32::from_rgb(255, 59, 92),
+                accent_dim: Color32::from_rgb(64, 12, 24),
+                red: Color32::from_rgb(255, 77, 106),
+                yellow: Color32::from_rgb(255, 184, 48),
+                green: Color32::from_rgb(64, 224, 170),
+                blue: Color32::from_rgb(56, 214, 240),
+            },
             ThemeKind::Light => Palette {
                 bg: Color32::from_rgb(243, 246, 251),
                 panel: Color32::from_rgb(233, 238, 246),
@@ -180,7 +203,8 @@ pub fn current_kind() -> ThemeKind {
         1 => ThemeKind::Aurora,
         2 => ThemeKind::Violet,
         3 => ThemeKind::Ember,
-        4 => ThemeKind::Light,
+        4 => ThemeKind::Abyss,
+        5 => ThemeKind::Light,
         _ => ThemeKind::Slate,
     }
 }
@@ -191,7 +215,8 @@ pub fn set_kind(kind: ThemeKind) {
         ThemeKind::Aurora => 1,
         ThemeKind::Violet => 2,
         ThemeKind::Ember => 3,
-        ThemeKind::Light => 4,
+        ThemeKind::Abyss => 4,
+        ThemeKind::Light => 5,
     };
     CURRENT.store(idx, Ordering::Relaxed);
 }
