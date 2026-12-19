@@ -714,7 +714,8 @@ pub fn download_asset(
         serde_json::to_vec(&meta).unwrap_or_default(),
     );
 
-    let mut emit = |phase: Phase, downloaded: u64, total: u64, speed: u64, message: String| {        let mut p = base.clone();
+    let mut emit = |phase: Phase, downloaded: u64, total: u64, speed: u64, message: String| {
+        let mut p = base.clone();
         p.phase = phase;
         p.downloaded = downloaded;
         p.total = total.max(downloaded);
