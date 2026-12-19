@@ -920,12 +920,10 @@ impl RansomGuardApp {
 
     /// 应用内升级：后台线程跑「断点续传下载 → SHA256 校验 → 前 hook → 覆盖安装 → 后 hook」
     fn spawn_upgrade(&self, info: update::UpdateInfo) {
-        let opts = {
-            let s = self.shared.lock().unwrap().settings.clone();
-            update::UpgradeOptions {
-                pre_hook: s.update_pre_hook,
-                post_hook: s.update_post_hook,
-            }
+        // 直接取界面草稿：用户刚填写的 hook 不必先保存就能随本次升级生效
+        let opts = update::UpgradeOptions {
+            pre_hook: self.settings_draft.update_pre_hook.clone(),
+            post_hook: self.settings_draft.update_post_hook.clone(),
         };
         let state = self.update_state.clone();
         if let Ok(mut g) = state.lock() {
@@ -8674,6 +8672,21 @@ impl RansomGuardApp {
                             _ => None,
                         }) {
                             if chip_click(ui, &format!("可升级 v{ver}"), c_green()) {
+                                self.tab = Tab::Settings;
+                            }
+                        }
+                        // 升级进行中/已完成时展示进度 chip，点击回到升级卡片
+                        let installing = self.update_state.lock().ok().and_then(|g| match &*g {
+                            UpdateState::Installing(p) => Some((p.fraction(), p.done)),
+                            _ => None,
+                        });
+                        if let Some((frac, done)) = installing {
+                            let label = if done {
+                                "升级完成 · 待重启".to_string()
+                            } else {
+                                format!("升级中 {:.0}%", frac * 100.0)
+                            };
+                            if chip_click(ui, &label, c_accent()) {
                                 self.tab = Tab::Settings;
                             }
                         }
