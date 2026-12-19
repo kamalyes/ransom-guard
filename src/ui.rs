@@ -734,6 +734,9 @@ pub struct RansomGuardApp {
     virus_key_input: String,
     /// 首次启动引导当前步骤；None 表示不展示
     onboarding: Option<usize>,
+    /// 勒索现场当前展示的告警 ID 与进入时间（用于入场动画）
+    ransom_shown_for: u64,
+    ransom_since: Instant,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -811,6 +814,8 @@ impl RansomGuardApp {
             virus_import_input: String::new(),
             virus_key_input: String::new(),
             onboarding,
+            ransom_shown_for: 0,
+            ransom_since: Instant::now(),
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -860,6 +865,19 @@ impl RansomGuardApp {
             }
             11 => {
                 self.lock_cleared_for = 0;
+                // 截图用：注入一条真实结构的勒索告警，展示「勒索现场」（仅截图模式触发）
+                let pid = std::process::id();
+                self.shared.lock().unwrap().raise(
+                    Severity::Critical,
+                    "文件",
+                    "蜜罐文件被批量改名（疑似加密，T1486）",
+                    &format!(
+                        "路径 /Users/kamalyes/Documents/finance/2026-Q4-forecast.xlsx.locked · 进程 ransom-guard (PID {pid})"
+                    ),
+                    Some(pid),
+                    Some("198.51.100.66".to_string()),
+                    "doc-shot-ransom-scene".to_string(),
+                );
             }
             12 => {
                 // 彩蛋截图：关闭大屏红色预警分支，让暴走彩蛋遮罩可展示
@@ -7272,6 +7290,547 @@ impl RansomGuardApp {
     }
 
     /// 绘制主界面并返回主滚动区域指标（id、内容尺寸、视口区域、当前纵向偏移），供布局测试验证
+    /// 勒索现场：由真实严重勒索告警驱动的全屏应急界面
+    /// 展示真实证据（最近命中路径 / 事件速率 / 封禁决策）与真实进程挂起状态，
+    /// 按钮直接调用真实处置（SIGSTOP / SIGCONT / 结束进程 / 封禁 C2）。
+    fn draw_ransom_scene(
+        &mut self,
+        ctx: &egui::Context,
+        d: &Data,
+        alert: &Alert,
+        max_crit_id: u64,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if self.ransom_shown_for != alert.id {
+            self.ransom_shown_for = alert.id;
+            self.ransom_since = Instant::now();
+        }
+        let screen = ctx.screen_rect();
+        let t = ctx.input(|i| i.time) as f32;
+        let elapsed = self.ransom_since.elapsed().as_secs_f32();
+        let pid = alert.pid;
+        let name = pid
+            .and_then(|p| {
+                d.procs
+                    .iter()
+                    .find(|x| x.process_id == p)
+                    .map(|x| x.name.clone())
+            })
+            .unwrap_or_else(|| "未知进程".into());
+        let suspended = pid.and_then(platform::process_suspended).unwrap_or(false);
+
+        // 真实证据：最近可疑命中 + 严重告警中提取到的文件路径
+        let mut evidence: Vec<String> = Vec::new();
+        if !d.last_file_hit.is_empty() {
+            evidence.push(d.last_file_hit.clone());
+        }
+        for a in d.alerts.iter().rev() {
+            if let Some(p) = crate::model::flow::extract_path_from_detail(&a.detail) {
+                if !evidence.iter().any(|x| x == &p) {
+                    evidence.push(p);
+                }
+            }
+            if evidence.len() >= 5 {
+                break;
+            }
+        }
+        let blocked = d.decisions.iter().filter(|x| x.active).count();
+        let forensics = alert.auto_action.contains("取证");
+
+        const TXT: Color32 = Color32::from_rgb(232, 237, 247);
+        const MUTED: Color32 = Color32::from_rgb(147, 160, 184);
+        const RED: Color32 = Color32::from_rgb(255, 45, 77);
+        const RED_SOFT: Color32 = Color32::from_rgb(255, 150, 162);
+        const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
+        const BLUE: Color32 = Color32::from_rgb(56, 189, 248);
+        let card_bg: Color32 = Color32::from_rgba_unmultiplied(11, 13, 20, 238);
+        let card_line: Color32 = Color32::from_rgba_unmultiplied(255, 70, 95, 120);
+
+        let mut do_suspend = false;
+        let mut do_resume = false;
+        let mut do_kill = false;
+        let mut do_block = false;
+        let mut go_alerts = false;
+        let mut ack = false;
+
+        egui::Area::new(egui::Id::new("ransom_scene"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .movable(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, Rounding::same(0.0), Color32::from_rgb(5, 6, 10));
+                // 红色威压：从右上角扩散，低透明度叠加避免盖住文字
+                let cx = rect.left() + rect.width() * 0.78;
+                let cy = rect.top() + rect.height() * 0.20;
+                for i in 0..8 {
+                    let r = rect.width() * (0.06 + i as f32 * 0.042);
+                    let a = (16.0 - i as f32 * 1.4).max(2.0) as u8;
+                    painter.circle_filled(
+                        egui::pos2(cx, cy),
+                        r,
+                        Color32::from_rgba_unmultiplied(255, 30, 60, a),
+                    );
+                }
+                // 扫描线 + 骷髅水印
+                let mut y = rect.top();
+                while y < rect.bottom() {
+                    painter.line_segment(
+                        [
+                            egui::pos2(rect.left(), y),
+                            egui::pos2(rect.right(), y),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 7)),
+                    );
+                    y += 3.0;
+                }
+                // 暗角：四周压暗，保证正文对比度
+                painter.rect_filled(
+                    rect,
+                    Rounding::same(0.0),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+                );
+                draw_skull(
+                    &painter,
+                    egui::Rect::from_min_size(
+                        egui::pos2(
+                            rect.right() - rect.width() * 0.20,
+                            rect.top() - rect.height() * 0.04,
+                        ),
+                        egui::vec2(rect.width() * 0.17, rect.height() * 0.24),
+                    ),
+                    26,
+                );
+
+                let k = (rect.width() / 1400.0).clamp(0.72, 1.15);
+                ui.allocate_ui_at_rect(
+                    rect.shrink2(egui::vec2(48.0 * k, 28.0 * k)),
+                    |ui| {
+                        ui.set_width(rect.width() - 96.0 * k);
+                        // 顶部：来源 + 实时告警
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("RansomGuard").size(15.0 * k).strong().color(BLUE));
+                            ui.label(
+                                RichText::new("· 勒索现场")
+                                    .size(15.0 * k)
+                                    .color(MUTED),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let blink = ((t * 3.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+                                ui.label(
+                                    RichText::new("● 实时告警")
+                                        .size(11.5 * k)
+                                        .strong()
+                                        .color(mix(RED_SOFT, RED, blink)),
+                                );
+                                ui.label(
+                                    RichText::new(&alert.time).size(11.5 * k).color(MUTED),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0 * k);
+                        // 标题：真实状态决定文案
+                        ui.label(
+                            RichText::new(if suspended {
+                                "勒索行为已被就地冻结"
+                            } else {
+                                "勒索行为正在发生"
+                            })
+                            .size((if rect.width() > 1180.0 { 38.0 } else { 26.0 }) * k)
+                            .strong()
+                            .color(if suspended { RED_SOFT } else { RED }),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · PID {} · {}",
+                                alert.title,
+                                pid.map(|p| p.to_string())
+                                    .unwrap_or_else(|| "—".into()),
+                                truncate(&alert.detail, 96)
+                            ))
+                            .size(11.0 * k)
+                            .color(MUTED),
+                        );
+                        ui.add_space(10.0 * k);
+                        // 攻击链：真实进程 / 真实判定 / 真实 ATT&CK / 真实外联
+                        let nodes: [(&str, String, bool); 4] = [
+                            (
+                                "01 · 入口 / 落地进程",
+                                format!("{} · PID {}", truncate(&name, 14), pid.map(|p| p.to_string()).unwrap_or_else(|| "—".into())),
+                                pid.is_some(),
+                            ),
+                            ("02 · 行为判定", truncate(&alert.title, 18), true),
+                            (
+                                "03 · 批量加密",
+                                if alert.attack.is_empty() {
+                                    truncate(&alert.category, 16)
+                                } else {
+                                    alert.attack.join(" · ")
+                                },
+                                true,
+                            ),
+                            (
+                                "04 · 外联 C2",
+                                alert.ip.clone().unwrap_or_else(|| "未发现外联".into()),
+                                alert.ip.is_some(),
+                            ),
+                        ];
+                        ui.horizontal(|ui| {
+                            // 间距全部手动控制，避免默认 item_spacing 叠加导致 4 张卡溢出右边缘
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let gap = 8.0 * k;
+                            let card_w = ((ui.available_width() - gap * 3.0) / 4.0).max(110.0);
+                            for (i, (ttl, sub, hit)) in nodes.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(gap);
+                                }
+                                egui::Frame::none()
+                                    .fill(if *hit {
+                                        Color32::from_rgba_unmultiplied(30, 12, 18, 235)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(16, 18, 24, 235)
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if *hit {
+                                            Color32::from_rgba_unmultiplied(255, 60, 85, 150)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(120, 140, 180, 70)
+                                        },
+                                    ))
+                                    .rounding(Rounding::same(10.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0 * k, 8.0 * k))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w - 20.0 * k);
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(*ttl).size(9.0 * k).color(MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(sub)
+                                                    .size(11.0 * k)
+                                                    .strong()
+                                                    .color(if *hit { RED_SOFT } else { MUTED }),
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                        ui.add_space(10.0 * k);
+                        // 主体两栏：真实证据 / 真实处置状态
+                        let body_h = (ui.available_height() - 52.0 * k)
+                            .min(300.0 * k)
+                            .max(140.0);
+                        ui.columns(2, |cols| {
+                            let col_w = cols[0].available_width();
+                            egui::Frame::none()
+                                .fill(card_bg)
+                                .stroke(Stroke::new(1.0, card_line))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(egui::Margin::same(12.0 * k))
+                                .show(&mut cols[0], |ui| {
+                                    ui.set_width(col_w - 24.0 * k);
+                                    ui.set_min_height(body_h - 24.0 * k);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("加密现场 · 实时证据")
+                                                .size(12.0 * k)
+                                                .strong()
+                                                .color(TXT),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(if suspended {
+                                                        "FROZEN · SIGSTOP"
+                                                    } else {
+                                                        "ACTIVE"
+                                                    })
+                                                    .size(10.0 * k)
+                                                    .strong()
+                                                    .color(if suspended { BLUE } else { RED }),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0 * k);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "可疑变更 {} 次 · 当前 {} 次/秒 · 已封禁 {} 条出站",
+                                            d.file_suspicious, d.file_rate, blocked
+                                        ))
+                                        .size(10.5 * k)
+                                        .color(MUTED),
+                                    );
+                                    ui.add_space(4.0 * k);
+                                    // 实时加密信号强度（按事件速率，真实值）
+                                    let rate = d.file_rate as f32;
+                                    let strength = (rate / 40.0).clamp(0.03, 1.0);
+                                    let (bar, _) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 8.0 * k),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        bar,
+                                        Rounding::same(4.0),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                                    );
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            bar.min,
+                                            egui::vec2(bar.width() * strength, bar.height()),
+                                        ),
+                                        Rounding::same(4.0),
+                                        RED,
+                                    );
+                                    ui.add_space(8.0 * k);
+                                    if evidence.is_empty() {
+                                        ui.label(
+                                            RichText::new("暂无文件路径证据")
+                                                .size(10.5 * k)
+                                                .color(MUTED),
+                                        );
+                                    }
+                                    for p in evidence.iter().take(5) {
+                                        ui.label(
+                                            RichText::new(format!("› {}", truncate(p, 52)))
+                                                .size(10.5 * k)
+                                                .color(Color32::from_rgb(200, 170, 178)),
+                                        );
+                                    }
+                                    ui.add_space(6.0 * k);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "进程 {} · {} · 镜像校验后才会执行处置",
+                                            truncate(&name, 18),
+                                            if suspended {
+                                                "STOPPED（已冻结）"
+                                            } else {
+                                                "RUNNING（未冻结）"
+                                            }
+                                        ))
+                                        .size(10.0 * k)
+                                        .color(MUTED),
+                                    );
+                                });
+                            egui::Frame::none()
+                                .fill(card_bg)
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 110)))
+                                .rounding(Rounding::same(12.0))
+                                .inner_margin(egui::Margin::same(12.0 * k))
+                                .show(&mut cols[1], |ui| {
+                                    ui.set_width(col_w - 24.0 * k);
+                                    ui.set_min_height(body_h - 24.0 * k);
+                                    ui.label(
+                                        RichText::new("处置接管")
+                                            .size(12.0 * k)
+                                            .strong()
+                                            .color(TXT),
+                                    );
+                                    ui.add_space(8.0 * k);
+                                    let steps: [(bool, &str, String); 5] = [
+                                        (true, "文件行为命中勒索特征", truncate(&alert.title, 14)),
+                                        (
+                                            !d.flow_chains.is_empty(),
+                                            "攻击链已关联",
+                                            format!("{} 条链路", d.flow_chains.len()),
+                                        ),
+                                        (
+                                            suspended,
+                                            "进程挂起",
+                                            if suspended {
+                                                "SIGSTOP 已生效".into()
+                                            } else {
+                                                "待执行".into()
+                                            },
+                                        ),
+                                        (
+                                            blocked > 0,
+                                            "出站封禁",
+                                            if blocked > 0 {
+                                                format!("{blocked} 条生效")
+                                            } else {
+                                                "未封禁".into()
+                                            },
+                                        ),
+                                        (
+                                            forensics,
+                                            "自动取证",
+                                            if forensics { "已留存".into() } else { "未触发".into() },
+                                        ),
+                                    ];
+                                    for (ok, label, note) in steps.iter() {
+                                        ui.horizontal(|ui| {
+                                            let (r, _) = ui.allocate_exact_size(
+                                                egui::vec2(14.0 * k, 14.0 * k),
+                                                egui::Sense::hover(),
+                                            );
+                                            let col = if *ok { GREEN } else { MUTED };
+                                            ui.painter().circle_stroke(
+                                                r.center(),
+                                                6.0 * k,
+                                                Stroke::new(1.2, col),
+                                            );
+                                            if *ok {
+                                                ui.painter().circle_filled(r.center(), 3.0 * k, col);
+                                            }
+                                            ui.label(
+                                                RichText::new(*label).size(10.8 * k).color(TXT),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(note)
+                                                            .size(9.5 * k)
+                                                            .color(MUTED),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0 * k);
+                                    }
+                                    ui.add_space(4.0 * k);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} 次可疑写入已阻断",
+                                            d.file_suspicious
+                                        ))
+                                        .size(20.0 * k)
+                                        .strong()
+                                        .color(if d.file_suspicious > 0 { GREEN } else { TXT }),
+                                    );
+                                    ui.label(
+                                        RichText::new("数据保留在本机，处置动作写入审计哈希链")
+                                            .size(9.5 * k)
+                                            .color(MUTED),
+                                    );
+                                });
+                        });
+                        ui.add_space(12.0 * k);
+                        // 真实现场摘要：待处理告警 / 诱饵 / 攻击链 / 生效封禁
+                        ui.horizontal(|ui| {
+                            let stats: [(&str, String); 4] = [
+                                (
+                                    "待处理告警",
+                                    format!(
+                                        "{}",
+                                        d.alerts.iter().filter(|a| !a.acknowledged).count()
+                                    ),
+                                ),
+                                ("蜜罐诱饵", format!("{}", d.canaries.len())),
+                                ("攻击链", format!("{}", d.flow_chains.len())),
+                                ("生效封禁", format!("{}", blocked)),
+                            ];
+                            for (i, (label, value)) in stats.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(30.0 * k);
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(value).size(18.0 * k).strong().color(TXT),
+                                    );
+                                    ui.label(RichText::new(*label).size(9.0 * k).color(MUTED));
+                                });
+                            }
+                        });
+                        ui.add_space((ui.available_height() - 40.0 * k).max(8.0));
+                        // 真实处置按钮
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            let btn = |ui: &mut egui::Ui,
+                                       label: &str,
+                                       fill: Color32,
+                                       txt: Color32,
+                                       enabled: bool|
+                             -> bool {
+                                ui.add_enabled(
+                                    enabled,
+                                    egui::Button::new(
+                                        RichText::new(label).size(11.5 * k).strong().color(txt),
+                                    )
+                                    .fill(fill)
+                                    .rounding(Rounding::same(7.0))
+                                    .min_size(egui::vec2(0.0, 30.0 * k)),
+                                )
+                                .clicked()
+                            };
+                            if suspended {
+                                if btn(
+                                    ui,
+                                    "恢复进程 SIGCONT",
+                                    Color32::from_rgba_unmultiplied(20, 40, 60, 235),
+                                    BLUE,
+                                    pid.is_some(),
+                                ) {
+                                    do_resume = true;
+                                }
+                            } else if btn(
+                                ui,
+                                "挂起进程 SIGSTOP",
+                                Color32::from_rgba_unmultiplied(20, 40, 60, 235),
+                                BLUE,
+                                pid.is_some(),
+                            ) {
+                                do_suspend = true;
+                            }
+                            if btn(ui, "结束进程", Color32::from_rgba_unmultiplied(60, 12, 22, 235), RED_SOFT, pid.is_some()) {
+                                do_kill = true;
+                            }
+                            if alert.ip.is_some()
+                                && btn(ui, "封禁 C2 出站", Color32::from_rgba_unmultiplied(60, 12, 22, 235), RED_SOFT, true)
+                            {
+                                do_block = true;
+                            }
+                            if btn(ui, "进入告警中心", Color32::from_rgba_unmultiplied(18, 22, 32, 235), TXT, true) {
+                                go_alerts = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if btn(ui, "已确认 · 解除现场", RED, Color32::from_rgb(20, 5, 10), true) {
+                                    ack = true;
+                                }
+                            });
+                        });
+                    },
+                );
+            });
+
+        if do_suspend {
+            if let Some(p) = pid {
+                self.apply_actions(vec![UiAction::Suspend(p)]);
+            }
+        }
+        if do_resume {
+            if let Some(p) = pid {
+                self.apply_actions(vec![UiAction::Resume(p)]);
+            }
+        }
+        if do_kill {
+            if let Some(p) = pid {
+                self.confirm = Some(ConfirmAction::Kill {
+                    pid: p,
+                    name: name.clone(),
+                });
+            }
+        }
+        if do_block {
+            if let Some(ip) = alert.ip.clone() {
+                actions.push(UiAction::Block(ip));
+            }
+        }
+        if go_alerts {
+            self.tab = Tab::Alerts;
+            self.lock_cleared_for = max_crit_id;
+        }
+        if ack {
+            self.lock_cleared_for = max_crit_id;
+            actions.push(UiAction::Ack(alert.id));
+        }
+        let _ = elapsed;
+    }
+
     fn draw_with_scroll_metrics(
         &mut self,
         ctx: &egui::Context,
@@ -7679,7 +8238,25 @@ impl RansomGuardApp {
             .filter(|a| !a.acknowledged && a.severity == Severity::Critical)
             .collect();
         let max_crit_id = crit_unacked.iter().map(|a| a.id).max().unwrap_or(0);
+        // 勒索现场：严重勒索告警触发的真实应急界面（真实证据 + 真实处置）
+        let ransom_alert = crit_unacked
+            .iter()
+            .find(|a| is_ransom_alert(a))
+            .map(|a| (*a).clone());
+        let ransom_active = settings_now.shield_enabled
+            && self.onboarding.is_none()
+            && ransom_alert
+                .as_ref()
+                .map(|a| a.id > self.lock_cleared_for)
+                .unwrap_or(false);
+        if ransom_active {
+            if let Some(a) = &ransom_alert {
+                self.draw_ransom_scene(ctx, &d, a, max_crit_id, &mut actions);
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         let lockdown = settings_now.shield_enabled
+            && !ransom_active
             && !crit_unacked.is_empty()
             && max_crit_id > self.lock_cleared_for
             && self.onboarding.is_none();
@@ -11958,6 +12535,82 @@ fn draw_sparkline(ui: &mut egui::Ui, hist: &[u8]) {
     }
 }
 
+/// 是否为勒索类严重告警（T1486 / T1485 / T1490，或标题/详情命中加密、蜜罐、批量改名）
+fn is_ransom_alert(a: &Alert) -> bool {
+    if a.severity != Severity::Critical {
+        return false;
+    }
+    if a.attack
+        .iter()
+        .any(|t| t == "T1486" || t == "T1485" || t == "T1490")
+    {
+        return true;
+    }
+    ["加密", "勒索", "蜜罐", "批量改名", "批量重命名", "批量删除"]
+        .iter()
+        .any(|k| a.title.contains(k) || a.detail.contains(k))
+}
+
+/// 绘制低透明度骷髅水印
+fn draw_skull(p: &egui::Painter, r: egui::Rect, alpha: u8) {
+    let ink = Color32::from_rgba_unmultiplied(143, 164, 196, alpha);
+    let dark = Color32::from_rgba_unmultiplied(6, 4, 7, alpha.saturating_add(120));
+    p.circle_filled(
+        egui::pos2(r.center().x, r.top() + r.height() * 0.40),
+        r.width() * 0.44,
+        ink,
+    );
+    p.rect_filled(
+        egui::Rect::from_center_size(
+            egui::pos2(r.center().x, r.top() + r.height() * 0.80),
+            egui::vec2(r.width() * 0.58, r.height() * 0.40),
+        ),
+        Rounding::same(r.width() * 0.06),
+        ink,
+    );
+    p.circle_filled(
+        egui::pos2(
+            r.center().x - r.width() * 0.18,
+            r.top() + r.height() * 0.36,
+        ),
+        r.width() * 0.11,
+        dark,
+    );
+    p.circle_filled(
+        egui::pos2(
+            r.center().x + r.width() * 0.18,
+            r.top() + r.height() * 0.36,
+        ),
+        r.width() * 0.11,
+        dark,
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(r.center().x, r.top() + r.height() * 0.46),
+            egui::pos2(
+                r.center().x - r.width() * 0.05,
+                r.top() + r.height() * 0.56,
+            ),
+            egui::pos2(
+                r.center().x + r.width() * 0.05,
+                r.top() + r.height() * 0.56,
+            ),
+        ],
+        dark,
+        Stroke::NONE,
+    ));
+    for i in -2..=2 {
+        let x = r.center().x + i as f32 * r.width() * 0.09;
+        p.line_segment(
+            [
+                egui::pos2(x, r.top() + r.height() * 0.66),
+                egui::pos2(x, r.top() + r.height() * 0.80),
+            ],
+            Stroke::new(r.width() * 0.025, dark),
+        );
+    }
+}
+
 fn alert_row(
     ui: &mut egui::Ui,
     a: &Alert,
@@ -12329,6 +12982,8 @@ mod layout_tests {
             virus_import_input: String::new(),
             virus_key_input: String::new(),
             onboarding: None,
+            ransom_shown_for: 0,
+            ransom_since: Instant::now(),
             doc_shots: None,
         }
     }
@@ -12570,6 +13225,45 @@ mod layout_tests {
                 );
                 let _ = id2;
             }
+        }
+    }
+
+    /// 勒索现场：小窗口与大窗口下均能渲染，且不改变当前页签
+    #[test]
+    fn ransom_scene_renders_on_small_and_large_windows() {
+        for (w, h) in [(900.0_f32, 620.0_f32), (1280.0, 800.0), (1680.0, 1000.0)] {
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            let mut app = test_app();
+            app.shared.lock().unwrap().alerts.push(Alert {
+                id: 9001,
+                time: "12:00:00".into(),
+                severity: Severity::Critical,
+                category: "文件".into(),
+                title: "蜜罐文件被批量改名（疑似加密）".into(),
+                detail: "路径 /Users/a/Documents/invoice.xlsx.locked".into(),
+                pid: Some(1003),
+                ip: Some("198.51.100.66".into()),
+                auto_action: "已结束进程 PID 1003".into(),
+                acknowledged: false,
+                attack: vec!["T1486".into()],
+            });
+            app.lock_cleared_for = 0;
+            app.tab = Tab::Overview;
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    let _ = app.draw_with_scroll_metrics(ctx);
+                });
+            }
+            assert!(
+                app.tab == Tab::Overview,
+                "{w}x{h}: 勒索现场不应改变当前页签"
+            );
         }
     }
 
