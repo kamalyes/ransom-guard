@@ -24,6 +24,19 @@ pub fn kill_process(pid: u32, _expected_exe: Option<&str>) -> Result<String, Str
     Err(format!("当前平台不支持结束进程 PID {pid}"))
 }
 
+pub fn suspend_process(pid: u32, _expected_exe: Option<&str>) -> Result<String, String> {
+    guard::ensure_killable(pid, _expected_exe)?;
+    Err(format!("当前平台不支持挂起进程 PID {pid}"))
+}
+
+pub fn resume_process(pid: u32, _expected_exe: Option<&str>) -> Result<String, String> {
+    Err(format!("当前平台不支持恢复进程 PID {pid}"))
+}
+
+pub fn process_suspended(_pid: u32) -> Option<bool> {
+    None
+}
+
 pub fn block_ip(ip: &str) -> Result<String, String> {
     let ip = guard::validate_ip(ip)?;
     Err(format!("当前平台不支持封禁出站 IP {ip}"))

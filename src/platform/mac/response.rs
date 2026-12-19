@@ -6,9 +6,10 @@ use std::process::{Command, Stdio};
 use crate::core::respond::guard;
 use crate::core::util::text::truncate;
 
-use super::proc::{kill_pid, pid_path};
+use super::proc::{kill_pid, pid_path, resume_pid, suspend_pid};
 
-pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+/// 处置前统一校验：拒绝受保护进程、校验 PID 当前镜像与预期一致（防 PID 复用）
+fn verify_identity(pid: u32, expected_exe: Option<&str>) -> Result<(), String> {
     guard::ensure_killable(pid, expected_exe)?;
     let expected = expected_exe
         .filter(|p| !p.trim().is_empty())
@@ -21,8 +22,27 @@ pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, Stri
             truncate(&actual, 160)
         ));
     }
+    Ok(())
+}
+
+pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+    verify_identity(pid, expected_exe)?;
     kill_pid(pid)?;
     Ok(format!("已结束进程 PID {pid}"))
+}
+
+/// 挂起进程（SIGSTOP）：保留内存现场，立即冻结其加密与外联行为，可随时恢复
+pub fn suspend_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+    verify_identity(pid, expected_exe)?;
+    suspend_pid(pid)?;
+    Ok(format!("已挂起进程 PID {pid}（可随时恢复）"))
+}
+
+/// 恢复被挂起的进程（SIGCONT）
+pub fn resume_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+    verify_identity(pid, expected_exe)?;
+    resume_pid(pid)?;
+    Ok(format!("已恢复进程 PID {pid}"))
 }
 
 /// macOS 通过 `/sbin/route` 添加黑洞路由实现单 IP 出站封禁（需要 root）

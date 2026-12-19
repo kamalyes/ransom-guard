@@ -12,11 +12,15 @@ use crate::constants::paths::default_watch_dirs;
 #[serde(default)]
 pub struct Settings {
     pub shield_enabled: bool,
+    /// 严重告警优先挂起进程（SIGSTOP，冻结后仍可恢复，与自动结束互斥）
+    pub auto_suspend: bool,
     pub auto_kill: bool,
     pub auto_block_ip: bool,
     /// 严重告警触发自动现场取证（进程内存转储 + 快照），默认开启
     pub auto_forensics: bool,
     pub demo: bool,
+    /// 首次启动引导是否已完成（完成或跳过后不再自动弹出）
+    pub onboarded: bool,
     pub blacklist: Vec<String>,
     pub watch_dirs: Vec<String>,
     pub watch_exts: Vec<String>,
@@ -89,10 +93,12 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             shield_enabled: true,
+            auto_suspend: false,
             auto_kill: true,
             auto_block_ip: true,
             auto_forensics: true,
             demo: false,
+            onboarded: false,
             blacklist: DEFAULT_BLACKLIST.iter().map(|s| (*s).to_string()).collect(),
             watch_dirs: default_watch_dirs(),
             watch_exts: DEFAULT_WATCH_EXTS.iter().map(|s| (*s).to_string()).collect(),
@@ -142,9 +148,11 @@ mod tests {
         let s = Settings::default();
         assert!(s.shield_enabled);
         assert!(s.auto_kill);
+        assert!(!s.auto_suspend);
         assert!(s.auto_block_ip);
         assert!(s.auto_forensics);
         assert!(!s.demo);
+        assert!(!s.onboarded);
         assert_eq!(s.burst_threshold, BURST_THRESHOLD_DEFAULT);
         assert!(!s.blacklist.is_empty());
         assert!(!s.watch_exts.is_empty());

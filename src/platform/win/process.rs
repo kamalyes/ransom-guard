@@ -78,6 +78,24 @@ pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, Stri
     }
 }
 
+/// Windows 通过挂起主线程实现冻结的能力暂未实现，明确返回不支持
+pub fn suspend_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+    guard::ensure_killable(pid, expected_exe)?;
+    Err(format!(
+        "Windows 暂不支持挂起进程 PID {pid}，请使用结束进程"
+    ))
+}
+
+/// Windows 暂无挂起能力，因此也不存在恢复
+pub fn resume_process(pid: u32, _expected_exe: Option<&str>) -> Result<String, String> {
+    Err(format!("Windows 暂不支持恢复进程 PID {pid}"))
+}
+
+/// Windows 暂不支持挂起状态查询
+pub fn process_suspended(_pid: u32) -> Option<bool> {
+    None
+}
+
 /// 查询 PID 的进程名与可执行文件路径（用于蜜罐事件进程归因）
 pub fn process_identity(pid: u32) -> Option<(String, String)> {
     use windows_sys::Win32::Foundation::CloseHandle;

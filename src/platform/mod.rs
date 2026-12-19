@@ -50,6 +50,21 @@ pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, Stri
     imp::kill_process(pid, expected_exe)
 }
 
+/// 挂起进程（SIGSTOP）：冻结其全部行为但不销毁现场，可随时恢复
+pub fn suspend_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+    imp::suspend_process(pid, expected_exe)
+}
+
+/// 恢复被挂起的进程（SIGCONT）
+pub fn resume_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
+    imp::resume_process(pid, expected_exe)
+}
+
+/// 查询进程是否处于挂起状态；不支持的平台返回 None
+pub fn process_suspended(pid: u32) -> Option<bool> {
+    imp::process_suspended(pid)
+}
+
 /// 安全封禁出站 IP：校验 IP 合法性后执行平台防火墙/路由封禁
 pub fn block_ip(ip: &str) -> Result<String, String> {
     imp::block_ip(ip)

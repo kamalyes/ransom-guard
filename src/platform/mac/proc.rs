@@ -1,9 +1,14 @@
 //! macOS 进程采集与原生身份接口 / macOS process collection and native identity
 
+use std::os::raw::c_int;
 use std::process::{Command, Stdio};
 
 use crate::core::util::text::truncate;
 use crate::model::ProcInfo;
+
+/// SIGSTOP（挂起） / SIGCONT（恢复），macOS 与 BSD 一致
+const SIGSTOP: c_int = 17;
+const SIGCONT: c_int = 19;
 
 /// 通过 `/bin/ps` 采集进程与命令行
 pub fn collect_processes() -> Result<Vec<ProcInfo>, String> {
@@ -100,6 +105,21 @@ pub(super) fn kill_pid(pid: u32) -> Result<(), String> {
     native::kill_pid(pid)
 }
 
+/// 向 PID 发送 SIGSTOP 挂起进程（保留现场、立即阻断加密与外联）
+pub(super) fn suspend_pid(pid: u32) -> Result<(), String> {
+    native::signal_pid(pid, SIGSTOP, "SIGSTOP")
+}
+
+/// 向 PID 发送 SIGCONT 恢复被挂起的进程
+pub(super) fn resume_pid(pid: u32) -> Result<(), String> {
+    native::signal_pid(pid, SIGCONT, "SIGCONT")
+}
+
+/// 查询进程是否处于挂起（SSTOP）状态；进程不存在或无权限时返回 None
+pub fn process_suspended(pid: u32) -> Option<bool> {
+    native::suspended(pid)
+}
+
 /// 判断 PID 对应进程是否存活
 pub fn process_alive(pid: u32) -> bool {
     native::process_exists(pid)
@@ -126,6 +146,13 @@ mod native {
     #[link(name = "proc")]
     extern "C" {
         fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
     }
 
     extern "C" {
@@ -170,6 +197,47 @@ mod native {
         let rc = unsafe { kill(pid as c_int, 0) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
+
+    /// 向进程发送指定信号（SIGSTOP / SIGCONT）
+    pub fn signal_pid(pid: u32, sig: c_int, name: &str) -> Result<(), String> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err("非法 PID".into());
+        }
+        let rc = unsafe { kill(pid as c_int, sig) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("{name} 失败: {}", std::io::Error::last_os_error()))
+        }
+    }
+
+    /// 通过 PROC_PIDTBSDINFO 读取进程状态，判断是否处于 SSTOP（挂起）
+    pub fn suspended(pid: u32) -> Option<bool> {
+        const PROC_PIDTBSDINFO: c_int = 3;
+        /// pbi_status 取值为 SSTOP 时表示进程已被挂起
+        const SSTOP: u32 = 4;
+        /// struct proc_bsdinfo 在 64 位 macOS 上为 136 字节
+        const BSDINFO_SIZE: usize = 136;
+        if pid == 0 || pid > i32::MAX as u32 {
+            return None;
+        }
+        let mut buf = [0u8; BSDINFO_SIZE];
+        let n = unsafe {
+            proc_pidinfo(
+                pid as c_int,
+                PROC_PIDTBSDINFO,
+                0,
+                buf.as_mut_ptr() as *mut c_void,
+                BSDINFO_SIZE as c_int,
+            )
+        };
+        if n != BSDINFO_SIZE as c_int {
+            return None;
+        }
+        // pbi_status 位于结构体偏移 4，为小端 u32
+        let status = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        Some(status == SSTOP)
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +254,25 @@ mod tests {
         assert_eq!(procs[1].parent_process_id, 640);
         assert_eq!(procs[2].executable_path.as_deref(), Some("/Applications/My App.app/Contents/MacOS/App"));
         assert_eq!(procs[2].name, "App");
+    }
+
+    #[test]
+    fn suspend_and_resume_child() {
+        use std::time::Duration;
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(process_suspended(pid), Some(false));
+        suspend_pid(pid).expect("suspend");
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(process_suspended(pid), Some(true));
+        resume_pid(pid).expect("resume");
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(process_suspended(pid), Some(false));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

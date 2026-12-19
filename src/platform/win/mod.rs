@@ -19,7 +19,10 @@ pub use collect::collect_snapshot;
 pub use persist::persistence_watch_dirs;
 pub use patches::{install_patches, scan_patches};
 pub use posture::collect_posture;
-pub use process::{kill_process, process_alive, process_identity};
+pub use process::{
+    kill_process, process_alive, process_identity, process_suspended, resume_process,
+    suspend_process,
+};
 pub use response::{block_ip, reveal_path, unblock_ip, unshare_path};
 
 /// 读取代码签名（仅 macOS 支持，Windows 返回 None）

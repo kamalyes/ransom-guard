@@ -14,7 +14,7 @@ pub fn apply_actions(shared: &Arc<Mutex<Shared>>, settings: &Settings, actions: 
     if settings.demo || !settings.shield_enabled {
         return;
     }
-    let mut killed: HashSet<u32> = HashSet::new();
+    let mut handled: HashSet<u32> = HashSet::new();
     let mut blocked: HashSet<String> = HashSet::new();
     for a in actions {
         // 仅对严重告警自动处置；高危告警交由人工确认，降低误杀/误封风险
@@ -24,7 +24,13 @@ pub fn apply_actions(shared: &Arc<Mutex<Shared>>, settings: &Settings, actions: 
         let mut done: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         if let Some(pid) = a.pid {
-            if settings.auto_kill && killed.insert(pid) {
+            // 挂起优先于结束：先冻结行为，把最终处置权交回人工（可随时恢复）
+            if settings.auto_suspend && handled.insert(pid) {
+                match platform::suspend_process(pid, a.expected_exe.as_deref()) {
+                    Ok(msg) => done.push(format!("{msg}，可在活动监视中恢复或结束")),
+                    Err(e) => failed.push(format!("挂起 PID {pid}: {e}")),
+                }
+            } else if settings.auto_kill && handled.insert(pid) {
                 match platform::kill_process(pid, a.expected_exe.as_deref()) {
                     Ok(msg) => done.push(msg),
                     Err(e) => failed.push(format!("结束 PID {pid}: {e}")),

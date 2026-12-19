@@ -302,14 +302,25 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                             refresh_risk(&mut s);
                         }
                         if let Some(p) = plist_hit {
+                            // BlockBlock 风格：解析启动项内容与签名，给出可解释的可疑原因
+                            let detail = super::persistence::inspect(Path::new(&p));
+                            let (sev, title) = if detail.suspicious() {
+                                (Severity::Critical, "launchd 持久化新增可疑启动项")
+                            } else {
+                                (Severity::High, "launchd 持久化配置变更")
+                            };
                             s.raise_tagged(
-                                Severity::High,
+                                sev,
                                 "持久化",
-                                "launchd 持久化配置变更",
-                                &format!("plist: {}", truncate(&p, 220)),
+                                title,
+                                &format!(
+                                    "plist: {} | {}",
+                                    truncate(&p, 150),
+                                    truncate(&detail.summary(), 320)
+                                ),
                                 None,
                                 None,
-                                format!("plist:{}:{bucket}", p),
+                                format!("plist:{}:{}:{bucket}", p, detail.fingerprint()),
                                 vec!["T1543.001".into()],
                             );
                             refresh_risk(&mut s);

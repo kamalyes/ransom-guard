@@ -8,6 +8,11 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-0f172a)
 ![Rust](https://img.shields.io/badge/Rust-2021-2563eb?logo=rust&logoColor=white)
 ![Version](https://img.shields.io/badge/version-0.2.0-34d399)
+
+![RansomGuard：加密进行到 87% 时被就地冻结](docs/images/hero.png)
+
+> 蜜罐诱饵触发 → 行为链判定 → `SIGSTOP` 挂起 → 封禁 C2 → 取证留痕，全程 1 秒内，文件零丢失
+
 ---
 
 ## 为什么是 RansomGuard
@@ -15,12 +20,26 @@
 - **行为优先，不依赖单一特征库**：从进程、命令行、持久化、网络、文件与蜜罐六个维度识别勒索攻击链
 - **本地病毒库 + 全量哈希**：内置近一年公开情报的真实恶意样本 SHA-256（4300+）与文本检测规则，支持在线更新、本地导入与情报同步；填入 MalwareBazaar 免费 Auth-Key 可一键拉取全量库（数十万条，8 字节前缀索引，百万条常驻约 8 MB）
 - **规则全外置**：命令特征、安全自检策略、macOS 代码签名策略均以 YAML 维护在 `rules/`，改规则不用重新编译
-- **不只是告警**：严重威胁自动内存取证 → 结束进程 → 封禁出站 IP，并通过钉钉 / 企业微信机器人实时通知
+- **不只是告警**：严重威胁自动内存取证 → 挂起 / 结束进程 → 封禁出站 IP，并通过钉钉 / 企业微信机器人实时通知
+- **先冻结再判断**：可对可疑进程一键 `SIGSTOP` 冻结，立即阻断加密与外联并保留内存现场，随时 `SIGCONT` 恢复；自动处置支持「优先挂起」策略，比直接结束更保守、可回溯
 - **可解释的攻击链**：内置事件关联流水线，把「进程落地 → 持久化 → 外联 → 加密」串成可视化事件流向
 - **真正能看的安全大屏**：深色石板风界面、全屏实时大屏、未处理严重告警全屏红色预警锁定，还有一只会暴走的小守卫
 - **双平台完整交付**：图形化安装向导、开机自启后台守护、看门狗自愈、Windows / macOS 开箱即用
 - **类 EDR 自我防护 + 离线授权码**：安装后程序包与自启配置不可被其它应用删除 / 卸载 / 篡改，卸载与关闭防护需校验本机 Ed25519 签名授权码
 - **面向集群的架构骨架**：Agent / Master / Control / 远程面板，Agent 出站连接，前端只访问 Control
+
+## 下载与安装（3 步，无需编译）
+
+1. 在 [Releases](https://github.com/kamalyes/ransom-guard/releases) 下载对应平台压缩包
+   - macOS（Apple Silicon）：`RansomGuard-0.2.0-macOS-arm64.zip`
+   - Windows x64：`RansomGuard-0.2.0-Windows-x64.zip`
+2. 安装
+   - **macOS**：解压后把 `Ransom Guard.app` 拖进「应用程序」；未签名包首次打开请右键 → 打开，或执行
+     `xattr -dr com.apple.quarantine "/Applications/Ransom Guard.app"` 后再双击
+   - **Windows**：解压后运行 `ransom-guard-setup.exe`，按向导选择安装位置与开机自启
+3. 打开应用，跟着「新手引导」走完 5 步即可开始防护：总览 → 蜜罐诱饵 → 告警中心 → 活动监视 → 设置
+
+> 首次启动会自动弹出 5 步引导（自动切换页面），完成或跳过后不再打扰；想重看请到「防护设置 → 重新查看新手引导」。
 
 ## 界面预览（有图有真相）
 
@@ -76,7 +95,9 @@
 | **蜜罐诱饵** | 每个监控目录部署 336 个诱饵（通用 36 个 + 中间件/ERP 主题 300 个，默认三目录约 1000+ 个）：覆盖数据库（MySQL / PostgreSQL / Oracle / SQL Server / MongoDB）、Redis、Kafka、ClickHouse、常用中间件（Elasticsearch / ZooKeeper / RabbitMQ / Nacos / etcd / MinIO / RocketMQ / Nginx）及金蝶（EAS / K3 / 云星空）、用友（U8 / NC / YonBIP）账套备份与配置文件，隐藏蜜罐盒内使用真实业务文件名；SHA-256 内容指纹校验 + Shannon 熵采样；「蜜罐访问与攻击溯源」按攻击者进程聚合画像（PID、命中次数、涉及分类、最近目标与命令行），自动映射攻击阶段与 ATT&CK 技术（数据破坏 T1486 / 凭据收集 T1552 / 诱饵探测 T1005），支持搜索/分类筛选时间线、导出溯源报告 JSON 及 `--canary-report [--json] [--top N]` 命令行分析；「蜜罐诱饵」页面支持分类筛选、分页、搜索、双击复制路径并一键重新部署 |
 | **行为场景引擎** | CrowdSec 风格 leaky bucket：全局 10 秒突发、目录级批量重命名 / 删除，distinct 去重 + blackhole 冷却，降低单文件反复写入误报 |
 | **事件流向关联** | 按同 PID（2 小时）、父子 / 同进程树（1 小时）、同源 IP（30 分钟）、文件事件（60 秒）自动成链，贝塞尔箭头 + 流动光点展示攻击路径；每条链路提供快捷操作：展开详情（全部节点 / PID / 路径）、定位进程（跳转活动监视并选中 PID）、结束进程、取消共享（移除匹配网络共享点 / 停止 SMB 文件共享服务）、打开位置（Finder / 资源管理器定位） |
-| **持久化监控** | Windows 7045 新服务事件、服务可疑路径、`schtasks /create`；macOS LaunchAgents / LaunchDaemons plist 扫描与目录变更监听 |
+| **持久化监控** | Windows 7045 新服务事件、服务可疑路径、`schtasks /create`；macOS LaunchAgents / LaunchDaemons plist 深度分析（`Label` / 启动目标 / 参数 / `RunAtLoad` / 代码签名），启动目标落在临时目录、共享目录、缓存目录或本身是脚本时升级为严重告警；目录变更实时监听 |
+| **进程挂起与恢复** | 选中进程一键 `SIGSTOP` 冻结（可逆止损，保留内存现场），`SIGCONT` 恢复；挂起状态直接读内核 `PROC_PIDTBSDINFO`，不依赖本地缓存；执行前校验进程镜像防 PID 复用；自动处置支持「优先挂起」并与「自动结束」互斥 |
+| **首次启动引导** | 5 步自动切页的引导浮层（总览 / 蜜罐 / 告警 / 活动监视 / 设置），完成或跳过后写入配置不再弹出，可在设置页重新查看 |
 | **安全自检 / 漏洞预警** | Wazuh SCA 风格外置策略：5 分钟缓存采集 OS 补丁、SMBv1、RDP、WinRM、防火墙、Defender、IIS、监听端口、IOC 残留，macOS 检查 SIP / FileVault / Gatekeeper |
 | **自动打补丁** | 安全自检页支持「扫描可用更新」与「立即打补丁」；开启自动打补丁后按 1–168 小时周期在后台安装系统更新（macOS `softwareupdate --install --all --agree-to-license`，Windows Update COM 接口），需管理员 / root 权限；部分更新需重启生效，失败生成补丁管理告警并写入审计日志；CLI `--patch-scan [--json]` / `--patch-install [--json]` |
 | **启动与后台性能优化** | 窗口首帧优先绘制：首轮采集错峰延迟 1.5 秒、威胁情报自动同步延迟 12 秒、蜜罐部署延迟 800 毫秒并分片写入；全放行代码签名策略跳过逐进程 `codesign`；进程文件哈希改为后台慢速预热队列（每文件间隔 120ms，用户 / 临时路径优先），检测热路径只读缓存；macOS launchd plist 扫描 30 秒 TTL 缓存；本机 `--check` 单轮采集+检测由约 9.8 秒降至约 0.9 秒 |
@@ -562,6 +583,12 @@ docs/                       # 概览、架构、规则格式与参考资料
 2. `cargo test` 与 `cargo run -- --demo --check` 必须通过
 3. 涉及规则或行为变更时同步更新 `docs/overview.md` 与对应文档
 4. 提交 PR 时说明变更动机、影响面与验证方式
+
+## 商用授权与支持
+
+- 本仓库以 MIT 协议开源，可自由用于商业环境
+- 需要**商用授权、定制开发、私有化部署、安全评估或二次开发支持**，请在本仓库 [Issues](https://github.com/kamalyes/ransom-guard/issues) 留言并注明「商用咨询」，会按留言顺序跟进
+- 请勿在 Issues 中提交任何授权码、私钥、客户数据或生产环境凭证
 
 ## 许可证
 

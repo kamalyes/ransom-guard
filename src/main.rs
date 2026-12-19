@@ -60,6 +60,7 @@ fn acquire_instance_lock(path: PathBuf) -> Result<Option<InstanceLock>, String> 
 /// 构造只读诊断配置：关闭自动处置、自动取证与外发通知，避免诊断动作误杀/误封本机进程
 fn read_only_settings(shared: &Arc<Mutex<Shared>>) -> Settings {
     let mut settings = shared.lock().unwrap().settings.clone();
+    settings.auto_suspend = false;
     settings.auto_kill = false;
     settings.auto_block_ip = false;
     settings.auto_forensics = false;
@@ -237,6 +238,7 @@ fn run_memory_scan(
         reports.push(memscan::scan_process(pid, &patterns));
     } else {
         let mut ro = settings.clone();
+        ro.auto_suspend = false;
         ro.auto_kill = false;
         ro.auto_block_ip = false;
         ro.auto_forensics = false;

@@ -447,6 +447,8 @@ enum UiAction {
     Ack(u64),
     Unack(u64),
     Kill(u32),
+    Suspend(u32),
+    Resume(u32),
     Block(String),
     Unblock(u64),
     FocusPid(u32),
@@ -547,6 +549,67 @@ const DOC_SHOT_SCENES: [ShotScene; 13] = [
     ShotScene {
         name: "demo-pet-egg",
         kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
+    },
+];
+
+/// 首次启动引导的单个步骤：每一步自动切换到对应页面，边看边学
+struct OnboardStep {
+    tab: Tab,
+    title: &'static str,
+    lead: &'static str,
+    points: [&'static str; 3],
+}
+
+const ONBOARDING_STEPS: [OnboardStep; 5] = [
+    OnboardStep {
+        tab: Tab::Overview,
+        title: "欢迎使用 Ransom Guard",
+        lead: "一套开箱即用的终端勒索防护：实时监控、行为判定、自动处置与取证留痕。",
+        points: [
+            "左侧是功能入口，顶栏实时显示风险等级与待处理告警",
+            "首次启动即自动布防，无需额外配置就能开始防护",
+            "所有处置动作都会写入审计日志，可随时追溯",
+        ],
+    },
+    OnboardStep {
+        tab: Tab::Canaries,
+        title: "第一道防线 · 蜜罐诱饵",
+        lead: "程序会在监控目录里布置随机命名的诱饵文件，正常软件不会碰它们。",
+        points: [
+            "诱饵被写入、改名或删除，立即判定为勒索行为",
+            "结合勒索后缀与目录内批量改名 / 删除突发做二次确认",
+            "诱饵与校验值全部本地生成，不联网、不上传",
+        ],
+    },
+    OnboardStep {
+        tab: Tab::Alerts,
+        title: "第二道防线 · 行为告警",
+        lead: "每条告警都带 ATT&CK 编号、证据链与处置建议，避免「只报不解释」。",
+        points: [
+            "自动关联同进程、父子进程与时间相邻事件，还原攻击链",
+            "严重告警可触发全屏锁定、自动取证与自动处置",
+            "支持一键导出告警与取证包，便于复盘与上报",
+        ],
+    },
+    OnboardStep {
+        tab: Tab::Process,
+        title: "第三道防线 · 处置与恢复",
+        lead: "选中可疑进程即可冻结或结束；挂起是可逆的，先止损再判断。",
+        points: [
+            "挂起进程（SIGSTOP）立即阻断加密与外联，并保留内存现场",
+            "结束进程需二次确认，且校验进程镜像，避免 PID 复用误杀",
+            "可封禁 C2 出站 IP，并按 TTL 自动解封",
+        ],
+    },
+    OnboardStep {
+        tab: Tab::Settings,
+        title: "配置与商用支持",
+        lead: "按业务调整监控范围与处置策略，保存后立即生效。",
+        points: [
+            "监控目录 / 勒索后缀 / 突发阈值均可自定义",
+            "自动挂起与自动结束互斥，可按风险偏好选择",
+            "商用授权、定制开发与私有化部署请在 GitHub Issues 留言",
+        ],
     },
 ];
 
@@ -669,6 +732,8 @@ pub struct RansomGuardApp {
     virus_url_input: String,
     virus_import_input: String,
     virus_key_input: String,
+    /// 首次启动引导当前步骤；None 表示不展示
+    onboarding: Option<usize>,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -689,6 +754,14 @@ impl RansomGuardApp {
         let blacklist_text = settings.blacklist.join(", ");
         let dirs_text = settings.watch_dirs.join(", ");
         let exts_text = settings.watch_exts.join(", ");
+        // 首次启动且非截图模式时自动进入引导
+        let onboarding = if !settings.onboarded
+            && std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_none()
+        {
+            Some(0)
+        } else {
+            None
+        };
         let mut app = Self {
             shared,
             tab: Tab::Overview,
@@ -737,6 +810,7 @@ impl RansomGuardApp {
             virus_url_input: String::new(),
             virus_import_input: String::new(),
             virus_key_input: String::new(),
+            onboarding,
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -773,14 +847,12 @@ impl RansomGuardApp {
             9 => Tab::Response,
             _ => Tab::Overview,
         };
-        // TEMP-VERIFY: 小窗口下带采集数据的进程行为页截图
+        // 活动监视页：选中本进程，展示详情面板与挂起 / 恢复入口
         if idx == 6 {
             let pid = std::process::id();
-            self.behavior_pid_input = pid.to_string();
-            self.behavior_pid = Some(pid);
-            let b = crate::core::behavior::collect(&self.shared, pid);
-            self.shared.lock().unwrap().behavior = Some(b);
-            self.tab = Tab::Behavior;
+            self.proc_selected = Some(pid);
+            self.proc_filter.clear();
+            self.proc_only_abnormal = false;
         }
         match idx {
             10 => {
@@ -1056,6 +1128,50 @@ impl RansomGuardApp {
                         match platform::kill_process(pid, expected.as_deref()) {
                             Ok(m) => (format!("手动处置: {m}"), false),
                             Err(e) => (format!("结束进程失败 PID {pid}: {e}"), true),
+                        }
+                    };
+                    self.shared.lock().unwrap().log(msg.clone());
+                    self.show_toast(msg, err);
+                }
+                UiAction::Suspend(pid) => {
+                    let (demo, expected) = {
+                        let g = self.shared.lock().unwrap();
+                        (
+                            g.settings.demo,
+                            g.procs
+                                .iter()
+                                .find(|p| p.process_id == pid)
+                                .and_then(|p| p.executable_path.clone()),
+                        )
+                    };
+                    let (msg, err) = if demo {
+                        (format!("演示模式已跳过挂起进程 PID {pid}"), false)
+                    } else {
+                        match platform::suspend_process(pid, expected.as_deref()) {
+                            Ok(m) => (format!("手动处置: {m}"), false),
+                            Err(e) => (format!("挂起进程失败 PID {pid}: {e}"), true),
+                        }
+                    };
+                    self.shared.lock().unwrap().log(msg.clone());
+                    self.show_toast(msg, err);
+                }
+                UiAction::Resume(pid) => {
+                    let (demo, expected) = {
+                        let g = self.shared.lock().unwrap();
+                        (
+                            g.settings.demo,
+                            g.procs
+                                .iter()
+                                .find(|p| p.process_id == pid)
+                                .and_then(|p| p.executable_path.clone()),
+                        )
+                    };
+                    let (msg, err) = if demo {
+                        (format!("演示模式已跳过恢复进程 PID {pid}"), false)
+                    } else {
+                        match platform::resume_process(pid, expected.as_deref()) {
+                            Ok(m) => (format!("手动处置: {m}"), false),
+                            Err(e) => (format!("恢复进程失败 PID {pid}: {e}"), true),
                         }
                     };
                     self.shared.lock().unwrap().log(msg.clone());
@@ -2243,8 +2359,16 @@ impl RansomGuardApp {
                     )
             })
             .count();
+        // 窄窗口收紧搜索框，避免顶栏把「导出 JSON」挤出可视区
+        let avail_now = ui.available_width();
+        let search_w = if avail_now >= 760.0 {
+            220.0
+        } else {
+            (avail_now * 0.24).clamp(120.0, 220.0)
+        };
         let mut export_clicked = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.label(RichText::new("活动监视").size(20.0).strong());
             ui.label(
                 RichText::new(format!("共 {} 个进程", d.procs.len()))
@@ -2264,7 +2388,7 @@ impl RansomGuardApp {
                 ui,
                 &mut self.proc_filter,
                 "搜索进程名称 / PID / 路径 / 命令行",
-                220.0,
+                search_w,
             );
             let abnormal_label = if abnormal_count > 0 {
                 format!("仅看异常 ({abnormal_count})")
@@ -2377,61 +2501,67 @@ impl RansomGuardApp {
             }
             total_threads += a.threads.unwrap_or(0) as u64;
         }
-        ui.columns(4, |cols| {
-            let _ = stat_card(
-                &mut cols[0],
+        let cpu_value = top_cpu
+            .map(|(_, v)| format!("{v:.1}%"))
+            .unwrap_or_else(|| "—".into());
+        let cpu_color = match top_cpu {
+            Some((_, v)) if v >= cpu_thr => c_yellow(),
+            _ => c_accent(),
+        };
+        let cpu_sub = top_cpu
+            .map(|(n, _)| n.to_string())
+            .unwrap_or_else(|| "暂无采样数据".into());
+        let mem_value = top_mem
+            .map(|(_, v)| fmt_mem(v))
+            .unwrap_or_else(|| "—".into());
+        let mem_color = match top_mem {
+            Some((_, v)) if v >= mem_thr => c_yellow(),
+            _ => c_green(),
+        };
+        let mem_sub = top_mem
+            .map(|(n, _)| n.to_string())
+            .unwrap_or_else(|| "暂无采样数据".into());
+        let disk_value = top_disk
+            .map(|(_, v)| format!("{}/s", fmt_size(v)))
+            .unwrap_or_else(|| "—".into());
+        let disk_color = match top_disk {
+            Some((_, v)) if v >= disk_thr => c_red(),
+            _ => c_accent(),
+        };
+        let disk_sub = top_disk
+            .map(|(n, _)| n.to_string())
+            .unwrap_or_else(|| "暂无采样数据".into());
+        let stats: Vec<(String, &'static str, Color32, String)> = vec![
+            (
                 format!("{}", d.procs.len()),
                 "进程总数",
                 c_blue(),
                 format!("{total_threads} 个线程 · {sampled} 个已采样"),
-                96.0,
-            );
-            let _ = stat_card(
-                &mut cols[1],
-                top_cpu
-                    .map(|(_, v)| format!("{v:.1}%"))
-                    .unwrap_or_else(|| "—".into()),
-                "CPU 占用最高",
-                match top_cpu {
-                    Some((_, v)) if v >= cpu_thr => c_yellow(),
-                    _ => c_accent(),
-                },
-                top_cpu
-                    .map(|(n, _)| n.to_string())
-                    .unwrap_or_else(|| "暂无采样数据".into()),
-                96.0,
-            );
-            let _ = stat_card(
-                &mut cols[2],
-                top_mem
-                    .map(|(_, v)| fmt_mem(v))
-                    .unwrap_or_else(|| "—".into()),
-                "内存占用最高",
-                match top_mem {
-                    Some((_, v)) if v >= mem_thr => c_yellow(),
-                    _ => c_green(),
-                },
-                top_mem
-                    .map(|(n, _)| n.to_string())
-                    .unwrap_or_else(|| "暂无采样数据".into()),
-                96.0,
-            );
-            let _ = stat_card(
-                &mut cols[3],
-                top_disk
-                    .map(|(_, v)| format!("{}/s", fmt_size(v)))
-                    .unwrap_or_else(|| "—".into()),
-                "磁盘写入最高",
-                match top_disk {
-                    Some((_, v)) if v >= disk_thr => c_red(),
-                    _ => c_accent(),
-                },
-                top_disk
-                    .map(|(n, _)| n.to_string())
-                    .unwrap_or_else(|| "暂无采样数据".into()),
-                96.0,
-            );
-        });
+            ),
+            (cpu_value, "CPU 占用最高", cpu_color, cpu_sub),
+            (mem_value, "内存占用最高", mem_color, mem_sub),
+            (disk_value, "磁盘写入最高", disk_color, disk_sub),
+        ];
+        // 窄窗口改为 2 列：4 张卡片的数值文本有最小宽度，硬挤会撑破页面
+        let stat_cols = if ui.available_width() >= 760.0 { 4 } else { 2 };
+        for (row, chunk) in stats.chunks(stat_cols).enumerate() {
+            if row > 0 {
+                ui.add_space(6.0);
+            }
+            ui.columns(chunk.len(), |cols| {
+                for (i, card) in chunk.iter().enumerate() {
+                    let (value, label, color, sub) = card;
+                    let _ = stat_card(
+                        &mut cols[i],
+                        value.clone(),
+                        *label,
+                        *color,
+                        sub.clone(),
+                        96.0,
+                    );
+                }
+            });
+        }
         ui.add_space(8.0);
 
         // 选中进程详情面板：展示完整路径 / 命令行 / 指标，支持复制与二次确认结束进程
@@ -2444,7 +2574,11 @@ impl RansomGuardApp {
         if let Some((p, act)) = selected_info {
             let mut close_detail = false;
             let mut kill_requested = false;
+            let mut suspend_requested = false;
+            let mut resume_requested = false;
             let mut copied_note: Option<String> = None;
+            // 挂起状态直接读内核 PROC_PIDTBSDINFO，避免本地状态漂移
+            let suspended = platform::process_suspended(p.process_id).unwrap_or(false);
             let path = p.executable_path.clone().unwrap_or_default();
             let cmd = p.command_line.clone().unwrap_or_default();
             let reason = d
@@ -2500,7 +2634,37 @@ impl RansomGuardApp {
                         .color(c_text()),
                     );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        if suspended {
+                            ui.label(
+                                RichText::new("已挂起 · 行为已冻结")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(c_yellow()),
+                            );
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if suspended { "恢复进程" } else { "挂起进程" })
+                                        .size(11.5),
+                                )
+                                .rounding(Rounding::same(6.0)),
+                            )
+                            .on_hover_text(if suspended {
+                                "发送 SIGCONT 让进程继续运行"
+                            } else {
+                                "发送 SIGSTOP 冻结进程：立即阻断加密与外联，保留内存现场，可随时恢复"
+                            })
+                            .clicked()
+                        {
+                            if suspended {
+                                resume_requested = true;
+                            } else {
+                                suspend_requested = true;
+                            }
+                        }
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("结束进程").size(11.5))
@@ -2531,6 +2695,12 @@ impl RansomGuardApp {
                     pid: p.process_id,
                     name: p.name.clone(),
                 });
+            }
+            if suspend_requested {
+                self.apply_actions(vec![UiAction::Suspend(p.process_id)]);
+            }
+            if resume_requested {
+                self.apply_actions(vec![UiAction::Resume(p.process_id)]);
             }
             if let Some(note) = copied_note {
                 self.show_toast(note, false);
@@ -5254,9 +5424,16 @@ impl RansomGuardApp {
             let shield = self.settings_draft.shield_enabled;
             ui.add_enabled_ui(shield, |ui| {
                 ui.checkbox(
-                    &mut self.settings_draft.auto_kill,
-                    "严重告警自动结束进程（执行前校验进程镜像与系统关键进程）",
+                    &mut self.settings_draft.auto_suspend,
+                    "严重告警优先挂起进程（SIGSTOP 冻结加密与外联，可随时恢复）",
                 );
+                let suspend = self.settings_draft.auto_suspend;
+                ui.add_enabled_ui(!suspend, |ui| {
+                    ui.checkbox(
+                        &mut self.settings_draft.auto_kill,
+                        "严重告警自动结束进程（执行前校验进程镜像与系统关键进程）",
+                    );
+                });
                 ui.checkbox(
                     &mut self.settings_draft.auto_block_ip,
                     "严重告警自动封禁 C2 出站 IP（需管理员 / root 权限）",
@@ -5267,15 +5444,28 @@ impl RansomGuardApp {
                 );
             });
             ui.label(
-                RichText::new("自动处置仅作用于严重级别告警；高危告警需在告警中心人工确认")
-                    .size(11.0)
-                    .color(c_muted()),
+                RichText::new(
+                    "自动处置仅作用于严重级别告警；挂起与结束互斥，挂起后可在活动监视中恢复或再结束",
+                )
+                .size(11.0)
+                .color(c_muted()),
             );
             ui.add_space(2.0);
             ui.checkbox(
                 &mut self.settings_draft.demo,
                 "演示模式（仅展示模拟数据，不执行真实处置、不写审计）",
             );
+            ui.add_space(2.0);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("重新查看新手引导").size(11.5))
+                        .rounding(Rounding::same(6.0)),
+                )
+                .on_hover_text("重新播放 5 步上手引导，不修改现有配置")
+                .clicked()
+            {
+                self.onboarding = Some(0);
+            }
         });
         ui.add_space(10.0);
         card(ui, "自动补丁", |ui| {
@@ -7491,7 +7681,8 @@ impl RansomGuardApp {
         let max_crit_id = crit_unacked.iter().map(|a| a.id).max().unwrap_or(0);
         let lockdown = settings_now.shield_enabled
             && !crit_unacked.is_empty()
-            && max_crit_id > self.lock_cleared_for;
+            && max_crit_id > self.lock_cleared_for
+            && self.onboarding.is_none();
         if lockdown {
             let mut ack_all = false;
             let mut go_alerts = false;
@@ -7682,6 +7873,163 @@ impl RansomGuardApp {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
+        // 首次启动引导：模态分步卡片，自动切到对应页面；完成或跳过后写入配置不再弹出
+        if let Some(step) = self.onboarding {
+            let total = ONBOARDING_STEPS.len();
+            let cur = &ONBOARDING_STEPS[step.min(total - 1)];
+            let mut go_prev = false;
+            let mut go_next = false;
+            let mut abort = false;
+            // 跟随步骤切换页面，让用户看到真实界面而不是纯说明
+            if self.tab != cur.tab {
+                self.tab = cur.tab;
+            }
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("onboarding"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .movable(false)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        rect,
+                        Rounding::same(0.0),
+                        Color32::from_black_alpha(120),
+                    );
+                    let card_w = 460.0_f32.min(rect.width() - 32.0);
+                    let card_rect =
+                        egui::Rect::from_center_size(rect.center(), egui::vec2(card_w, 276.0));
+                    ui.allocate_ui_at_rect(card_rect, |ui| {
+                        egui::Frame::window(&ctx.style())
+                            .fill(c_card())
+                            .stroke(Stroke::new(1.0_f32, c_accent()))
+                            .rounding(Rounding::same(14.0))
+                            .inner_margin(egui::Margin::same(18.0))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 36.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "新手引导 · 第 {}/{} 步",
+                                            step + 1,
+                                            total
+                                        ))
+                                        .size(11.5)
+                                        .color(c_muted()),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            for i in (0..total).rev() {
+                                                let col = if i == step {
+                                                    c_accent()
+                                                } else {
+                                                    c_border()
+                                                };
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    egui::vec2(7.0, 7.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(r.center(), 3.5, col);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(cur.title).size(17.0).strong().color(c_text()),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(cur.lead).size(12.0).color(c_muted()));
+                                ui.add_space(8.0);
+                                for p in cur.points.iter() {
+                                    ui.label(
+                                        RichText::new(format!("• {p}")).size(11.5).color(c_text()),
+                                    );
+                                }
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("跳过引导").size(12.0),
+                                            )
+                                            .rounding(Rounding::same(6.0)),
+                                        )
+                                        .on_hover_text("不再自动弹出，可在设置页重新打开")
+                                        .clicked()
+                                    {
+                                        abort = true;
+                                    }
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            let last = step + 1 >= total;
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(if last {
+                                                            "开始使用"
+                                                        } else {
+                                                            "下一步"
+                                                        })
+                                                        .size(12.5)
+                                                        .strong(),
+                                                    )
+                                                    .fill(c_accent())
+                                                    .rounding(Rounding::same(6.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                go_next = true;
+                                            }
+                                            if step > 0
+                                                && ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("上一步").size(12.0),
+                                                        )
+                                                        .rounding(Rounding::same(6.0)),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                go_prev = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    });
+                });
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                abort = true;
+            }
+            let finished = go_next && step + 1 >= total;
+            if abort || finished {
+                self.onboarding = None;
+                let saved = {
+                    let mut g = self.shared.lock().unwrap();
+                    g.settings.onboarded = true;
+                    g.settings.clone()
+                };
+                self.settings_draft.onboarded = true;
+                // 写盘失败不影响本次使用，下次启动会再次提示
+                let _ = save_settings(&saved);
+                self.show_toast(
+                    if finished {
+                        "引导已完成，可在设置页重新查看"
+                    } else {
+                        "引导已关闭，可在设置页重新打开"
+                    },
+                    false,
+                );
+            } else if go_next || ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.onboarding = Some((step + 1).min(total - 1));
+            } else if go_prev {
+                self.onboarding = Some(step.saturating_sub(1));
+            }
         }
 
         // 手动处置二次确认（全屏遮罩，阻止误触后台）
@@ -7992,9 +8340,17 @@ fn app_icon() -> egui::IconData {
 
 pub fn run(shared: Arc<Mutex<Shared>>) -> Result<(), eframe::Error> {
     let shot_mode = std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_some();
+    // 截图巡检可临时指定窗口尺寸（如 900x620），用于验证小窗口下的布局
+    let shot_size = std::env::var("RANSOM_GUARD_DOC_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+        })
+        .unwrap_or([1680.0, 1000.0]);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(if shot_mode {
-            [1680.0, 1000.0]
+            shot_size
         } else {
             [1280.0, 800.0]
         })
@@ -11706,6 +12062,30 @@ fn alert_row(
                         });
                     }
                     if let Some(pid) = a.pid {
+                        let suspended = platform::process_suspended(pid).unwrap_or(false);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if suspended { "恢复进程" } else { "挂起进程" })
+                                        .size(11.5),
+                                )
+                                .fill(c_card2())
+                                .stroke(Stroke::new(1.0_f32, c_border()))
+                                .rounding(Rounding::same(6.0)),
+                            )
+                            .on_hover_text(if suspended {
+                                format!("恢复 PID {pid}（SIGCONT）")
+                            } else {
+                                format!("冻结 PID {pid}（SIGSTOP）：立即阻断加密与外联，可随时恢复")
+                            })
+                            .clicked()
+                        {
+                            actions.push(if suspended {
+                                UiAction::Resume(pid)
+                            } else {
+                                UiAction::Suspend(pid)
+                            });
+                        }
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("定位进程").size(11.5))
@@ -11948,6 +12328,7 @@ mod layout_tests {
             virus_url_input: String::new(),
             virus_import_input: String::new(),
             virus_key_input: String::new(),
+            onboarding: None,
             doc_shots: None,
         }
     }
@@ -12189,6 +12570,32 @@ mod layout_tests {
                 );
                 let _ = id2;
             }
+        }
+    }
+
+    /// 首次启动引导：小窗口下正常渲染，并按步骤切换页面
+    #[test]
+    fn onboarding_renders_on_small_window() {
+        for (w, h) in [(800.0_f32, 500.0_f32), (1280.0, 800.0)] {
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            let mut app = test_app();
+            app.onboarding = Some(2);
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    let _ = app.draw_with_scroll_metrics(ctx);
+                });
+            }
+            assert_eq!(app.onboarding, Some(2), "{w}x{h}: 无输入时引导应停留在当前步骤");
+            assert!(
+                app.tab == Tab::Alerts,
+                "{w}x{h}: 引导应切到当前步骤对应页面"
+            );
         }
     }
 
