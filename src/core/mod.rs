@@ -16,6 +16,7 @@ pub mod memscan;
 pub mod notify;
 pub mod patch;
 pub mod respond;
+pub mod sandbox;
 pub mod selfprotect;
 pub mod store;
 pub mod trial;

@@ -8,8 +8,8 @@ use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
-    collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, selfprotect, trial,
-    update, virusdb, watch,
+    collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, sandbox, selfprotect,
+    trial, update, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -522,6 +522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let intel_check = args.iter().any(|a| a == "--intel-check");
     let patch_scan = args.iter().any(|a| a == "--patch-scan");
     let patch_install = args.iter().any(|a| a == "--patch-install");
+    let sandbox_mode = args.iter().any(|a| a == "--sandbox");
     let read_only_cli = cli_check
         || collect_mode
         || hunt_mode
@@ -531,7 +532,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || canary_report
         || intel_check
         || patch_scan
-        || patch_install;
+        || patch_install
+        || sandbox_mode;
 
     if watchdog {
         std::process::exit(run_watchdog());
@@ -602,6 +604,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 恢复带 TTL 的封禁决策（演示模式不恢复）
     if !demo {
         bouncer::restore(&shared);
+    }
+
+    // --sandbox [--json]：在临时目录真实验证检测与处置全链路后退出
+    if sandbox_mode {
+        std::process::exit(sandbox::run(args.iter().any(|a| a == "--json")));
     }
 
     // 自我防护：安装路径下对程序包/自启配置施加不可变保护并周期恢复
