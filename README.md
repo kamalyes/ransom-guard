@@ -32,6 +32,7 @@
 
 1. 在 [Releases](https://github.com/kamalyes/ransom-guard/releases) 下载对应平台压缩包
    - macOS（Apple Silicon）：`RansomGuard-0.2.0-macOS-arm64.zip`
+   - macOS（Intel）：`RansomGuard-0.2.0-macOS-x64.zip`
    - Windows x64：`RansomGuard-0.2.0-Windows-x64.zip`
 2. 安装
    - **macOS**：解压后把 `Ransom Guard.app` 拖进「应用程序」；未签名包首次打开请右键 → 打开，或执行
@@ -39,7 +40,29 @@
    - **Windows**：解压后运行 `ransom-guard-setup.exe`，按向导选择安装位置与开机自启
 3. 打开应用，跟着「新手引导」走完 5 步即可开始防护：总览 → 蜜罐诱饵 → 告警中心 → 活动监视 → 设置
 
-> 首次启动会自动弹出 5 步引导（自动切换页面），完成或跳过后不再打扰；想重看请到「防护设置 → 重新查看新手引导」。
+> 首次启动会自动弹出 5 步引导（自动切换页面），完成或跳过后不再打扰；想重看请到「防护设置 → 重新查看新手引导」
+
+### 体验期与激活
+
+发布包自带 **14 天完整体验期**，首次启动自动开始计时（写入本机数据目录的 `trial.json`，绑定机器码并带哈希校验）
+
+- 体验期内：检测、告警、取证、自动挂起 / 结束 / 封禁全部可用，顶栏显示「体验剩余 N 天」
+- 体验期结束：启动即弹出**激活窗口**，展示本机机器码与授权码输入框；此时进入**只读模式**——检测 / 告警 / 取证继续工作，自动挂起、自动结束与自动封禁暂停，直到激活
+- 激活方式：把机器码发给供应方换取 `RG1.xxx.xxx` 离线授权码（Ed25519 签名、绑定机器码与有效期），在弹窗或「防护设置 → 自我防护与授权激活」粘贴即可立即恢复
+
+### 体验期防破解
+
+- **三处互备**：体验起点同时写入 `trial.json`（带哈希校验）、`config.json` 与审计日志哈希链，删除其中任意一处都不会重置体验期，改晚起始日期会被最早记录纠正并写入审计
+- **时间回拨无效**：记录已见的最晚日期 `last_seen`，把系统时间调回过去不会延长体验期
+- **授权码不可伪造**：发布版固定使用内置 Ed25519 公钥，不接受环境变量替换公钥；机器码与授权码的绑定关系无法用环境变量覆盖（两者仅 debug 构建可用于测试）
+- **记录被改动即收紧**：`trial.json` 签名不符、JSON 损坏或机器码不符时，直接按体验期结束处理，进入只读模式而不是重置体验期
+
+```bash
+# 查看本机机器码（发给供应方）
+ransom-guard --machine-code
+```
+
+> 开发 / 巡检时可在 debug 构建设置 `RANSOM_GUARD_TRIAL_DAYS=1`（体验天数）或 `RANSOM_GUARD_TRIAL_EXPIRED=1`（强制按已到期处理）预览激活弹窗，发布构建会忽略这两个变量
 
 ## 界面预览（有图有真相）
 
@@ -220,8 +243,11 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --bins
 
 发布包位于 `dist/`：
 
-- `dist/RansomGuard-0.2.0-Windows-x64.zip` —— 含 `ransom-guard.exe`、`ransom-guard-setup.exe`、规则、安装脚本与 Mesa OpenGL
-- `dist/RansomGuard-0.2.0-macOS-arm64.zip` —— 含 `Ransom Guard.app`、`Ransom Guard Installer.app` 与集群组件
+- `dist/RansomGuard-0.2.0-Windows-x64.zip` —— 含 `ransom-guard.exe`、`ransom-guard-setup.exe`、规则与安装脚本
+- `dist/RansomGuard-0.2.0-macOS-arm64.zip` —— 含 `Ransom Guard.app`、`Ransom Guard Installer.app` 与集群组件（Apple Silicon）
+- `dist/RansomGuard-0.2.0-macOS-x64.zip` —— 同上，Intel Mac 版本
+
+三平台一条命令重打包：`bash scripts/package-release.sh`（macOS arm64 / macOS x64 / Windows x64 交叉编译并生成 zip）
 
 ## 安装与后台保活
 

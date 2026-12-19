@@ -107,7 +107,7 @@
 
 ### 4.2 检测规则
 
-命令行特征规则外置在 `rules/windows/command.yaml`（41 条）与 `rules/macos/command.yaml`（13 条），运行时由 `core/detect/registry.rs` 按可执行文件目录 / `RANSOM_GUARD_RULES_DIR` 等位置查找并解析，不内嵌进二进制；规则支持 `attack` 与 Sigma 风格 `tags`（`attack.t1490`）标注 ATT&CK 技术，命中后写入 `Alert.attack` 并随告警展示、导出与集群上报；单个文件解析失败会跳过并输出警告，无内置命令规则兜底；其余进程 / 7045 / 服务 / 网络规则在 `core/detect/rules_{process,persistence,network}.rs`；去重在 `Shared::raise` / `raise_tagged`（同一 dedup key 只告警一次，集合超过 20000 清空）。规则格式见 [规则文件格式](integration/rules.md)
+命令行特征规则外置在 `rules/windows/command.yaml`（41 条）与 `rules/macos/command.yaml`（13 条），运行时由 `core/detect/registry.rs` 按可执行文件目录 / `RANSOM_GUARD_RULES_DIR` 等位置查找并解析，不内嵌进二进制；规则支持 `attack` 与 Sigma 风格 `tags`（`attack.t1490`）标注 ATT&CK 技术，命中后写入 `Alert.attack` 并随告警展示、导出与集群上报；单个文件解析失败会跳过并输出警告，无内置命令规则兜底；其余进程 / 7045 / 服务 / 网络规则在 `core/detect/rules_{process,persistence,network}.rs`；去重在 `Shared::raise` / `raise_tagged`（同一 dedup key 只告警一次，集合超过 20000 清空）规则格式见 [规则文件格式](integration/rules.md)
 
 | 维度 | 规则 |
 |---|---|

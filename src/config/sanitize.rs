@@ -181,8 +181,15 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
         warnings.push("授权码长度异常，已清空".into());
         s.license_code.clear();
     }
-    let theme = s.theme.trim().to_ascii_lowercase();
-    if ["slate", "aurora", "violet", "ember", "light"].contains(&theme.as_str()) {
+    // 体验期起点：仅接受 YYYY-MM-DD，格式异常时清空（trial.json 与审计日志仍可兜底）
+    s.trial_first_run = s.trial_first_run.trim().to_string();
+    if !s.trial_first_run.is_empty()
+        && chrono::NaiveDate::parse_from_str(&s.trial_first_run, "%Y-%m-%d").is_err()
+    {
+        warnings.push("体验期起点格式非法，已清空".into());
+        s.trial_first_run.clear();
+    }
+    let theme = s.theme.trim().to_ascii_lowercase();    if ["slate", "aurora", "violet", "ember", "light"].contains(&theme.as_str()) {
         s.theme = theme;
     } else {
         if !theme.is_empty() {

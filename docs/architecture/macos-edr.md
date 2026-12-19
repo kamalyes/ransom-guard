@@ -23,7 +23,7 @@ Ransom Guard 在 macOS 上的目标架构：以 EndpointSecurity + libproc/sysct
 - 响应：仅高置信度严重告警自动处置；执行前校验 `audit_token` / 启动时间 / `cdhash`；IP 封禁带 TTL 可回滚
 - 交付：Developer ID 签名 + 公证；LaunchDaemon 跑特权 Agent，用户态 UI 通过本地 IPC 访问；无 ESF entitlement 时按 Full / Lite 降级运行
 
-非目标：内核扩展（kext）；内存扫描与查杀引擎；云端威胁情报平台；替换系统自带安全能力。
+非目标：内核扩展（kext）；内存扫描与查杀引擎；云端威胁情报平台；替换系统自带安全能力
 
 ## 2 现状盘点
 

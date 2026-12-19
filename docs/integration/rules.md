@@ -70,7 +70,7 @@ cargo run -- --demo --check
 
 ## 安全自检策略（rules/posture/*.yaml）
 
-安全自检项采用 Wazuh SCA 风格外置策略，文件位于 `rules/posture/*.yaml`（多个文件按文件名排序合并）；未找到外置文件时使用内嵌默认策略兜底。字段说明：
+安全自检项采用 Wazuh SCA 风格外置策略，文件位于 `rules/posture/*.yaml`（多个文件按文件名排序合并）；未找到外置文件时使用内嵌默认策略兜底字段说明：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -85,7 +85,7 @@ cargo run -- --demo --check
 | `checks[].attack` | 字符串列表 | 否 | ATT&CK 技术编号，随自检项与告警展示/导出/集群上报 |
 | `checks[].enabled` | 布尔 | 否 | 默认 `true`，设为 `false` 可禁用该检查项 |
 
-已实现条件：`ioc_remnants`、`patch_stale`、`os_outdated`、`smb1_enabled`、`rdp_enabled`、`winrm_enabled`、`risky_ports`、`firewall_off`、`defender_off`、`remote_tools`、`mac_sip_off`、`mac_filevault_off`、`mac_gatekeeper_off`。示例：
+已实现条件：`ioc_remnants`、`patch_stale`、`os_outdated`、`smb1_enabled`、`rdp_enabled`、`winrm_enabled`、`risky_ports`、`firewall_off`、`defender_off`、`remote_tools`、`mac_sip_off`、`mac_filevault_off`、`mac_gatekeeper_off`示例：
 
 ```yaml
 version: 1
@@ -104,7 +104,7 @@ checks:
 
 ## 代码签名策略（rules/signature/*.yaml）
 
-macOS 代码签名策略采用 Santa 规则模型，文件位于 `rules/signature/*.yaml`（多个文件按文件名排序合并，规则追加，`default_action` 以首个显式声明为准）；未找到外置文件时使用内嵌默认策略兜底（`default_action: allow`、无规则，不产生误报）。加载与校验逻辑在 `src/core/detect/signature_policy.rs`，进程检测在 `src/core/detect/rules_signature.rs`，签名提取在 `src/platform/mac/signature.rs`。
+macOS 代码签名策略采用 Santa 规则模型，文件位于 `rules/signature/*.yaml`（多个文件按文件名排序合并，规则追加，`default_action` 以首个显式声明为准）；未找到外置文件时使用内嵌默认策略兜底（`default_action: allow`、无规则，不产生误报）加载与校验逻辑在 `src/core/detect/signature_policy.rs`，进程检测在 `src/core/detect/rules_signature.rs`，签名提取在 `src/platform/mac/signature.rs`
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -151,7 +151,7 @@ rules:
 
 ## ESF 事件流格式（--esf-feed）
 
-原生 ESF 客户端需要 Apple 特批的 `com.apple.developer.endpoint-security.client` entitlement；未具备时通过 `--esf-feed <path>`（或环境变量 `RANSOM_GUARD_ESF_FEED`）接入外部已授权 ESF 采集端输出的 JSONL 事件流（文件、FIFO 或 `-` 表示 stdin）。每行一个 JSON 对象，`event`（或 `type` / `event_type`）支持 `exec` / `mmap` / `close` / `mount` / `unmount` / `fork` / `exit` / `rename` / `unlink` / `write` / `open` 与 `auth_*`，可带 `NOTIFY_` / `es_event_type_` / `es_event_` / `auth_` 前缀；`auth` 通用事件通过 `action` 字段区分操作。
+原生 ESF 客户端需要 Apple 特批的 `com.apple.developer.endpoint-security.client` entitlement；未具备时通过 `--esf-feed <path>`（或环境变量 `RANSOM_GUARD_ESF_FEED`）接入外部已授权 ESF 采集端输出的 JSONL 事件流（文件、FIFO 或 `-` 表示 stdin）每行一个 JSON 对象，`event`（或 `type` / `event_type`）支持 `exec` / `mmap` / `close` / `mount` / `unmount` / `fork` / `exit` / `rename` / `unlink` / `write` / `open` 与 `auth_*`，可带 `NOTIFY_` / `es_event_type_` / `es_event_` / `auth_` 前缀；`auth` 通用事件通过 `action` 字段区分操作
 
 | 事件 | 字段 | 行为 |
 |---|---|---|
@@ -200,5 +200,5 @@ rules:
 
 ## 云端威胁情报与内存扫描
 
-- 威胁情报：内置 MalwareBazaar（样本哈希，需 abuse.ch Auth-Key）、ThreatFox（C2 / 载荷 IOC，需 abuse.ch Auth-Key）、URLhaus（恶意 URL，需 Auth-Key）、TweetFeed（`today.csv`，免 Key）、ThreatFeeds.io（解析站点免费源目录并发拉取，免 Key），并支持额外配置 `intel_feed_url`（HTTP(S) / `file://` / 本地绝对路径）；`--sync-intel`、启动后台线程按 `intel_refresh_hours` 自动刷新或设置页「同步威胁情报」均可触发；解析 JSON、带表头 CSV / TSV（自动识别 `url` / `ioc_value`+`ioc_type` / `sha256_hash` 等列）、ZIP 导出、TweetFeed 无表头 CSV、hosts 与纯文本，抽取 IP / 域名 / URL / SHA-256 并在全局上限内去重合并。IOC 与在线信誉缓存（VirusTotal IP/文件哈希、AbuseIPDB IP，12 小时 TTL）保存在 `intel.json`；当前检测规则接入网络连接 IP（黑名单 / 情报恶意 IP）与进程可执行文件 SHA-256（恶意哈希），`IntelStore` 同时提供域名 / URL 查询接口（`is_bad_domain` / `is_bad_url`）；情报命中产生严重告警并触发钉钉 / 企业微信通知，可选推送同步新增摘要
+- 威胁情报：内置 MalwareBazaar（样本哈希，需 abuse.ch Auth-Key）、ThreatFox（C2 / 载荷 IOC，需 abuse.ch Auth-Key）、URLhaus（恶意 URL，需 Auth-Key）、TweetFeed（`today.csv`，免 Key）、ThreatFeeds.io（解析站点免费源目录并发拉取，免 Key），并支持额外配置 `intel_feed_url`（HTTP(S) / `file://` / 本地绝对路径）；`--sync-intel`、启动后台线程按 `intel_refresh_hours` 自动刷新或设置页「同步威胁情报」均可触发；解析 JSON、带表头 CSV / TSV（自动识别 `url` / `ioc_value`+`ioc_type` / `sha256_hash` 等列）、ZIP 导出、TweetFeed 无表头 CSV、hosts 与纯文本，抽取 IP / 域名 / URL / SHA-256 并在全局上限内去重合并IOC 与在线信誉缓存（VirusTotal IP/文件哈希、AbuseIPDB IP，12 小时 TTL）保存在 `intel.json`；当前检测规则接入网络连接 IP（黑名单 / 情报恶意 IP）与进程可执行文件 SHA-256（恶意哈希），`IntelStore` 同时提供域名 / URL 查询接口（`is_bad_domain` / `is_bad_url`）；情报命中产生严重告警并触发钉钉 / 企业微信通知，可选推送同步新增摘要
 - 内存扫描：`--scan-memory [--pid N] [--json]` 或设置页按钮；特征来自黑名单 IP、情报 IOC IP、恶意信誉缓存 IP 与勒索标记字符串（如 `vssadmin delete shadows`、`your files have been encrypted`），同时匹配 ASCII 与 UTF-16LE 编码；Windows 遍历可读内存区域（`VirtualQueryEx` + `ReadProcessMemory`），macOS 通过 `task_for_pid` + `mach_vm_region` + `mach_vm_read_overwrite` 尽力扫描；自动扫描危险进程与 `forensics/` 转储文件

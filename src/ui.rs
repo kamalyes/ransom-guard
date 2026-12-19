@@ -17,6 +17,7 @@ use crate::core::memscan;
 use crate::core::notify;
 use crate::core::respond::bouncer;
 use crate::core::selfprotect;
+use crate::core::trial;
 use crate::core::respond::guard::validate_ip;
 use crate::core::util::text::{truncate, truncate_left};
 use crate::model::*;
@@ -736,6 +737,10 @@ pub struct RansomGuardApp {
     virus_key_input: String,
     /// 首次启动引导当前步骤；None 表示不展示
     onboarding: Option<usize>,
+    /// 体验期结束后的激活弹窗（可先稍后处理，再从顶栏重新打开）
+    trial_gate: bool,
+    /// 激活弹窗内的授权码输入（与设置页草稿独立，避免未激活就被写入配置）
+    trial_code: String,
     /// 勒索现场当前展示的告警 ID 与进入时间（用于入场动画）
     ransom_shown_for: u64,
     ransom_since: Instant,
@@ -759,8 +764,15 @@ impl RansomGuardApp {
         let blacklist_text = settings.blacklist.join(", ");
         let dirs_text = settings.watch_dirs.join(", ");
         let exts_text = settings.watch_exts.join(", ");
-        // 首次启动且非截图模式时自动进入引导
+        // 体验期结束（或体验记录异常）时弹出激活窗口；截图模式不打扰
+        let trial_restricted = trial::current()
+            .map(|e| e.restricted)
+            .unwrap_or(false);
+        let trial_gate = trial_restricted
+            && std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_none();
+        // 首次启动且非截图模式时自动进入引导（激活弹窗优先）
         let onboarding = if !settings.onboarded
+            && !trial_gate
             && std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_none()
         {
             Some(0)
@@ -816,6 +828,8 @@ impl RansomGuardApp {
             virus_import_input: String::new(),
             virus_key_input: String::new(),
             onboarding,
+            trial_gate,
+            trial_code: String::new(),
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,
@@ -5798,6 +5812,7 @@ impl RansomGuardApp {
         let demo_mode = self.shared.lock().unwrap().settings.demo;
         let installed_path = selfprotect::is_installed_location();
         let mut prot_toast: Option<(String, bool)> = None;
+        let mut open_trial_gate = false;
         card(ui, "自我防护与授权激活", |ui| {
             let mut want = self.settings_draft.self_protect;
             if ui
@@ -5855,6 +5870,24 @@ impl RansomGuardApp {
                 }
             });
             ui.add_space(4.0);
+            // 体验期状态：到期后自动处置暂停，激活授权码即恢复
+            if let Some(ent) = trial::current() {
+                let (txt, col) = if ent.restricted {
+                    (
+                        format!("体验期：{}（自动处置已暂停）", ent.headline()),
+                        c_red(),
+                    )
+                } else {
+                    (format!("体验期：{}", ent.headline()), c_accent())
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(txt).size(11.5).color(col));
+                    if ui.button("激活 / 续期").clicked() {
+                        open_trial_gate = true;
+                    }
+                });
+                ui.add_space(4.0);
+            }
             ui.label(RichText::new("授权状态").size(11.5).color(c_muted()));
             match &license_result {
                 None => {
@@ -5957,6 +5990,9 @@ impl RansomGuardApp {
         });
         if let Some((msg, err)) = prot_toast {
             self.show_toast(msg, err);
+        }
+        if open_trial_gate {
+            self.trial_gate = true;
         }
         ui.add_space(10.0);
         let (intel_status, intel_sources, esf_status) = {
@@ -6357,7 +6393,11 @@ impl RansomGuardApp {
                         self.exts_text = clean.watch_exts.join(", ");
                         theme::set_kind(theme::ThemeKind::from_id(&clean.theme));
                         apply_theme(ui.ctx());
-                        self.shared.lock().unwrap().settings = clean;
+                        self.shared.lock().unwrap().settings = clean.clone();
+                        // 授权 / 体验期状态按新配置重新判定：激活后立即恢复自动处置，清除授权则回到只读模式
+                        if !clean.demo {
+                            let _ = trial::refresh(&clean);
+                        }
                         let msg = format!(
                             "配置已保存 → {}{}",
                             config_path().display(),
@@ -7834,6 +7874,181 @@ impl RansomGuardApp {
         let _ = elapsed;
     }
 
+    /// 体验期结束后的激活弹窗：展示机器码、粘贴授权码激活，或稍后处理进入只读模式
+    fn draw_trial_gate(&mut self, ctx: &egui::Context, ent: &trial::Entitlement) -> egui::Rect {
+        let mut activate = false;
+        let mut dismiss = false;
+        let mut copy = false;
+        let mut card_rect = egui::Rect::NOTHING;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("trial_gate"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .movable(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::same(0.0),
+                    Color32::from_black_alpha(150),
+                );
+                let card_w = 520.0_f32.min(rect.width() - 32.0);
+                let card_h = 400.0_f32.min(rect.height() - 32.0);
+                card_rect =
+                    egui::Rect::from_center_size(rect.center(), egui::vec2(card_w, card_h));
+                ui.allocate_ui_at_rect(card_rect, |ui| {
+                    egui::Frame::window(&ctx.style())
+                        .fill(c_card())
+                        .stroke(Stroke::new(1.0_f32, c_red()))
+                        .rounding(Rounding::same(14.0))
+                        .inner_margin(egui::Margin::same(18.0))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 36.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(ent.headline())
+                                        .size(18.0)
+                                        .strong()
+                                        .color(c_red()),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("Ransom Guard · 授权激活")
+                                            .size(11.0)
+                                            .color(c_muted()),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(ent.detail()).size(11.5).color(c_text()));
+                            if let Some(err) = &ent.license_error {
+                                ui.label(
+                                    RichText::new(format!("授权码校验失败：{err}"))
+                                        .size(11.0)
+                                        .color(c_yellow()),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("本机机器码").size(11.0).color(c_muted()));
+                                ui.label(
+                                    RichText::new(&ent.machine)
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(c_text()),
+                                );
+                                if ui.button("复制").clicked() {
+                                    copy = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("粘贴授权码 RG1.xxx.xxx（离线签名，绑定机器码与有效期）")
+                                    .size(11.0)
+                                    .color(c_muted()),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.trial_code)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(3)
+                                    .margin(egui::Margin::symmetric(12.0, 10.0))
+                                    .font(FontId::monospace(12.0))
+                                    .hint_text(
+                                        RichText::new("RG1.xxx.xxx")
+                                            .size(12.0)
+                                            .color(c_muted()),
+                                    ),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("激活").size(12.5).strong(),
+                                        )
+                                        .fill(c_accent())
+                                        .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    activate = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("稍后处理（继续只读模式）").size(12.0),
+                                        )
+                                        .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    dismiss = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "只读模式：检测 / 告警 / 取证照常，自动挂起、自动结束与自动封禁暂停",
+                                )
+                                .size(10.5)
+                                .color(c_muted()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "购买与商用授权：https://github.com/kamalyes/ransom-guard/issues",
+                                )
+                                .size(10.5)
+                                .color(c_muted()),
+                            );
+                        });
+                });
+            });
+        if copy {
+            ctx.output_mut(|o| o.copied_text = ent.machine.clone());
+            self.show_toast(format!("已复制机器码：{}", ent.machine), false);
+        }
+        if dismiss {
+            self.trial_gate = false;
+        }
+        if activate {
+            let code = self.trial_code.trim().to_string();
+            if code.is_empty() {
+                self.show_toast("请先粘贴授权码", true);
+            } else {
+                match license::verify_code(&code) {
+                    Ok(info) => {
+                        let saved = {
+                            let mut g = self.shared.lock().unwrap();
+                            g.settings.license_code = code.clone();
+                            g.settings.clone()
+                        };
+                        match save_settings(&saved) {
+                            Ok(()) => {
+                                self.settings_draft.license_code = code;
+                                let now = trial::refresh(&saved);
+                                self.trial_gate = now.restricted;
+                                self.trial_code.clear();
+                                self.show_toast(
+                                    format!(
+                                        "激活成功：{} · {}",
+                                        info.edition_label(),
+                                        info.expires_label()
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(e) => self
+                                .show_toast(format!("授权校验通过，但保存配置失败：{e}"), true),
+                        }
+                    }
+                    Err(e) => self.show_toast(format!("授权校验失败：{e}"), true),
+                }
+            }
+        }
+        card_rect
+    }
+
     fn draw_with_scroll_metrics(
         &mut self,
         ctx: &egui::Context,
@@ -8072,6 +8287,19 @@ impl RansomGuardApp {
                         }
                         if d.demo && chip_click(ui, "演示模式", c_yellow()) {
                             self.tab = Tab::Settings;
+                        }
+                        // 体验期状态：剩余时间不足或已到期时提示，点击打开激活窗口
+                        if let Some(ent) = trial::current() {
+                            if let Some(label) = ent.chip_label() {
+                                let col = if ent.restricted {
+                                    c_red()
+                                } else {
+                                    c_accent()
+                                };
+                                if chip_click(ui, &label, col) {
+                                    self.trial_gate = true;
+                                }
+                            }
                         }
                         if !d.collect_error.is_empty() && chip_click(ui, "采集中断", c_red()) {
                             self.tab = Tab::Checks;
@@ -8609,6 +8837,16 @@ impl RansomGuardApp {
                 self.onboarding = Some((step + 1).min(total - 1));
             } else if go_prev {
                 self.onboarding = Some(step.saturating_sub(1));
+            }
+        }
+
+        // 体验期结束：弹出激活窗口（Esc 不关闭，可点「稍后处理」继续只读模式）
+        if self.trial_gate {
+            match trial::current() {
+                Some(ent) => {
+                    let _ = self.draw_trial_gate(ctx, &ent);
+                }
+                None => self.trial_gate = false,
             }
         }
 
@@ -12985,6 +13223,8 @@ mod layout_tests {
             virus_import_input: String::new(),
             virus_key_input: String::new(),
             onboarding: None,
+            trial_gate: false,
+            trial_code: String::new(),
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,
@@ -13027,6 +13267,45 @@ mod layout_tests {
             });
         }
         assert!(app.tab == Tab::Behavior, "进程行为页签应保持选中");
+    }
+
+    #[test]
+    fn trial_gate_fits_small_window() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 620.0));
+        let mut app = test_app();
+        let ent = trial::Entitlement {
+            verdict: trial::Verdict::Expired(trial::TrialStatus {
+                total_days: 14,
+                days_used: 40,
+                days_left: 0,
+                first_run: "2026-11-01".to_string(),
+                expires_on: "2026-11-14".to_string(),
+            }),
+            restricted: true,
+            machine: "C6A4-EAB9-41FD-8C3B".to_string(),
+            license_error: None,
+            trial_first_run: None,
+        };
+        let mut card = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("背景页面");
+                });
+                card = app.draw_trial_gate(ctx, &ent);
+            });
+        }
+        assert!(card.width() > 300.0, "激活弹窗宽度异常: {:?}", card);
+        assert!(
+            screen.contains_rect(card),
+            "激活弹窗超出 900x620 窗口: {card:?}"
+        );
     }
 
     #[test]

@@ -158,10 +158,16 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn public_key_bytes() -> Result<Vec<u8>, String> {
-    let hex = std::env::var("RANSOM_GUARD_LICENSE_PUBKEY_HEX")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| EMBEDDED_PUBLIC_KEY_HEX.to_string());
+    // 仅 debug 构建允许用环境变量替换公钥（测试 / 自签发行）；发布版固定使用内置公钥，
+    // 否则攻击者可注入自己的公钥并用自签授权码绕过授权与体验期
+    let hex = if cfg!(debug_assertions) {
+        std::env::var("RANSOM_GUARD_LICENSE_PUBKEY_HEX")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| EMBEDDED_PUBLIC_KEY_HEX.to_string())
+    } else {
+        EMBEDDED_PUBLIC_KEY_HEX.to_string()
+    };
     let bytes = hex_decode(&hex)?;
     if bytes.len() != 32 || bytes.iter().all(|b| *b == 0) {
         return Err("内置授权验签公钥未配置（请使用内置公钥构建或设置 RANSOM_GUARD_LICENSE_PUBKEY_HEX）".into());
@@ -225,10 +231,13 @@ pub fn current_machine_code() -> String {
 }
 
 fn compute_machine_code() -> String {
-    if let Ok(v) = std::env::var("RANSOM_GUARD_MACHINE_CODE") {
-        let v = v.trim();
-        if !v.is_empty() {
-            return v.to_string();
+    // 仅 debug 构建允许覆盖机器码（测试用）；发布版按本机标识计算，防止伪造机器码规避绑定
+    if cfg!(debug_assertions) {
+        if let Ok(v) = std::env::var("RANSOM_GUARD_MACHINE_CODE") {
+            let v = v.trim();
+            if !v.is_empty() {
+                return v.to_string();
+            }
         }
     }
     let raw = format!(

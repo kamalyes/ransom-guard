@@ -14,6 +14,10 @@ pub fn apply_actions(shared: &Arc<Mutex<Shared>>, settings: &Settings, actions: 
     if settings.demo || !settings.shield_enabled {
         return;
     }
+    // 体验期结束（或体验记录异常）后进入只读模式：检测与告警照常，自动处置暂停
+    if crate::core::trial::restricted() {
+        return;
+    }
     let mut handled: HashSet<u32> = HashSet::new();
     let mut blocked: HashSet<String> = HashSet::new();
     for a in actions {

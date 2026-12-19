@@ -8,7 +8,8 @@ use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
-    collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, selfprotect, watch,
+    collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, selfprotect, trial,
+    watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -492,6 +493,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let shared = Arc::new(Mutex::new(Shared::new(demo)));
+
+    // 体验期 / 授权：首次启动开始计时；到期后进入只读模式（检测与告警照常，自动处置暂停）
+    if !demo {
+        let settings = shared.lock().unwrap().settings.clone();
+        let ent = trial::refresh(&settings);
+        // 体验期起点回写 config.json，与 trial.json、审计日志互为备份，删单个文件无法重开体验期
+        if let Some(start) = ent.trial_first_run.clone() {
+            if settings.trial_first_run != start {
+                let mut saved = settings.clone();
+                saved.trial_first_run = start;
+                if ransom_guard::config::save_settings(&saved).is_ok() {
+                    shared.lock().unwrap().settings = saved;
+                }
+            }
+        }
+        if ent.restricted {
+            let mut s = shared.lock().unwrap();
+            s.log(format!(
+                "体验期状态: {} —— 自动处置已暂停，可在「防护设置」粘贴授权码激活",
+                ent.headline()
+            ));
+        }
+    }
 
     // 演示模式：生成模拟蜜罐诱饵清单，便于在「蜜罐诱饵」页面查看
     if demo {

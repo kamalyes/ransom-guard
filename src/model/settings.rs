@@ -37,6 +37,8 @@ pub struct Settings {
     pub self_protect: bool,
     /// 本机授权码（离线 Ed25519 签名，绑定机器码与有效期）
     pub license_code: String,
+    /// 体验期起点（YYYY-MM-DD）：与 trial.json、审计日志互为备份，防止删除记录重开体验期
+    pub trial_first_run: String,
     /// 界面主题配色：slate / aurora / violet / ember / light
     pub theme: String,
     /// SQLite 事件存储：告警与关键事件落盘到 events.db，重启后恢复
@@ -110,6 +112,7 @@ impl Default for Settings {
             notify_intel_sync: false,
             self_protect: true,
             license_code: String::new(),
+            trial_first_run: String::new(),
             theme: "slate".to_string(),
             sqlite_enabled: true,
             event_retention_days: 30,
