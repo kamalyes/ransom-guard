@@ -223,6 +223,7 @@ mod tests {
             net_tx_bps: Some(0),
             energy_watts: Some(0.1),
             gpu_percent: Some(0.0),
+            ..Default::default()
         }
     }
 

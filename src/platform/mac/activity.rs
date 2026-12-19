@@ -1,13 +1,14 @@
 //! macOS 进程活动指标采集 / macOS per-process activity metrics
 //!
-//! - CPU / 内存 / 磁盘读写 / 能耗：`libproc` 原生接口（`proc_pid_rusage` + `proc_pidinfo`），
+//! - CPU / 内存 / 磁盘读写 / 能耗 / 空闲唤醒：`libproc` 原生接口（`proc_pid_rusage` + `proc_pidinfo`），
 //!   按相邻两次采集的累计计数器差值计算速率，无需解析外部命令
-//! - 网络收发：`/usr/bin/nettop` 按进程累计字节，同样通过差值换算为 B/s
+//! - 网络收发字节与包数：`/usr/bin/nettop` 按进程累计计数，同样通过差值换算为 B/s 与包/s
+//! - 所属用户：`/bin/ps -axo pid=,user=` 映射 PID → 用户名
 //! - GPU：macOS 没有公开的非特权按进程 GPU 利用率接口，保持 `None`（界面显示 —）
 //!
 //! 时间字段说明：`ri_user_time` / `ri_system_time` 为 mach absolute time 计数值
 //! （Apple Silicon 下 timebase 为 125/3，即 24MHz），需经 `mach_timebase_info`
-//! 换算为纳秒后再按采样间隔计算 CPU 百分比。
+//! 换算为纳秒后再按采样间隔计算 CPU 百分比与累计 CPU 时间。
 
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
@@ -134,11 +135,32 @@ struct RusageInfoV6 {
 struct RawSample {
     start: u64,
     cpu_ticks: u64,
+    cpu_time_ms: u64,
     memory_bytes: u64,
+    virtual_memory_bytes: Option<u64>,
     threads: Option<u32>,
+    idle_wakeups: u64,
     disk_read: u64,
     disk_write: u64,
     energy_nj: Option<u64>,
+}
+
+/// nettop 输出的进程网络累计计数
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct NetCounters {
+    rx_bytes: u64,
+    tx_bytes: u64,
+    rx_packets: u64,
+    tx_packets: u64,
+}
+
+impl NetCounters {
+    fn add(&mut self, other: NetCounters) {
+        self.rx_bytes = self.rx_bytes.saturating_add(other.rx_bytes);
+        self.tx_bytes = self.tx_bytes.saturating_add(other.tx_bytes);
+        self.rx_packets = self.rx_packets.saturating_add(other.rx_packets);
+        self.tx_packets = self.tx_packets.saturating_add(other.tx_packets);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +173,8 @@ struct PrevSample {
     net_ok: bool,
     net_rx: u64,
     net_tx: u64,
+    net_rx_packets: u64,
+    net_tx_packets: u64,
 }
 
 struct SampleCache {
@@ -216,8 +240,14 @@ fn sample_pid(pid: u32) -> Option<RawSample> {
             std::mem::size_of::<ProcTaskInfo>() as c_int,
         )
     };
-    let threads = if n as usize == std::mem::size_of::<ProcTaskInfo>() && ti.threadnum > 0 {
+    let task_ok = n as usize == std::mem::size_of::<ProcTaskInfo>();
+    let threads = if task_ok && ti.threadnum > 0 {
         Some(ti.threadnum as u32)
+    } else {
+        None
+    };
+    let virtual_memory_bytes = if task_ok && ti.virtual_size > 0 {
+        Some(ti.virtual_size)
     } else {
         None
     };
@@ -232,29 +262,77 @@ fn sample_pid(pid: u32) -> Option<RawSample> {
     } else {
         None
     };
+    let cpu_ticks = ru.user_time.saturating_add(ru.system_time);
+    let (numer, denom) = timebase();
     Some(RawSample {
         start: ru.proc_start_abstime,
-        cpu_ticks: ru.user_time.saturating_add(ru.system_time),
+        cpu_ticks,
+        cpu_time_ms: ticks_to_nanos(cpu_ticks, numer, denom) / 1_000_000,
         memory_bytes,
+        virtual_memory_bytes,
         threads,
+        idle_wakeups: ru
+            .pkg_idle_wkups
+            .saturating_add(ru.interrupt_wkups),
         disk_read: ru.diskio_bytesread,
         disk_write: ru.diskio_byteswritten,
         energy_nj,
     })
 }
 
-/// 解析 `nettop -P -L 1 -x -J bytes_in,bytes_out` 输出，返回 `pid -> (累计接收, 累计发送)`
-fn parse_nettop(output: &str) -> HashMap<u32, (u64, u64)> {
-    let mut out: HashMap<u32, (u64, u64)> = HashMap::new();
+/// nettop 列位置（按表头名解析，不依赖固定列顺序）
+#[derive(Clone, Copy, Default)]
+struct NetColumns {
+    rx_bytes: Option<usize>,
+    tx_bytes: Option<usize>,
+    rx_packets: Option<usize>,
+    tx_packets: Option<usize>,
+}
+
+impl NetColumns {
+    fn any(&self) -> bool {
+        self.rx_bytes.is_some()
+            || self.tx_bytes.is_some()
+            || self.rx_packets.is_some()
+            || self.tx_packets.is_some()
+    }
+}
+
+fn net_columns(header: &[&str]) -> Option<NetColumns> {
+    let cols = NetColumns {
+        rx_bytes: header.iter().position(|c| *c == "bytes_in"),
+        tx_bytes: header.iter().position(|c| *c == "bytes_out"),
+        rx_packets: header.iter().position(|c| *c == "packets_in"),
+        tx_packets: header.iter().position(|c| *c == "packets_out"),
+    };
+    cols.any().then_some(cols)
+}
+
+fn parse_u64_at(cols: &[&str], pos: Option<usize>) -> u64 {
+    pos.and_then(|i| cols.get(i))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// 解析 `nettop -P -L 1 -x -J bytes_in,bytes_out,packets_in,packets_out` 输出，
+/// 返回 `pid -> 累计网络计数`（同 PID 多行累加）
+fn parse_nettop(output: &str) -> HashMap<u32, NetCounters> {
+    let mut out: HashMap<u32, NetCounters> = HashMap::new();
+    let mut columns = NetColumns::default();
     for line in output.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let mut cols = line.split(',');
-        let name_pid = cols.next().unwrap_or("").trim();
-        let rx = cols.next().unwrap_or("").trim();
-        let tx = cols.next().unwrap_or("").trim();
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if let Some(parsed) = net_columns(&cols) {
+            columns = parsed;
+            continue;
+        }
+        if !columns.any() {
+            continue;
+        }
+        let name_pid = cols.first().copied().unwrap_or("");
         if name_pid.is_empty() {
             continue;
         }
@@ -266,21 +344,28 @@ fn parse_nettop(output: &str) -> HashMap<u32, (u64, u64)> {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let (rx, tx): (u64, u64) = match (rx.parse(), tx.parse()) {
-            (Ok(r), Ok(t)) => (r, t),
-            _ => continue,
+        let cur = NetCounters {
+            rx_bytes: parse_u64_at(&cols, columns.rx_bytes),
+            tx_bytes: parse_u64_at(&cols, columns.tx_bytes),
+            rx_packets: parse_u64_at(&cols, columns.rx_packets),
+            tx_packets: parse_u64_at(&cols, columns.tx_packets),
         };
-        let entry = out.entry(pid).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(rx);
-        entry.1 = entry.1.saturating_add(tx);
+        out.entry(pid).or_insert_with(NetCounters::default).add(cur);
     }
     out
 }
 
-/// 调用 `/usr/bin/nettop` 获取按进程累计网络字节；失败返回 `None`
-fn collect_nettop() -> Option<HashMap<u32, (u64, u64)>> {
+/// 调用 `/usr/bin/nettop` 获取按进程累计网络字节与包数；失败返回 `None`
+fn collect_nettop() -> Option<HashMap<u32, NetCounters>> {
     let out = Command::new("/usr/bin/nettop")
-        .args(["-P", "-L", "1", "-x", "-J", "bytes_in,bytes_out"])
+        .args([
+            "-P",
+            "-L",
+            "1",
+            "-x",
+            "-J",
+            "bytes_in,bytes_out,packets_in,packets_out",
+        ])
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -288,6 +373,36 @@ fn collect_nettop() -> Option<HashMap<u32, (u64, u64)>> {
         return None;
     }
     Some(parse_nettop(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// 解析 `ps -axo pid=,user=` 输出，返回 `pid -> 用户名`
+fn parse_users(output: &str) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let pid = parts.next().and_then(|v| v.trim().parse::<u32>().ok());
+        let user = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(pid), Some(user)) = (pid, user) {
+            out.insert(pid, user.to_string());
+        }
+    }
+    out
+}
+
+/// 通过 `/bin/ps` 获取 PID → 用户名映射；失败返回空表（界面显示 —）
+fn collect_users() -> HashMap<u32, String> {
+    Command::new("/bin/ps")
+        .args(["-axo", "pid=,user="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_users(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
 }
 
 fn ticks_to_nanos(ticks: u64, numer: u64, denom: u64) -> u64 {
@@ -327,6 +442,7 @@ pub fn collect_activities(procs: &[ProcInfo]) -> Vec<ProcActivity> {
     let net_map = collect_nettop();
     let net_ok = net_map.is_some();
     let net_cur = net_map.unwrap_or_default();
+    let users = collect_users();
     let (numer, denom) = timebase();
     let now = Instant::now();
 
@@ -351,10 +467,10 @@ pub fn collect_activities(procs: &[ProcInfo]) -> Vec<ProcActivity> {
             Some(v) => v,
             None => continue,
         };
-        let (cur_rx, cur_tx) = if net_ok {
-            net_cur.get(&pid).copied().unwrap_or((0, 0))
+        let net_net = if net_ok {
+            net_cur.get(&pid).copied().unwrap_or_default()
         } else {
-            (0, 0)
+            NetCounters::default()
         };
         let prev = prev_entries.get(&pid).filter(|e| e.start == cur.start);
         let mut cpu_percent = None;
@@ -362,6 +478,8 @@ pub fn collect_activities(procs: &[ProcInfo]) -> Vec<ProcActivity> {
         let mut disk_write_bps = None;
         let mut net_rx_bps = None;
         let mut net_tx_bps = None;
+        let mut net_rx_pps = None;
+        let mut net_tx_pps = None;
         let mut energy_watts = None;
         if let (Some(prev), Some(dt)) = (prev, dt_opt) {
             cpu_percent = cpu_percent_from_ticks(
@@ -376,8 +494,22 @@ pub fn collect_activities(procs: &[ProcInfo]) -> Vec<ProcActivity> {
                 dt,
             ));
             if net_ok && prev.net_ok {
-                net_rx_bps = Some(rate_per_sec(cur_rx.saturating_sub(prev.net_rx), dt));
-                net_tx_bps = Some(rate_per_sec(cur_tx.saturating_sub(prev.net_tx), dt));
+                net_rx_bps = Some(rate_per_sec(
+                    net_net.rx_bytes.saturating_sub(prev.net_rx),
+                    dt,
+                ));
+                net_tx_bps = Some(rate_per_sec(
+                    net_net.tx_bytes.saturating_sub(prev.net_tx),
+                    dt,
+                ));
+                net_rx_pps = Some(rate_per_sec(
+                    net_net.rx_packets.saturating_sub(prev.net_rx_packets),
+                    dt,
+                ));
+                net_tx_pps = Some(rate_per_sec(
+                    net_net.tx_packets.saturating_sub(prev.net_tx_packets),
+                    dt,
+                ));
             }
             if let (Some(e1), Some(e0)) = (cur.energy_nj, prev.energy_nj) {
                 energy_watts = watts_from_nj(e1.saturating_sub(e0), dt);
@@ -391,17 +523,29 @@ pub fn collect_activities(procs: &[ProcInfo]) -> Vec<ProcActivity> {
         activities.push(ProcActivity {
             process_id: pid,
             name,
+            user: users.get(&pid).cloned(),
             cpu_percent,
+            cpu_time_ms: Some(cur.cpu_time_ms),
             memory_bytes: if cur.memory_bytes > 0 {
                 Some(cur.memory_bytes)
             } else {
                 None
             },
+            virtual_memory_bytes: cur.virtual_memory_bytes,
             threads: cur.threads,
+            idle_wakeups: Some(cur.idle_wakeups),
             disk_read_bps,
             disk_write_bps,
+            disk_read_bytes: Some(cur.disk_read),
+            disk_write_bytes: Some(cur.disk_write),
             net_rx_bps,
             net_tx_bps,
+            net_rx_pps,
+            net_tx_pps,
+            net_rx_bytes: net_ok.then_some(net_net.rx_bytes),
+            net_tx_bytes: net_ok.then_some(net_net.tx_bytes),
+            net_rx_packets: net_ok.then_some(net_net.rx_packets),
+            net_tx_packets: net_ok.then_some(net_net.tx_packets),
             energy_watts,
             gpu_percent: None,
         });
@@ -414,8 +558,10 @@ pub fn collect_activities(procs: &[ProcInfo]) -> Vec<ProcActivity> {
                 disk_write: cur.disk_write,
                 energy_nj: cur.energy_nj,
                 net_ok,
-                net_rx: cur_rx,
-                net_tx: cur_tx,
+                net_rx: net_net.rx_bytes,
+                net_tx: net_net.tx_bytes,
+                net_rx_packets: net_net.rx_packets,
+                net_tx_packets: net_net.tx_packets,
             },
         );
     }
@@ -437,12 +583,61 @@ mod tests {
     }
 
     #[test]
-    fn parse_nettop_lines() {
-        let sample = ",bytes_in,bytes_out,\nlaunchd.1,81329,0,\nsyslogd.137,0,1164,\nname.with.dot.228,1024,2048,\nbroken,1,2,\nfoo.99999999999999999999,1,2,\n";
+    fn parse_nettop_lines_with_packets() {
+        let sample = ",packets_in,bytes_in,packets_out,bytes_out,\nlaunchd.1,51,81329,2,0,\nsyslogd.137,0,0,3,1164,\nname.with.dot.228,9,1024,15,2048,\nbroken,1,2,3,4,\nfoo.99999999999999999999,1,2,3,4,\n";
         let map = parse_nettop(sample);
-        assert_eq!(map.get(&1), Some(&(81329, 0)));
-        assert_eq!(map.get(&137), Some(&(0, 1164)));
-        assert_eq!(map.get(&228), Some(&(1024, 2048)));
+        assert_eq!(
+            map.get(&1),
+            Some(&NetCounters {
+                rx_bytes: 81329,
+                tx_bytes: 0,
+                rx_packets: 51,
+                tx_packets: 2
+            })
+        );
+        assert_eq!(
+            map.get(&137),
+            Some(&NetCounters {
+                rx_bytes: 0,
+                tx_bytes: 1164,
+                rx_packets: 0,
+                tx_packets: 3
+            })
+        );
+        assert_eq!(
+            map.get(&228),
+            Some(&NetCounters {
+                rx_bytes: 1024,
+                tx_bytes: 2048,
+                rx_packets: 9,
+                tx_packets: 15
+            })
+        );
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn parse_nettop_accumulates_same_pid() {
+        let sample = ",bytes_in,bytes_out,packets_in,packets_out,\ndemo.77,10,20,1,2,\ndemo.77,5,7,3,4,\n";
+        let map = parse_nettop(sample);
+        assert_eq!(
+            map.get(&77),
+            Some(&NetCounters {
+                rx_bytes: 15,
+                tx_bytes: 27,
+                rx_packets: 4,
+                tx_packets: 6
+            })
+        );
+    }
+
+    #[test]
+    fn parse_users_lines() {
+        let sample = "    1 root\nextra leading\n  932 _www\n 1200 kamalyes\n";
+        let map = parse_users(sample);
+        assert_eq!(map.get(&1).map(String::as_str), Some("root"));
+        assert_eq!(map.get(&932).map(String::as_str), Some("_www"));
+        assert_eq!(map.get(&1200).map(String::as_str), Some("kamalyes"));
         assert_eq!(map.len(), 3);
     }
 
@@ -463,7 +658,10 @@ mod tests {
     fn sample_current_process() {
         let s = sample_pid(std::process::id()).expect("读取自身进程指标失败");
         assert!(s.memory_bytes > 0);
+        assert!(s.virtual_memory_bytes.unwrap_or(0) > 0);
         assert!(s.threads.unwrap_or(0) >= 1);
+        assert!(s.cpu_time_ms > 0);
+        let _ = s.idle_wakeups;
     }
 
     #[test]
@@ -477,6 +675,9 @@ mod tests {
         let first = collect_activities(&procs);
         assert_eq!(first.len(), 1);
         assert!(first[0].memory_bytes.unwrap_or(0) > 0);
+        assert!(first[0].cpu_time_ms.is_some());
+        assert!(first[0].disk_read_bytes.is_some());
+        assert!(first[0].user.is_some(), "ps 用户映射应可用");
         // 忙等约 120ms 产生可观测的 CPU 时间增量
         let start = Instant::now();
         let mut acc: u64 = 0;
@@ -491,5 +692,9 @@ mod tests {
         assert!(a.disk_read_bps.is_some());
         assert!(a.disk_write_bps.is_some());
         assert!(a.energy_watts.is_some(), "v6 能量字段应可用");
+        if a.net_rx_bps.is_some() {
+            assert!(a.net_rx_pps.is_some(), "网络包速率应与字节速率同时可用");
+            assert!(a.net_tx_pps.is_some());
+        }
     }
 }

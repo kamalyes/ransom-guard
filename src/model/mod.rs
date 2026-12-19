@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod alert;
+pub mod behavior;
 pub mod canary;
 pub mod check;
 pub mod code_sig;
@@ -22,6 +23,7 @@ pub mod snapshot;
 
 pub use activity::ProcActivity;
 pub use alert::Alert;
+pub use behavior::{OpenFile, ProcBehavior, ProcEvent};
 pub use canary::CanaryInfo;
 pub use check::{CheckItem, SystemPosture};
 pub use code_sig::CodeSignature;

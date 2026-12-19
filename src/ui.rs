@@ -1,6 +1,6 @@
 pub mod remote;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use crate::core::notify;
 use crate::core::respond::bouncer;
 use crate::core::selfprotect;
 use crate::core::respond::guard::validate_ip;
-use crate::core::util::text::truncate;
+use crate::core::util::text::{truncate, truncate_left};
 use crate::model::*;
 use crate::platform;
 
@@ -43,6 +43,372 @@ enum ProcSort {
     Name,
 }
 
+/// 活动监视维度视图（对齐 macOS 活动监视器的标签页）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcView {
+    Overview,
+    Cpu,
+    Memory,
+    Energy,
+    Disk,
+    Network,
+}
+
+impl ProcView {
+    fn label(self) -> &'static str {
+        match self {
+            ProcView::Overview => "总览",
+            ProcView::Cpu => "CPU",
+            ProcView::Memory => "内存",
+            ProcView::Energy => "能耗",
+            ProcView::Disk => "磁盘",
+            ProcView::Network => "网络",
+        }
+    }
+
+    fn default_sort(self) -> ProcSort {
+        match self {
+            ProcView::Overview | ProcView::Cpu => ProcSort::Cpu,
+            ProcView::Memory => ProcSort::Memory,
+            ProcView::Energy => ProcSort::Energy,
+            ProcView::Disk => ProcSort::Disk,
+            ProcView::Network => ProcSort::Net,
+        }
+    }
+}
+
+/// 明细单元格类型
+#[derive(Clone, Copy)]
+enum ProcCell {
+    Cpu,
+    CpuTime,
+    Memory,
+    VirtualMemory,
+    Threads,
+    IdleWakeups,
+    Gpu,
+    User,
+    DiskIo,
+    DiskReadRate,
+    DiskWriteRate,
+    DiskReadTotal,
+    DiskWriteTotal,
+    NetIo,
+    NetRxRate,
+    NetTxRate,
+    NetRxPackets,
+    NetTxPackets,
+    NetRxTotal,
+    NetTxTotal,
+    Energy,
+    EnergyGpu,
+}
+
+/// 活动监视表格列定义
+#[derive(Clone, Copy)]
+struct ProcColumn {
+    title: &'static str,
+    sort: Option<ProcSort>,
+    cell: ProcCell,
+    /// 11px 小字号（复合指标列沿用原有紧凑排版）
+    small: bool,
+    tip: &'static str,
+}
+
+const COLS_OVERVIEW: &[ProcColumn] = &[
+    ProcColumn { title: "CPU", sort: Some(ProcSort::Cpu), cell: ProcCell::Cpu, small: false, tip: "CPU 占用（单核 100%）" },
+    ProcColumn { title: "内存", sort: Some(ProcSort::Memory), cell: ProcCell::Memory, small: false, tip: "物理内存占用" },
+    ProcColumn { title: "线程", sort: Some(ProcSort::Threads), cell: ProcCell::Threads, small: false, tip: "线程数" },
+    ProcColumn { title: "磁盘 读 / 写", sort: Some(ProcSort::Disk), cell: ProcCell::DiskIo, small: true, tip: "磁盘读速率 / 写速率" },
+    ProcColumn { title: "网络 收 / 发", sort: Some(ProcSort::Net), cell: ProcCell::NetIo, small: true, tip: "网络接收速率 / 发送速率" },
+    ProcColumn { title: "能耗 / GPU", sort: Some(ProcSort::Energy), cell: ProcCell::EnergyGpu, small: true, tip: "能耗（瓦特）/ GPU 利用率" },
+];
+
+const COLS_CPU: &[ProcColumn] = &[
+    ProcColumn { title: "%CPU", sort: Some(ProcSort::Cpu), cell: ProcCell::Cpu, small: false, tip: "CPU 占用（单核 100%）" },
+    ProcColumn { title: "CPU 时间", sort: None, cell: ProcCell::CpuTime, small: false, tip: "累计 CPU 时间（用户 + 系统）" },
+    ProcColumn { title: "线程", sort: Some(ProcSort::Threads), cell: ProcCell::Threads, small: false, tip: "线程数" },
+    ProcColumn { title: "空闲唤醒", sort: None, cell: ProcCell::IdleWakeups, small: false, tip: "累计空闲唤醒次数（能耗影响）" },
+    ProcColumn { title: "%GPU", sort: None, cell: ProcCell::Gpu, small: false, tip: "GPU 利用率" },
+    ProcColumn { title: "用户", sort: None, cell: ProcCell::User, small: false, tip: "运行该进程的用户" },
+];
+
+const COLS_MEMORY: &[ProcColumn] = &[
+    ProcColumn { title: "内存", sort: Some(ProcSort::Memory), cell: ProcCell::Memory, small: false, tip: "物理内存占用" },
+    ProcColumn { title: "虚拟内存", sort: None, cell: ProcCell::VirtualMemory, small: false, tip: "虚拟内存大小" },
+    ProcColumn { title: "线程", sort: Some(ProcSort::Threads), cell: ProcCell::Threads, small: false, tip: "线程数" },
+    ProcColumn { title: "用户", sort: None, cell: ProcCell::User, small: false, tip: "运行该进程的用户" },
+];
+
+const COLS_ENERGY: &[ProcColumn] = &[
+    ProcColumn { title: "能耗", sort: Some(ProcSort::Energy), cell: ProcCell::Energy, small: false, tip: "能耗（瓦特）" },
+    ProcColumn { title: "%GPU", sort: None, cell: ProcCell::Gpu, small: false, tip: "GPU 利用率" },
+    ProcColumn { title: "%CPU", sort: Some(ProcSort::Cpu), cell: ProcCell::Cpu, small: false, tip: "CPU 占用" },
+    ProcColumn { title: "空闲唤醒", sort: None, cell: ProcCell::IdleWakeups, small: false, tip: "累计空闲唤醒次数" },
+    ProcColumn { title: "用户", sort: None, cell: ProcCell::User, small: false, tip: "运行该进程的用户" },
+];
+
+const COLS_DISK: &[ProcColumn] = &[
+    ProcColumn { title: "读 / 秒", sort: Some(ProcSort::Disk), cell: ProcCell::DiskReadRate, small: false, tip: "当前磁盘读速率" },
+    ProcColumn { title: "写 / 秒", sort: Some(ProcSort::Disk), cell: ProcCell::DiskWriteRate, small: false, tip: "当前磁盘写速率" },
+    ProcColumn { title: "累计读", sort: None, cell: ProcCell::DiskReadTotal, small: false, tip: "累计读取字节" },
+    ProcColumn { title: "累计写", sort: None, cell: ProcCell::DiskWriteTotal, small: false, tip: "累计写入字节" },
+    ProcColumn { title: "用户", sort: None, cell: ProcCell::User, small: false, tip: "运行该进程的用户" },
+];
+
+const COLS_NETWORK: &[ProcColumn] = &[
+    ProcColumn { title: "收 / 秒", sort: Some(ProcSort::Net), cell: ProcCell::NetRxRate, small: false, tip: "当前网络接收速率" },
+    ProcColumn { title: "发 / 秒", sort: Some(ProcSort::Net), cell: ProcCell::NetTxRate, small: false, tip: "当前网络发送速率" },
+    ProcColumn { title: "收包 / 秒", sort: None, cell: ProcCell::NetRxPackets, small: false, tip: "接收包速率" },
+    ProcColumn { title: "发包 / 秒", sort: None, cell: ProcCell::NetTxPackets, small: false, tip: "发送包速率" },
+    ProcColumn { title: "累计收", sort: None, cell: ProcCell::NetRxTotal, small: false, tip: "累计接收字节" },
+    ProcColumn { title: "累计发", sort: None, cell: ProcCell::NetTxTotal, small: false, tip: "累计发送字节" },
+    ProcColumn { title: "用户", sort: None, cell: ProcCell::User, small: false, tip: "运行该进程的用户" },
+];
+
+fn proc_columns(view: ProcView) -> &'static [ProcColumn] {
+    match view {
+        ProcView::Overview => COLS_OVERVIEW,
+        ProcView::Cpu => COLS_CPU,
+        ProcView::Memory => COLS_MEMORY,
+        ProcView::Energy => COLS_ENERGY,
+        ProcView::Disk => COLS_DISK,
+        ProcView::Network => COLS_NETWORK,
+    }
+}
+
+/// 单元格取值上下文（异常阈值与行基色）
+#[derive(Clone, Copy)]
+struct ProcCellCtx {
+    cpu_thr: f32,
+    mem_thr: u64,
+    disk_thr: u64,
+    net_thr: u64,
+    gpu_thr: f32,
+    base: Color32,
+}
+
+/// 计算单元格文本与颜色；阈值命中用警示色，缺数据用 muted
+fn proc_cell_value(
+    cell: ProcCell,
+    act: Option<&ProcActivity>,
+    cx: &ProcCellCtx,
+) -> (String, Color32) {
+    let dash = "—".to_string();
+    let hot = |v: Option<f32>, thr: f32| match v {
+        Some(v) if v >= thr => c_yellow(),
+        Some(_) => cx.base,
+        None => c_muted(),
+    };
+    match cell {
+        ProcCell::Cpu => {
+            let v = act.and_then(|a| a.cpu_percent);
+            (
+                v.map(|v| format!("{v:.1}%")).unwrap_or_else(|| dash.clone()),
+                hot(v, cx.cpu_thr),
+            )
+        }
+        ProcCell::CpuTime => match act.and_then(|a| a.cpu_time_ms) {
+            Some(ms) => (fmt_cpu_time(ms), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::Memory => {
+            let v = act.and_then(|a| a.memory_bytes);
+            let col = match v {
+                Some(v) if v >= cx.mem_thr => c_yellow(),
+                Some(_) => cx.base,
+                None => c_muted(),
+            };
+            (v.map(fmt_mem).unwrap_or_else(|| dash.clone()), col)
+        }
+        ProcCell::VirtualMemory => match act.and_then(|a| a.virtual_memory_bytes) {
+            Some(v) => (fmt_mem(v), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::Threads => match act.and_then(|a| a.threads) {
+            Some(v) => (v.to_string(), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::IdleWakeups => match act.and_then(|a| a.idle_wakeups) {
+            Some(v) => (fmt_count(v), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::Gpu => {
+            let v = act.and_then(|a| a.gpu_percent);
+            (
+                v.map(|v| format!("{v:.0}%")).unwrap_or_else(|| dash.clone()),
+                hot(v, cx.gpu_thr),
+            )
+        }
+        ProcCell::User => match act.and_then(|a| a.user.clone()) {
+            Some(u) if !u.is_empty() => (u, cx.base),
+            _ => (dash.clone(), c_muted()),
+        },
+        ProcCell::DiskIo => (
+            fmt_disk_cell(act),
+            if act.and_then(|a| a.disk_write_bps).map(|v| v >= cx.disk_thr).unwrap_or(false) {
+                c_red()
+            } else {
+                c_text()
+            },
+        ),
+        ProcCell::DiskReadRate => match act.and_then(|a| a.disk_read_bps) {
+            Some(v) => (format!("{}/s", fmt_size(v)), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::DiskWriteRate => match act.and_then(|a| a.disk_write_bps) {
+            Some(v) => (
+                format!("{}/s", fmt_size(v)),
+                if v >= cx.disk_thr && cx.disk_thr > 0 {
+                    c_red()
+                } else {
+                    cx.base
+                },
+            ),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::DiskReadTotal => match act.and_then(|a| a.disk_read_bytes) {
+            Some(v) => (fmt_size(v), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::DiskWriteTotal => match act.and_then(|a| a.disk_write_bytes) {
+            Some(v) => (fmt_size(v), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::NetIo => (
+            fmt_net_cell(act),
+            if act.and_then(|a| a.net_tx_bps).map(|v| v >= cx.net_thr).unwrap_or(false) {
+                c_yellow()
+            } else {
+                c_text()
+            },
+        ),
+        ProcCell::NetRxRate => match act.and_then(|a| a.net_rx_bps) {
+            Some(v) => (format!("{}/s", fmt_size(v)), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::NetTxRate => match act.and_then(|a| a.net_tx_bps) {
+            Some(v) => (
+                format!("{}/s", fmt_size(v)),
+                if v >= cx.net_thr && cx.net_thr > 0 {
+                    c_yellow()
+                } else {
+                    cx.base
+                },
+            ),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::NetRxPackets => match act.and_then(|a| a.net_rx_pps) {
+            Some(v) => (format!("{}/s", fmt_count(v)), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::NetTxPackets => match act.and_then(|a| a.net_tx_pps) {
+            Some(v) => (format!("{}/s", fmt_count(v)), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::NetRxTotal => match act.and_then(|a| a.net_rx_bytes) {
+            Some(v) => (fmt_size(v), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::NetTxTotal => match act.and_then(|a| a.net_tx_bytes) {
+            Some(v) => (fmt_size(v), cx.base),
+            None => (dash.clone(), c_muted()),
+        },
+        ProcCell::Energy => {
+            let v = act.and_then(|a| a.energy_watts);
+            match v {
+                Some(w) => (format!("{w:.1} W"), cx.base),
+                None => (dash.clone(), c_muted()),
+            }
+        }
+        ProcCell::EnergyGpu => {
+            let energy = act.and_then(|a| a.energy_watts);
+            let gpu = act.and_then(|a| a.gpu_percent);
+            (
+                format!(
+                    "{} / {}",
+                    energy.map(|v| format!("{v:.1} W")).unwrap_or_else(|| dash.clone()),
+                    gpu.map(|v| format!("{v:.0}%")).unwrap_or_else(|| dash.clone())
+                ),
+                if gpu.map(|v| v >= cx.gpu_thr).unwrap_or(false) {
+                    c_yellow()
+                } else if energy.is_some() || gpu.is_some() {
+                    c_text()
+                } else {
+                    c_muted()
+                },
+            )
+        }
+    }
+}
+
+
+/// 活动监视趋势历史（每轮采集追加，最多保留 60 个点）
+#[derive(Default)]
+struct ProcHistory {
+    cpu: Vec<f32>,
+    mem: Vec<f32>,
+    energy: Vec<f32>,
+    disk_read: Vec<f32>,
+    disk_write: Vec<f32>,
+    net_rx: Vec<f32>,
+    net_tx: Vec<f32>,
+    net_pps: Vec<f32>,
+    last_scan: Option<u64>,
+}
+
+const PROC_HISTORY_CAP: usize = 60;
+
+impl ProcHistory {
+    fn push(v: &mut Vec<f32>, x: f32) {
+        if v.len() >= PROC_HISTORY_CAP {
+            v.remove(0);
+        }
+        v.push(x.max(0.0));
+    }
+
+    fn record(&mut self, d: &Data) {
+        if d.activities.is_empty() {
+            return;
+        }
+        if self.last_scan == Some(d.scan_count) && !self.cpu.is_empty() {
+            return;
+        }
+        let t = ProcTotals::from_activities(&d.activities);
+        if self.cpu.is_empty() && d.demo {
+            // 演示模式首帧即填充趋势，避免截图时趋势图只有一个点
+            for i in 0..28 {
+                let phase = i as f32 * 0.38;
+                let wave = 0.82 + 0.18 * phase.sin().abs();
+                let ripple = 0.94 + 0.06 * (phase * 1.9).cos();
+                Self::push(&mut self.cpu, t.cpu_percent * wave * ripple);
+                Self::push(&mut self.mem, t.mem_bytes as f32 * (0.97 + 0.03 * wave));
+                Self::push(&mut self.energy, t.energy_watts * wave * (0.9 + 0.1 * ripple));
+                Self::push(&mut self.disk_read, t.disk_read_bps as f32 * wave);
+                Self::push(
+                    &mut self.disk_write,
+                    t.disk_write_bps as f32 * (0.8 + 0.2 * phase.cos().abs()),
+                );
+                Self::push(&mut self.net_rx, t.net_rx_bps as f32 * (0.85 + 0.15 * wave));
+                Self::push(&mut self.net_tx, t.net_tx_bps as f32 * wave * ripple);
+                Self::push(
+                    &mut self.net_pps,
+                    (t.net_rx_pps + t.net_tx_pps) as f32 * wave,
+                );
+            }
+        }
+        Self::push(&mut self.cpu, t.cpu_percent);
+        Self::push(&mut self.mem, t.mem_bytes as f32);
+        Self::push(&mut self.energy, t.energy_watts);
+        Self::push(&mut self.disk_read, t.disk_read_bps as f32);
+        Self::push(&mut self.disk_write, t.disk_write_bps as f32);
+        Self::push(&mut self.net_rx, t.net_rx_bps as f32);
+        Self::push(&mut self.net_tx, t.net_tx_bps as f32);
+        Self::push(&mut self.net_pps, (t.net_rx_pps + t.net_tx_pps) as f32);
+        self.last_scan = Some(d.scan_count);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
@@ -52,6 +418,7 @@ enum Tab {
     Canaries,
     Intel,
     Process,
+    Behavior,
     Network,
     Response,
     Settings,
@@ -113,6 +480,8 @@ struct Toast {
     text: String,
     error: bool,
     created: Instant,
+    /// 关联导出文件：存在时常驻右下角，提供「前往查看」与关闭按钮
+    path: Option<String>,
 }
 
 /// 文档截图自动化：仅在设置 RANSOM_GUARD_DOC_SHOTS=<目录> 时启用，逐页截图 / 录制动画帧后自动退出
@@ -203,6 +572,9 @@ struct Data {
     intel_sources: Vec<intel::SourceStatus>,
     intel_scan: Option<crate::core::intel_scan::LocalIntelReport>,
     intel_scan_running: bool,
+    /// 进程行为画像（按需采集）
+    behavior: Option<ProcBehavior>,
+    behavior_running: bool,
 }
 
 pub struct RansomGuardApp {
@@ -211,8 +583,22 @@ pub struct RansomGuardApp {
     proc_filter: String,
     proc_sort: ProcSort,
     proc_sort_desc: bool,
+    /// 活动监视当前维度视图（总览 / CPU / 内存 / 能耗 / 磁盘 / 网络）
+    proc_view: ProcView,
+    /// 进程图标纹理缓存（.app 包路径 → 图标）
+    proc_icons: HashMap<std::path::PathBuf, Option<egui::TextureHandle>>,
+    /// 正在后台加载图标的 .app 包路径
+    proc_icon_pending: HashSet<std::path::PathBuf>,
+    /// 后台线程加载完成的图标队列
+    proc_icon_loaded: Arc<Mutex<Vec<(std::path::PathBuf, Option<egui::TextureHandle>)>>>,
     proc_only_abnormal: bool,
     proc_selected: Option<u32>,
+    /// 活动监视底部趋势图历史
+    proc_hist: ProcHistory,
+    /// 活动监视进程列表独立滚动区域指标（供布局测试验证）
+    proc_scroll_metrics: Option<(egui::Id, egui::Vec2, egui::Rect, f32)>,
+    /// 活动监视底部趋势图实际高度（上一帧测量，用于给进程列表预留滚动高度）
+    proc_chart_h: f32,
     /// 需要滚动定位到可视区域的进程 PID（来自「定位进程」快捷操作）
     proc_scroll_to: Option<u32>,
     /// 事件流向中展开详情的链路 ID
@@ -250,6 +636,9 @@ pub struct RansomGuardApp {
     intel_show_subs: bool,
     /// IOC 浏览分页页码（从 0 开始）
     intel_page: usize,
+    /// 进程行为：PID 输入框与当前展示的 PID
+    behavior_pid_input: String,
+    behavior_pid: Option<u32>,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -276,8 +665,15 @@ impl RansomGuardApp {
             proc_filter: String::new(),
             proc_sort: ProcSort::Cpu,
             proc_sort_desc: true,
+            proc_view: ProcView::Overview,
+            proc_icons: HashMap::new(),
+            proc_icon_pending: HashSet::new(),
+            proc_icon_loaded: Arc::new(Mutex::new(Vec::new())),
             proc_only_abnormal: false,
             proc_selected: None,
+            proc_hist: ProcHistory::default(),
+            proc_scroll_metrics: None,
+            proc_chart_h: 0.0,
             proc_scroll_to: None,
             expanded_chain: None,
             alert_filter: None,
@@ -304,6 +700,8 @@ impl RansomGuardApp {
             intel_type_filter: "全部".to_string(),
             intel_show_subs: false,
             intel_page: 0,
+            behavior_pid_input: String::new(),
+            behavior_pid: None,
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -481,6 +879,37 @@ impl RansomGuardApp {
             text: text.into(),
             error,
             created: Instant::now(),
+            path: None,
+        });
+    }
+
+    /// 导出类通知：常驻右下角直到手动关闭，并提供「前往查看」定位文件
+    fn show_toast_file(&mut self, text: impl Into<String>, path: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error: false,
+            created: Instant::now(),
+            path: Some(path.into()),
+        });
+    }
+
+    /// 按需加载 .app 图标：命中缓存或已在加载中则跳过，否则起后台线程转换一次
+    fn ensure_proc_icon(&mut self, ctx: &egui::Context, exe: &str) {
+        let Some(app) = app_bundle_path(exe) else {
+            return;
+        };
+        if self.proc_icons.contains_key(&app) || self.proc_icon_pending.contains(&app) {
+            return;
+        }
+        self.proc_icon_pending.insert(app.clone());
+        let ctx = ctx.clone();
+        let queue = self.proc_icon_loaded.clone();
+        std::thread::spawn(move || {
+            let handle = load_app_icon(&ctx, &app);
+            if let Ok(mut q) = queue.lock() {
+                q.push((app, handle));
+            }
+            ctx.request_repaint();
         });
     }
 
@@ -531,6 +960,8 @@ impl RansomGuardApp {
             intel_sources: g.intel.sources.clone(),
             intel_scan: g.intel_scan.clone(),
             intel_scan_running: g.intel_scan_running,
+            behavior: g.behavior.clone(),
+            behavior_running: g.behavior_running,
         }
     }
 
@@ -725,8 +1156,10 @@ impl RansomGuardApp {
             ui.add_space(10.0);
         }
 
+        // 顶部四张卡片统一高度，风险仪表卡内容自然高度为 214
+        const TOP_CARD_H: f32 = 214.0;
         ui.columns(4, |cols| {
-            if clickable_card_h(&mut cols[0], "综合风险分", 190.0, |ui| {
+            if clickable_card_h(&mut cols[0], "综合风险分", TOP_CARD_H, |ui| {
                 draw_gauge(ui, d.risk);
             }) {
                 self.tab = Tab::Alerts;
@@ -737,7 +1170,7 @@ impl RansomGuardApp {
                 "监控进程",
                 c_blue(),
                 format!("已扫描 {} 轮", d.scan_count),
-                190.0,
+                TOP_CARD_H,
             ) {
                 self.tab = Tab::Process;
             }
@@ -747,7 +1180,7 @@ impl RansomGuardApp {
                 "活跃连接",
                 c_yellow(),
                 format!("C2 黑名单 {} 个", d.blacklist.len()),
-                190.0,
+                TOP_CARD_H,
             ) {
                 self.tab = Tab::Network;
             }
@@ -757,7 +1190,7 @@ impl RansomGuardApp {
                 "告警总数",
                 c_accent(),
                 format!("高危待处理 {}", d.unacked),
-                190.0,
+                TOP_CARD_H,
             ) {
                 self.tab = Tab::Alerts;
             }
@@ -985,7 +1418,7 @@ impl RansomGuardApp {
     }
 
     fn tab_alerts(&mut self, ui: &mut egui::Ui, d: &Data, actions: &mut Vec<UiAction>) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("告警中心").size(20.0).strong());
             ui.label(
                 RichText::new(format!("共 {} 条", d.alerts.len()))
@@ -1018,15 +1451,18 @@ impl RansomGuardApp {
                 .on_hover_text("将全部告警导出为 JSON 文件")
                 .clicked()
             {
-                let (msg, err) = match export_alerts(&d.alerts) {
-                    Ok(p) => (
-                        format!("已导出 {} 条告警 → {}", d.alerts.len(), p.display()),
-                        false,
-                    ),
-                    Err(e) => (format!("导出告警失败：{e}"), true),
-                };
-                self.shared.lock().unwrap().log(msg.clone());
-                self.show_toast(msg, err);
+                match export_alerts(&d.alerts) {
+                    Ok(p) => {
+                        let msg = format!("已导出 {} 条告警 → {}", d.alerts.len(), p.display());
+                        self.shared.lock().unwrap().log(msg);
+                        self.show_toast_file("告警已导出", p.display().to_string());
+                    }
+                    Err(e) => {
+                        let msg = format!("导出告警失败：{e}");
+                        self.shared.lock().unwrap().log(msg.clone());
+                        self.show_toast(msg, true);
+                    }
+                }
             }
         });
         ui.add_space(8.0);
@@ -1573,10 +2009,16 @@ impl RansomGuardApp {
                 if search_resp.changed() {
                     self.intel_page = 0;
                 }
-                for kind in ["全部", "IP", "域名", "URL", "SHA-256"] {
+                for (kind, count) in [
+                    ("全部", total_iocs),
+                    ("IP", d.intel_ips),
+                    ("域名", d.intel_domains),
+                    ("URL", d.intel_urls),
+                    ("SHA-256", d.intel_hashes),
+                ] {
                     let selected = self.intel_type_filter == kind;
                     let btn = egui::Button::new(
-                        RichText::new(kind)
+                        RichText::new(format!("{kind} {count}"))
                             .size(11.0)
                             .strong()
                             .color(if selected { c_bg() } else { c_text() }),
@@ -1632,9 +2074,10 @@ impl RansomGuardApp {
                 page,
                 page_count,
                 &format!(
-                    "共 {matched} 条 IOC · 每页 {} 条 · 点击条目复制",
+                    "匹配 {matched} 条 · 每页 {} 条 · 点击条目复制",
                     INTEL_PAGE_SIZE
                 ),
+                "intel_top",
             ) {
                 page = p;
             }
@@ -1653,24 +2096,43 @@ impl RansomGuardApp {
                     ("URL", &g.intel.urls, c_yellow()),
                     ("SHA-256", &g.intel.sha256, c_red()),
                 ];
-                let mut idx = 0usize;
+                let mut buckets: Vec<(&'static str, Color32, Vec<&String>)> = Vec::new();
                 for (label, set, col) in sets {
                     if kind != "全部" && kind != label {
                         continue;
                     }
-                    for value in set {
-                        if !q.is_empty() && !value.to_ascii_lowercase().contains(&q) {
+                    let vals: Vec<&String> = if q.is_empty() {
+                        set.iter().collect()
+                    } else {
+                        set.iter()
+                            .filter(|v| v.to_ascii_lowercase().contains(&q))
+                            .collect()
+                    };
+                    if !vals.is_empty() {
+                        buckets.push((label, col, vals));
+                    }
+                }
+                // 「全部」按类型轮询取数，避免 5 万条 IP 把域名/URL/哈希全部挤到末尾
+                let mut cursors = vec![0usize; buckets.len()];
+                let mut idx = 0usize;
+                while idx < end {
+                    let mut progressed = false;
+                    for (bi, (label, col, vals)) in buckets.iter().enumerate() {
+                        let ci = cursors[bi];
+                        if ci >= vals.len() {
                             continue;
                         }
-                        if idx >= start && idx < end {
-                            entries.push((label, value.clone(), col));
+                        progressed = true;
+                        if idx >= start {
+                            entries.push((*label, vals[ci].clone(), *col));
                         }
+                        cursors[bi] = ci + 1;
                         idx += 1;
                         if idx >= end {
                             break;
                         }
                     }
-                    if idx >= end {
+                    if !progressed {
                         break;
                     }
                 }
@@ -1693,16 +2155,6 @@ impl RansomGuardApp {
                 });
                 ui.add_space(6.0);
             }
-            if page_count > 1 {
-                if let Some(p) = list_pager(
-                    ui,
-                    page,
-                    page_count,
-                    &format!("共 {matched} 条 IOC · 每页 {} 条", INTEL_PAGE_SIZE),
-                ) {
-                    self.intel_page = p;
-                }
-            }
         });
         if let Some(t) = copied_ioc {
             self.show_toast(format!("已复制 IOC：{}", truncate(&t, 64)), false);
@@ -1710,6 +2162,8 @@ impl RansomGuardApp {
     }
 
     fn tab_process(&mut self, ui: &mut egui::Ui, d: &Data) {
+        // 记录趋势历史（每个采集轮次一个点）
+        self.proc_hist.record(d);
         let act_map: HashMap<u32, &ProcActivity> = d
             .activities
             .iter()
@@ -1761,7 +2215,7 @@ impl RansomGuardApp {
             text_input(
                 ui,
                 &mut self.proc_filter,
-                "搜索进程名称 / 路径 / 命令行",
+                "搜索进程名称 / PID / 路径 / 命令行",
                 220.0,
             );
             let abnormal_label = if abnormal_count > 0 {
@@ -1797,17 +2251,45 @@ impl RansomGuardApp {
             }
         });
         if export_clicked {
-            let (msg, err) = match export_activities(&d.activities) {
-                Ok(p) => (
-                    format!("已导出 {} 条活动指标 → {}", d.activities.len(), p.display()),
-                    false,
-                ),
-                Err(e) => (format!("导出活动指标失败：{e}"), true),
-            };
-            self.shared.lock().unwrap().log(msg.clone());
-            self.show_toast(msg, err);
+            match export_activities(&d.activities) {
+                Ok(p) => {
+                    let msg =
+                        format!("已导出 {} 条活动指标 → {}", d.activities.len(), p.display());
+                    self.shared.lock().unwrap().log(msg);
+                    self.show_toast_file("活动指标已导出", p.display().to_string());
+                }
+                Err(e) => {
+                    let msg = format!("导出活动指标失败：{e}");
+                    self.shared.lock().unwrap().log(msg.clone());
+                    self.show_toast(msg, true);
+                }
+            }
         }
-        ui.add_space(2.0);
+        ui.add_space(8.0);
+        // 维度标签：对齐 macOS 活动监视器的「CPU / 内存 / 能耗 / 磁盘 / 网络」分段切换
+        let mut view_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for v in [
+                ProcView::Overview,
+                ProcView::Cpu,
+                ProcView::Memory,
+                ProcView::Energy,
+                ProcView::Disk,
+                ProcView::Network,
+            ] {
+                if proc_view_tab(ui, self.proc_view == v, v.label()) && self.proc_view != v {
+                    self.proc_view = v;
+                    view_changed = true;
+                }
+            }
+        });
+        if view_changed {
+            // 切换维度时按该维度主指标重排，和 macOS 活动监视器的默认排序一致
+            self.proc_sort = self.proc_view.default_sort();
+            self.proc_sort_desc = true;
+        }
+        ui.add_space(4.0);
         ui.label(
             RichText::new("每 2 秒采样 · CPU / 磁盘 / 网络速率按相邻采样差值计算 · — 表示平台或权限不支持")
                 .size(11.0)
@@ -1854,7 +2336,7 @@ impl RansomGuardApp {
                 "进程总数",
                 c_blue(),
                 format!("{total_threads} 个线程 · {sampled} 个已采样"),
-                104.0,
+                96.0,
             );
             let _ = stat_card(
                 &mut cols[1],
@@ -1867,9 +2349,9 @@ impl RansomGuardApp {
                     _ => c_accent(),
                 },
                 top_cpu
-                    .map(|(n, _)| truncate(n, 22))
+                    .map(|(n, _)| n.to_string())
                     .unwrap_or_else(|| "暂无采样数据".into()),
-                104.0,
+                96.0,
             );
             let _ = stat_card(
                 &mut cols[2],
@@ -1882,9 +2364,9 @@ impl RansomGuardApp {
                     _ => c_green(),
                 },
                 top_mem
-                    .map(|(n, _)| truncate(n, 22))
+                    .map(|(n, _)| n.to_string())
                     .unwrap_or_else(|| "暂无采样数据".into()),
-                104.0,
+                96.0,
             );
             let _ = stat_card(
                 &mut cols[3],
@@ -1897,12 +2379,12 @@ impl RansomGuardApp {
                     _ => c_accent(),
                 },
                 top_disk
-                    .map(|(n, _)| truncate(n, 22))
+                    .map(|(n, _)| n.to_string())
                     .unwrap_or_else(|| "暂无采样数据".into()),
-                104.0,
+                96.0,
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
         // 选中进程详情面板：展示完整路径 / 命令行 / 指标，支持复制与二次确认结束进程
         let selected_info = self.proc_selected.and_then(|pid| {
@@ -1926,17 +2408,17 @@ impl RansomGuardApp {
                 ui,
                 &format!("进程详情 · {} (PID {})", p.name, p.process_id),
                 |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("路径").size(11.5).color(c_muted()));
                         let shown = if path.is_empty() { "—" } else { &path };
-                        if copyable_label(ui, shown, &truncate(shown, 120), 11.5, c_text()) {
+                        if copyable_label(ui, shown, shown, 11.5, c_text(), true) {
                             copied_note = Some("已复制进程路径".to_string());
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("命令行").size(11.5).color(c_muted()));
                         let shown = if cmd.is_empty() { "—" } else { &cmd };
-                        if copyable_label(ui, shown, &truncate(shown, 140), 11.5, c_text()) {
+                        if copyable_label(ui, shown, shown, 11.5, c_text(), true) {
                             copied_note = Some("已复制进程命令行".to_string());
                         }
                     });
@@ -2025,7 +2507,8 @@ impl RansomGuardApp {
                 let path = p.executable_path.as_deref().unwrap_or("");
                 let cmd = p.command_line.as_deref().unwrap_or("");
                 if !filter.is_empty() {
-                    let hay = format!("{} {} {}", p.name, path, cmd).to_ascii_lowercase();
+                    let hay = format!("{} {} {} {}", p.process_id, p.name, path, cmd)
+                        .to_ascii_lowercase();
                     if !hay.contains(&filter) {
                         return None;
                     }
@@ -2058,69 +2541,166 @@ impl RansomGuardApp {
                 }
             }
         }
+        // 表头固定显示在滚动区域上方；按表头与当前数据内容计算列宽，
+        // 剩余宽度均分给各列，让表头与滚动行共用同一套列宽并始终铺满可用宽度
+        // 预取本页行的 .app 图标（异步加载，首帧用首字母占位）
+        let ctx = ui.ctx().clone();
+        for (p, _) in rows.iter().take(300) {
+            if let Some(exe) = p.executable_path.as_deref() {
+                self.ensure_proc_icon(&ctx, exe);
+            }
+        }
+        let icon_cache = &self.proc_icons;
+
+        // 列定义随维度视图变化：PID + 进程 + 明细列 + 风险判定（对齐 macOS 活动监视器的标签页）
+        let view = self.proc_view;
+        let cols = proc_columns(view);
+        let cx = ProcCellCtx {
+            cpu_thr,
+            mem_thr,
+            disk_thr,
+            net_thr,
+            gpu_thr,
+            base: c_text(),
+        };
+        let measure = |text: &str, size: f32| -> f32 {
+            ui.fonts(|f| {
+                f.layout_no_wrap(
+                    text.to_string(),
+                    egui::FontId::proportional(size),
+                    c_text(),
+                )
+                .size()
+                .x
+            })
+        };
+        let mut pid_w = measure("PID", 12.0).max(measure("PID ▼", 12.0)) + 4.0;
+        let mut name_w = measure("进程", 12.0).max(measure("进程 ▼", 12.0)) + 8.0;
+        let mut risk_w = measure("风险判定", 12.0) + 4.0;
+        for (p, _) in &rows {
+            pid_w = pid_w.max(measure(&format!("▶ {}", p.process_id), 12.0) + 4.0);
+            name_w = name_w.max(measure(&truncate(&p.name, 22), 12.0) + 8.0);
+            if let Some(r) = d.danger.get(&p.process_id) {
+                risk_w = risk_w.max(measure(r, 11.0) + 4.0);
+            }
+        }
+        let mut col_widths: Vec<f32> = Vec::with_capacity(cols.len() + 3);
+        col_widths.push(pid_w);
+        col_widths.push(name_w);
+        for col in cols {
+            let size = if col.small { 11.0 } else { 12.0 };
+            let mut w = measure(col.title, 12.0);
+            if col.sort.is_some() {
+                w = w.max(measure(&format!("{} ▼", col.title), 12.0));
+            }
+            for (_, act) in &rows {
+                let (text, _) = proc_cell_value(col.cell, *act, &cx);
+                w = w.max(measure(&text, size));
+            }
+            col_widths.push(w + 4.0);
+        }
+        col_widths.push(risk_w);
+        let spacing_x = 10.0f32;
+        let nat_before = col_widths.iter().sum::<f32>();
+        let natural_sum = nat_before + spacing_x * (col_widths.len() - 1) as f32;
+        let table_w = (ui.available_width() - 14.0).max(120.0);
+        // 剩余宽度均分给各列，避免「进程」列独占全部留白显得太空
+        if table_w > natural_sum {
+            let extra = (table_w - natural_sum) / col_widths.len() as f32;
+            for w in &mut col_widths {
+                *w += extra;
+            }
+        }
+        let risk_idx = col_widths.len() - 1;
         let mut shown_count = 0usize;
         let mut header_click: Option<ProcSort> = None;
         let mut clicked_pid: Option<u32> = None;
+        // 进程列表只占剩余高度并独立滚动；底部趋势图由独立面板固定在窗口下沿
         {
-            egui::Grid::new("proc_grid")
-                .num_columns(9)
-                .spacing(egui::vec2(10.0, 9.0))
+            // 固定表头放在滚动区域外，避免行内容滚动时透出表头
+            let heads: Vec<(&str, Option<ProcSort>)> = std::iter::once(("PID", Some(ProcSort::Pid)))
+                .chain(std::iter::once(("进程", Some(ProcSort::Name))))
+                .chain(cols.iter().map(|c| (c.title, c.sort)))
+                .chain(std::iter::once(("风险判定", None)))
+                .collect();
+            egui::Grid::new("proc_header_grid")
+                .num_columns(col_widths.len())
+                .spacing(egui::vec2(spacing_x, 9.0))
                 .show(ui, |ui| {
-                    let headers: [(&str, Option<ProcSort>); 9] = [
-                        ("PID", Some(ProcSort::Pid)),
-                        ("进程", Some(ProcSort::Name)),
-                        ("CPU", Some(ProcSort::Cpu)),
-                        ("内存", Some(ProcSort::Memory)),
-                        ("线程", Some(ProcSort::Threads)),
-                        ("磁盘 读 / 写", Some(ProcSort::Disk)),
-                        ("网络 收 / 发", Some(ProcSort::Net)),
-                        ("能耗 / GPU", Some(ProcSort::Energy)),
-                        ("风险判定", None),
-                    ];
-                    for (label, kind) in headers {
-                        match kind {
-                            Some(k) => {
-                                let active = sort == k;
-                                let text = if active {
-                                    format!(
-                                        "{label} {}",
-                                        if sort_desc { "▼" } else { "▲" }
-                                    )
-                                } else {
-                                    label.to_string()
-                                };
-                                let resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(text)
+                    for (i, (label, kind)) in heads.iter().enumerate() {
+                        let width = col_widths[i];
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(width);
+                                match kind {
+                                    Some(k) => {
+                                        let active = sort == *k;
+                                        let text = if active {
+                                            format!(
+                                                "{label} {}",
+                                                if sort_desc { "▼" } else { "▲" }
+                                            )
+                                        } else {
+                                            (*label).to_string()
+                                        };
+                                        let resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(text)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(if active {
+                                                            c_accent()
+                                                        } else {
+                                                            c_muted()
+                                                        }),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text("点击按该列排序");
+                                        if resp.hovered() {
+                                            ui.output_mut(|o| {
+                                                o.cursor_icon = egui::CursorIcon::PointingHand
+                                            });
+                                        }
+                                        if resp.clicked() {
+                                            header_click = Some(*k);
+                                        }
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new(*label)
                                                 .size(12.0)
                                                 .strong()
-                                                .color(if active {
-                                                    c_accent()
-                                                } else {
-                                                    c_muted()
-                                                }),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text("点击按该列排序");
-                                if resp.hovered() {
-                                    ui.output_mut(|o| {
-                                        o.cursor_icon = egui::CursorIcon::PointingHand
-                                    });
+                                                .color(c_muted()),
+                                        );
+                                    }
                                 }
-                                if resp.clicked() {
-                                    header_click = Some(k);
-                                }
-                            }
-                            None => {
-                                ui.label(
-                                    RichText::new(label).size(12.0).strong().color(c_muted()),
-                                );
-                            }
-                        }
+                            },
+                        );
                     }
                     ui.end_row();
+                });
+            ui.add_space(2.0);
+            let (sep_rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(sep_rect, 0.0, with_alpha(c_muted(), 60));
+            ui.add_space(4.0);
+
+            // 表头与分隔线已渲染，列表直接占满剩余高度（趋势图已由底部面板占位）
+            let list_h = ui.available_height().max(60.0);
+            let list_out = egui::ScrollArea::vertical()
+                .id_source("proc_list_scroll")
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+            egui::Grid::new("proc_grid")
+                .num_columns(col_widths.len())
+                .spacing(egui::vec2(spacing_x, 9.0))
+                .show(ui, |ui| {
                     let mut count = 0;
                     for (p, act) in &rows {
                         let is_selected = selected_pid == Some(p.process_id);
@@ -2129,35 +2709,65 @@ impl RansomGuardApp {
                         let cmd = p.command_line.clone().unwrap_or_default();
                         let reason = d.danger.get(&p.process_id);
                         let base_col = if reason.is_some() { c_red() } else { c_text() };
-                        let pid_resp = ui.label(
-                            RichText::new(if is_selected {
-                                format!("▶ {}", p.process_id)
-                            } else {
-                                format!("{}", p.process_id)
-                            })
-                            .size(12.0)
-                            .strong()
-                            .color(if is_selected { c_accent() } else { base_col }),
+                        let pid_cell = ui.allocate_ui_with_layout(
+                            egui::vec2(col_widths[0], 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(col_widths[0]);
+                                ui.label(
+                                    RichText::new(if is_selected {
+                                        format!("▶ {}", p.process_id)
+                                    } else {
+                                        format!("{}", p.process_id)
+                                    })
+                                    .size(12.0)
+                                    .strong()
+                                    .color(if is_selected { c_accent() } else { base_col }),
+                                );
+                            },
                         );
-                        let mut row_rect = pid_resp.rect;
-                        let name_resp = ui.selectable_label(
-                            false,
-                            RichText::new(truncate(&p.name, 22))
-                                .size(12.0)
-                                .strong()
-                                .color(if is_selected { c_accent() } else { base_col }),
-                        );
+                        let mut row_rect = pid_cell.response.rect;
                         let hover = if cmd.is_empty() {
                             path.clone()
                         } else {
                             format!("{} | {}", path, cmd)
                         };
-                        let name_resp = name_resp.on_hover_text(if hover.is_empty() {
+                        let hover_text = if hover.is_empty() {
                             format!("{}（点击查看详情）", p.name)
                         } else {
                             format!("{hover}（点击查看详情）")
-                        });
-                        row_rect = row_rect.union(name_resp.rect);
+                        };
+                        let app_icon = p
+                            .executable_path
+                            .as_deref()
+                            .and_then(app_bundle_path)
+                            .and_then(|app| icon_cache.get(&app).and_then(|o| o.as_ref()));
+                        let name_cell = ui.allocate_ui_with_layout(
+                            egui::vec2(col_widths[1], 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(col_widths[1]);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    draw_proc_icon(ui, app_icon, &p.name);
+                                    ui.selectable_label(
+                                        false,
+                                        RichText::new(truncate(&p.name, 22))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if is_selected {
+                                                c_accent()
+                                            } else {
+                                                base_col
+                                            }),
+                                    )
+                                    .on_hover_text(hover_text)
+                                })
+                                .inner
+                            },
+                        );
+                        let name_resp = name_cell.inner;
+                        row_rect = row_rect.union(name_cell.response.rect);
                         if is_selected && scroll_target == Some(p.process_id) {
                             name_resp.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -2165,91 +2775,42 @@ impl RansomGuardApp {
                             clicked_pid = Some(p.process_id);
                         }
 
-                        let cpu = act.and_then(|a| a.cpu_percent);
-                        let cpu_col = match cpu {
-                            Some(v) if v >= cpu_thr => c_yellow(),
-                            Some(_) => base_col,
-                            None => c_muted(),
-                        };
-                        ui.label(
-                            RichText::new(
-                                cpu.map(|v| format!("{v:.1}%"))
-                                    .unwrap_or_else(|| "—".into()),
-                            )
-                            .size(12.0)
-                            .color(cpu_col),
+                        // 明细列按当前维度动态渲染（CPU / 内存 / 能耗 / 磁盘 / 网络各自的列集）
+                        for (ci, col) in cols.iter().enumerate() {
+                            let size = if col.small { 11.0 } else { 12.0 };
+                            let (text, color) = proc_cell_value(col.cell, *act, &cx);
+                            let width = col_widths[ci + 2];
+                            let cell = ui.allocate_ui_with_layout(
+                                egui::vec2(width, 18.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(width);
+                                    ui.label(RichText::new(&text).size(size).color(color))
+                                        .on_hover_text(col.tip)
+                                },
+                            );
+                            row_rect = row_rect.union(cell.response.rect);
+                        }
+                        let risk_cell = ui.allocate_ui_with_layout(
+                            egui::vec2(col_widths[risk_idx], 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(col_widths[risk_idx]);
+                                match reason {
+                                    Some(r) => {
+                                        ui.label(
+                                            RichText::new(r).size(11.0).strong().color(c_red()),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("未命中").size(11.0).color(c_green()),
+                                        );
+                                    }
+                                }
+                            },
                         );
-                        let mem = act.and_then(|a| a.memory_bytes);
-                        let mem_col = match mem {
-                            Some(v) if v >= mem_thr => c_yellow(),
-                            Some(_) => base_col,
-                            None => c_muted(),
-                        };
-                        ui.label(
-                            RichText::new(mem.map(fmt_mem).unwrap_or_else(|| "—".into()))
-                                .size(12.0)
-                                .color(mem_col),
-                        );
-                        let threads = act.and_then(|a| a.threads);
-                        ui.label(
-                            RichText::new(
-                                threads
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "—".into()),
-                            )
-                            .size(12.0)
-                            .color(if threads.is_some() { c_text() } else { c_muted() }),
-                        );
-                        let disk_write_hot = act
-                            .and_then(|a| a.disk_write_bps)
-                            .map(|v| v >= disk_thr && disk_thr > 0)
-                            .unwrap_or(false);
-                        ui.label(
-                            RichText::new(fmt_disk_cell(*act))
-                                .size(11.0)
-                                .color(if disk_write_hot { c_red() } else { c_text() }),
-                        )
-                        .on_hover_text("磁盘读速率 / 写速率");
-                        let net_tx_hot = act
-                            .and_then(|a| a.net_tx_bps)
-                            .map(|v| v >= net_thr && net_thr > 0)
-                            .unwrap_or(false);
-                        ui.label(
-                            RichText::new(fmt_net_cell(*act))
-                                .size(11.0)
-                                .color(if net_tx_hot { c_yellow() } else { c_text() }),
-                        )
-                        .on_hover_text("网络接收速率 / 发送速率");
-                        let energy = act.and_then(|a| a.energy_watts);
-                        let gpu = act.and_then(|a| a.gpu_percent);
-                        let gpu_hot = gpu.map(|v| v >= gpu_thr).unwrap_or(false);
-                        let energy_txt = energy
-                            .map(|v| format!("{v:.1} W"))
-                            .unwrap_or_else(|| "—".into());
-                        let gpu_txt = gpu
-                            .map(|v| format!("{v:.0}%"))
-                            .unwrap_or_else(|| "—".into());
-                        ui.label(
-                            RichText::new(format!("{energy_txt} / {gpu_txt}"))
-                                .size(11.0)
-                                .color(if gpu_hot {
-                                    c_yellow()
-                                } else if energy.is_some() || gpu.is_some() {
-                                    c_text()
-                                } else {
-                                    c_muted()
-                                }),
-                        )
-                        .on_hover_text("能耗（瓦特）/ GPU 利用率");
-                        let risk_resp = match reason {
-                            Some(r) => {
-                                ui.label(RichText::new(r).size(11.0).strong().color(c_red()))
-                            }
-                            None => {
-                                ui.label(RichText::new("未命中").size(11.0).color(c_green()))
-                            }
-                        };
-                        row_rect = row_rect.union(risk_resp.rect);
+                        row_rect = row_rect.union(risk_cell.response.rect);
                         ui.end_row();
                         if is_selected {
                             // 选中行整行高亮：半透明强调底色 + 描边 + 左侧竖条，定位后一眼可见
@@ -2281,6 +2842,24 @@ impl RansomGuardApp {
                         }
                     }
                 });
+                if shown_count == 0 {
+                    ui.add_space(10.0);
+                    let empty = if d.procs.is_empty() {
+                        "暂无进程数据，等待下一次采集"
+                    } else if filter.is_empty() && !only_abnormal {
+                        "没有匹配的进程，试试更换关键词"
+                    } else {
+                        "当前筛选条件下没有进程，试试清除搜索或关闭「仅看异常」"
+                    };
+                    ui.label(RichText::new(empty).size(13.0).color(c_muted()));
+                }
+            });
+            self.proc_scroll_metrics = Some((
+                list_out.id,
+                list_out.content_size,
+                list_out.inner_rect,
+                list_out.state.offset.y,
+            ));
             if let Some(kind) = header_click {
                 if sort == kind {
                     self.proc_sort_desc = !sort_desc;
@@ -2304,17 +2883,436 @@ impl RansomGuardApp {
                     self.proc_selected = None;
                 }
             }
-            if shown_count == 0 {
-                ui.add_space(10.0);
-                let empty = if d.procs.is_empty() {
-                    "暂无进程数据，等待下一次采集"
-                } else if filter.is_empty() && !only_abnormal {
-                    "没有匹配的进程，试试更换关键词"
+        }
+    }
+
+    /// 进程行为页：选择 PID 后按需采集一次深度画像（血缘 / 网络 / 句柄 / 签名 / 启动项 / 告警 / ESF 时间线）
+    fn tab_behavior(&mut self, ui: &mut egui::Ui, d: &Data) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("进程行为").size(20.0).strong());
+            ui.label(
+                RichText::new(format!("可分析 {} 个进程", d.procs.len()))
+                    .size(12.0)
+                    .color(c_muted()),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "聚合进程快照 / 连接 / 告警 / ESF 事件，并按需调用 ps、lsof、codesign、xattr 采集启动信息、文件句柄与签名",
+            )
+            .size(11.5)
+            .color(c_muted()),
+        );
+        ui.add_space(10.0);
+
+        let mut request = false;
+        card(ui, "选择进程", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.label(RichText::new("PID").size(11.5).color(c_muted()));
+                let edit = text_input(ui, &mut self.behavior_pid_input, "输入 PID，例如 67172", 160.0);
+                let entered =
+                    edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let parsed = self.behavior_pid_input.trim().parse::<u32>().ok();
+                let can = parsed.is_some() && !d.behavior_running;
+                let label = if d.behavior_running {
+                    "采集中…"
                 } else {
-                    "当前筛选条件下没有进程，试试清除搜索或关闭「仅看异常」"
+                    "采集 / 刷新"
                 };
-                ui.label(RichText::new(empty).size(13.0).color(c_muted()));
+                if ui
+                    .add_enabled(
+                        can,
+                        egui::Button::new(
+                            RichText::new(label)
+                                .size(11.5)
+                                .strong()
+                                .color(if can { c_bg() } else { c_muted() }),
+                        )
+                        .fill(if can { c_accent() } else { c_card2() })
+                        .rounding(Rounding::same(7.0))
+                        .min_size(egui::vec2(0.0, 26.0)),
+                    )
+                    .on_hover_text("执行一次深度采集（阻塞在后台线程，不卡界面）")
+                    .clicked()
+                    || (entered && can)
+                {
+                    request = true;
+                }
+                if let Some(sel) = self.proc_selected {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("活动监视选中 · PID {sel}")).size(11.5),
+                            )
+                            .rounding(Rounding::same(7.0))
+                            .min_size(egui::vec2(0.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.behavior_pid_input = sel.to_string();
+                        request = true;
+                    }
+                }
+                let top_cpu = d
+                    .activities
+                    .iter()
+                    .filter_map(|a| a.cpu_percent.map(|c| (a.process_id, a.name.clone(), c)))
+                    .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some((pid, name, _)) = top_cpu {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("最高 CPU · {} ({pid})", truncate(&name, 16)))
+                                    .size(11.5),
+                            )
+                            .rounding(Rounding::same(7.0))
+                            .min_size(egui::vec2(0.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.behavior_pid_input = pid.to_string();
+                        request = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if d.behavior_running {
+                    "正在后台采集，完成后自动刷新本页"
+                } else {
+                    "系统进程与其它用户进程的句柄 / 调用栈通常需要 root 权限，采集结果会在页面中标注限制"
+                })
+                .size(11.0)
+                .color(c_muted()),
+            );
+        });
+
+        if request {
+            if let Some(pid) = self.behavior_pid_input.trim().parse::<u32>().ok() {
+                self.behavior_pid = Some(pid);
+                self.shared.lock().unwrap().behavior_running = true;
+                let shared = self.shared.clone();
+                std::thread::spawn(move || {
+                    let b = crate::core::behavior::collect(&shared, pid);
+                    let mut g = shared.lock().unwrap();
+                    g.behavior = Some(b);
+                    g.behavior_running = false;
+                });
+                self.show_toast(format!("已开始采集 PID {pid} 的行为画像"), false);
             }
+        }
+
+        ui.add_space(8.0);
+        let current = d.behavior.as_ref().filter(|b| Some(b.pid) == self.behavior_pid);
+        let Some(b) = current else {
+            card(ui, "尚未采集", |ui| {
+                ui.label(
+                    RichText::new(if d.behavior_running {
+                        "正在采集…"
+                    } else {
+                        "输入 PID 或从活动监视选中进程后点击「采集 / 刷新」，即可查看该进程的血缘、网络、句柄、签名与行为时间线"
+                    })
+                    .size(12.0)
+                    .color(c_muted()),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "行为时间线依赖 ESF 事件流：本机无 EndpointSecurity entitlement 时可通过 --esf-feed 接入外部采集端",
+                    )
+                    .size(11.0)
+                    .color(c_muted()),
+                );
+            });
+            return;
+        };
+
+        let draw_left = |ui: &mut egui::Ui| {
+            // 概览
+            let title = if b.name.is_empty() {
+                format!("进程概览 · PID {}", b.pid)
+            } else {
+                format!("进程概览 · {} (PID {})", b.name, b.pid)
+            };
+            card(ui, &title, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    match &b.risk_reason {
+                        Some(r) => chip(ui, &format!("风险：{}", truncate(r, 22)), c_red()),
+                        None => chip(ui, "未命中风险规则", c_green()),
+                    }
+                    if let Some(u) = &b.user {
+                        chip(ui, &format!("用户 {u}"), c_blue());
+                    }
+                    if let Some(t) = b.threads {
+                        chip(ui, &format!("线程 {t}"), c_muted());
+                    }
+                    if let Some(c) = b.cpu_percent {
+                        chip(ui, &format!("CPU {c:.1}%"), c_accent());
+                    }
+                    if let Some(m) = b.memory_bytes {
+                        chip(ui, &format!("内存 {}", fmt_mem(m)), c_green());
+                    }
+                });
+                ui.add_space(4.0);
+                kv_row(ui, "父进程", &format!("PID {}", b.ppid));
+                kv_row(
+                    ui,
+                    "运行时长",
+                    b.elapsed.as_deref().unwrap_or("—"),
+                );
+                kv_row(ui, "启动时间", b.started.as_deref().unwrap_or("—"));
+                kv_row(ui, "累计 CPU", b.cpu_time.as_deref().unwrap_or("—"));
+                kv_row(ui, "采集时刻", &b.collected_at);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("路径").size(11.5).color(c_muted()));
+                    let shown = b.path.as_deref().unwrap_or("—");
+                    if copyable_label(ui, shown, shown, 11.5, c_text(), true) {
+                        ui.output_mut(|o| o.copied_text = shown.to_string());
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("命令行").size(11.5).color(c_muted()));
+                    let shown = b.cmd.as_deref().unwrap_or("—");
+                    if copyable_label(ui, shown, shown, 11.5, c_text(), true) {
+                        ui.output_mut(|o| o.copied_text = shown.to_string());
+                    }
+                });
+            });
+
+            // 签名与来源
+            card(ui, "签名与来源", |ui| {
+                match &b.signature {
+                    Some(sig) => {
+                        kv_row(ui, "Identifier", &sig.identifier);
+                        kv_row(
+                            ui,
+                            "Signing ID",
+                            if sig.signing_id.is_empty() {
+                                "—"
+                            } else {
+                                &sig.signing_id
+                            },
+                        );
+                        kv_row(ui, "Team ID", sig.team_id.as_deref().unwrap_or("—"));
+                        kv_row(ui, "CDHash", sig.cd_hash.as_deref().unwrap_or("—"));
+                        let authorities = if sig.authorities.is_empty() {
+                            "—".to_string()
+                        } else {
+                            sig.authorities.join(" → ")
+                        };
+                        kv_row(ui, "证书链", &authorities);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            if sig.is_platform {
+                                chip(ui, "Apple 平台内置", c_green());
+                            }
+                            if sig.is_adhoc {
+                                chip(ui, "ad-hoc 签名", c_yellow());
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("未读到代码签名（未签名、路径不可读或非 macOS）")
+                                .size(11.5)
+                                .color(c_muted()),
+                        );
+                    }
+                }
+                kv_row(
+                    ui,
+                    "二进制 SHA-256",
+                    b.binary_sha256.as_deref().unwrap_or("—"),
+                );
+                match &b.quarantine {
+                    Some(q) => kv_row(ui, "隔离属性", q),
+                    None => kv_row(ui, "隔离属性", "无（不是从浏览器 / 下载器带来的文件）"),
+                }
+                if b.launch_items.is_empty() {
+                    kv_row(ui, "launchd 启动项", "未匹配到自启动项");
+                } else {
+                    for item in &b.launch_items {
+                        kv_row(ui, "launchd 启动项", item);
+                    }
+                }
+            });
+
+            // 进程血缘
+            card(ui, "进程血缘", |ui| {
+                let chain = if b.ancestors.is_empty() {
+                    "—".to_string()
+                } else {
+                    b.ancestors
+                        .iter()
+                        .rev()
+                        .map(|(pid, name)| format!("{name} ({pid})"))
+                        .collect::<Vec<_>>()
+                        .join("  →  ")
+                };
+                kv_row(ui, "祖先链", &chain);
+                if b.children.is_empty() {
+                    kv_row(ui, "子进程", "无");
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        ui.label(RichText::new("子进程").size(11.5).color(c_muted()));
+                        for (pid, name) in &b.children {
+                            chip(ui, &format!("{} ({pid})", truncate(name, 18)), c_blue());
+                        }
+                    });
+                }
+            });
+
+        };
+        let draw_right = |ui: &mut egui::Ui| {
+            // 网络行为
+            card(ui, "网络行为", |ui| {
+                if b.conns.is_empty() {
+                    ui.label(
+                        RichText::new("当前没有 Established 连接（快照来自 lsof 采集）")
+                            .size(11.5)
+                            .color(c_muted()),
+                    );
+                } else {
+                    for c in &b.conns {
+                        let blocked = d.blacklist.iter().any(|ip| ip == &c.remote_address);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}:{} → {}:{}",
+                                    c.local_address, c.local_port, c.remote_address, c.remote_port
+                                ))
+                                .size(11.5)
+                                .color(c_text()),
+                            );
+                            if blocked {
+                                chip(ui, "命中黑名单", c_red());
+                            }
+                        });
+                    }
+                }
+            });
+
+            // 文件与句柄
+            card(ui, "文件与句柄", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    chip(ui, &format!("文件 {}", b.files.len()), c_blue());
+                    chip(ui, &format!("加载库 {}", b.dylibs.len()), c_green());
+                    chip(ui, &format!("监听 {}", b.listeners.len()), c_yellow());
+                    chip(ui, &format!("特殊句柄 {}", b.specials.len()), c_muted());
+                });
+                ui.add_space(6.0);
+                if b.files.is_empty() && b.dylibs.is_empty() && b.listeners.is_empty() {
+                    ui.label(
+                        RichText::new("没有句柄数据：进程可能已退出，或需要 root 权限")
+                            .size(11.5)
+                            .color(c_muted()),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_source("behavior_handles")
+                        .max_height(170.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for l in &b.listeners {
+                                kv_row(ui, "监听", l);
+                            }
+                            for f in &b.files {
+                                kv_row(ui, &format!("fd {}", f.fd), &format!("{} · {}", f.kind, f.name));
+                            }
+                            for f in &b.specials {
+                                kv_row(ui, &format!("fd {}", f.fd), &format!("{} · {}", f.kind, f.name));
+                            }
+                            for dylib in &b.dylibs {
+                                kv_row(ui, "库", dylib);
+                            }
+                        });
+                }
+            });
+
+            // 威胁与告警
+            card(ui, "威胁与告警", |ui| {
+                if b.alerts.is_empty() {
+                    ui.label(
+                        RichText::new("该 PID 没有历史告警")
+                            .size(11.5)
+                            .color(c_muted()),
+                    );
+                } else {
+                    for a in b.alerts.iter().take(12) {
+                        let col = match a.severity {
+                            Severity::Critical => c_red(),
+                            Severity::High => c_yellow(),
+                            Severity::Medium => c_accent(),
+                            Severity::Info => c_muted(),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            ui.label(RichText::new(&a.time).size(11.0).color(c_muted()));
+                            chip(ui, a.severity.label(), col);
+                            ui.label(RichText::new(&a.title).size(11.5).color(c_text()));
+                        });
+                    }
+                }
+            });
+
+            // 行为时间线
+            card(ui, "行为时间线（ESF）", |ui| {
+                if b.events.is_empty() {
+                    ui.label(
+                        RichText::new("暂无事件：行为时间线来自 ESF 事件流，可通过 --esf-feed 接入已授权的采集端")
+                            .size(11.5)
+                            .color(c_muted()),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_source("behavior_timeline")
+                        .max_height(220.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for ev in b.events.iter().take(80) {
+                                let col = match ev.kind.as_str() {
+                                    "exec" => c_accent(),
+                                    "write" | "rename" | "unlink" => c_yellow(),
+                                    "mmap" | "mount" | "umount" => c_blue(),
+                                    _ => c_muted(),
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                                    ui.label(RichText::new(&ev.time).size(11.0).color(c_muted()));
+                                    chip(ui, &ev.kind, col);
+                                    ui.label(
+                                        RichText::new(truncate(&ev.detail, 110))
+                                            .size(11.0)
+                                            .color(c_text()),
+                                    );
+                                });
+                            }
+                        });
+                }
+            });
+
+        };
+        // 宽屏两列排布（左：概览 / 签名 / 血缘；右：网络 / 句柄 / 告警 / 时间线），窄屏回落单列
+        if ui.available_width() >= 960.0 {
+            ui.columns(2, |cols| {
+                draw_left(&mut cols[0]);
+                draw_right(&mut cols[1]);
+            });
+        } else {
+            draw_left(ui);
+            draw_right(ui);
+        }
+        if !b.notes.is_empty() {
+            card(ui, "采集说明", |ui| {
+                for note in &b.notes {
+                    ui.label(RichText::new(format!("· {note}")).size(11.0).color(c_muted()));
+                }
+            });
         }
     }
 
@@ -2336,104 +3334,33 @@ impl RansomGuardApp {
         });
         ui.add_space(8.0);
         let procs: HashMap<u32, &ProcInfo> = d.procs.iter().map(|p| (p.process_id, p)).collect();
-        let mut shown_count = 0usize;
+        let summary = build_net_summary(d, &procs);
         let mut copied_item: Option<String> = None;
-        {
-                egui::Grid::new("net_grid")
-                    .num_columns(5)
-                    .spacing(egui::vec2(12.0, 6.0))
-                    .show(ui, |ui| {
-                        for head in ["本地地址", "远程地址", "端口", "进程", "操作"] {
-                            ui.label(RichText::new(head).size(12.0).strong().color(c_muted()));
-                        }
-                        ui.end_row();
-                        let mut sorted: Vec<&ConnInfo> = d.conns.iter().collect();
-                        sorted.sort_by_key(|c| {
-                            if d.blacklist.iter().any(|b| b == &c.remote_address) {
-                                0
-                            } else {
-                                1
-                            }
-                        });
-                        let mut count = 0;
-                        for c in sorted {
-                            let blocked = d.blacklist.iter().any(|b| b == &c.remote_address);
-                            let col = if blocked { c_red() } else { c_text() };
-                            let pname = procs
-                                .get(&c.owning_process)
-                                .map(|p| p.name.clone())
-                                .unwrap_or_else(|| "?".into());
-                            let local_txt = format!(
-                                "{}:{}",
-                                c.local_address, c.local_port
-                            );
-                            if copyable_label(ui, &local_txt, &local_txt, 12.0, c_muted()) {
-                                copied_item = Some(local_txt);
-                            }
-                            let remote_txt = if blocked {
-                                format!("{} · 黑名单", c.remote_address)
-                            } else {
-                                c.remote_address.clone()
-                            };
-                            if copyable_label(
-                                ui,
-                                &c.remote_address,
-                                &remote_txt,
-                                12.0,
-                                col,
-                            ) {
-                                copied_item = Some(c.remote_address.clone());
-                            }
-                            ui.label(
-                                RichText::new(format!("{}", c.remote_port))
-                                    .size(12.0)
-                                    .color(col),
-                            );
-                            let proc_txt = format!("{} (PID {})", pname, c.owning_process);
-                            if copyable_label(
-                                ui,
-                                &proc_txt,
-                                &proc_txt,
-                                12.0,
-                                if blocked { c_red() } else { c_text() },
-                            ) {
-                                copied_item = Some(proc_txt);
-                            }
-                            if validate_ip(&c.remote_address).is_ok() {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("封禁出站").size(11.0).color(c_text()),
-                                        )
-                                        .fill(c_accent_dim())
-                                        .rounding(Rounding::same(6.0)),
-                                    )
-                                    .on_hover_text("阻断该 IP 的出站连接（需管理员 / root 权限）")
-                                    .clicked()
-                                {
-                                    *confirm = Some(ConfirmAction::Block {
-                                        ip: c.remote_address.clone(),
-                                    });
-                                }
-                            } else {
-                                ui.label(RichText::new("—").size(11.0).color(c_muted()));
-                            }
-                            ui.end_row();
-                            count += 1;
-                            shown_count += 1;
-                            if count >= 200 {
-                                break;
-                            }
-                        }
+        let avail = ui.available_width();
+        let wide = avail >= 760.0;
+        if wide {
+            let gap = 14.0;
+            let side_w = (avail * 0.36).clamp(270.0, 350.0);
+            let main_w = (avail - side_w - gap).max(360.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(main_w);
+                    card(ui, "连接明细", |ui| {
+                        network_conn_table(ui, d, &procs, confirm, &mut copied_item);
                     });
-                if shown_count == 0 {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("当前没有活跃网络连接")
-                            .size(13.0)
-                            .color(c_muted()),
-                    );
-                }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(side_w);
+                    network_insights(ui, d, &summary);
+                });
+            });
+        } else {
+            network_compact_insights(ui, &summary);
+            ui.add_space(10.0);
+            card(ui, "连接明细", |ui| {
+                network_conn_table(ui, d, &procs, confirm, &mut copied_item);
+            });
         }
         if let Some(t) = copied_item {
             self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
@@ -3219,15 +4146,18 @@ impl RansomGuardApp {
             });
         });
         if export_trace {
-            let (msg, err) = match export_canary_trace(&d.canaries) {
-                Ok(p) => (
-                    format!("已导出蜜罐溯源报告 → {}", p.display()),
-                    false,
-                ),
-                Err(e) => (format!("导出蜜罐溯源报告失败：{e}"), true),
-            };
-            self.shared.lock().unwrap().log(msg.clone());
-            self.show_toast(msg, err);
+            match export_canary_trace(&d.canaries) {
+                Ok(p) => {
+                    let msg = format!("已导出蜜罐溯源报告 → {}", p.display());
+                    self.shared.lock().unwrap().log(msg);
+                    self.show_toast_file("蜜罐溯源报告已导出", p.display().to_string());
+                }
+                Err(e) => {
+                    let msg = format!("导出蜜罐溯源报告失败：{e}");
+                    self.shared.lock().unwrap().log(msg.clone());
+                    self.show_toast(msg, true);
+                }
+            }
         }
         if redeploy {
             let dirs = self
@@ -3578,6 +4508,7 @@ impl RansomGuardApp {
                 page,
                 page_count,
                 &format!("共 {} 个诱饵 · 每页 {} 个", filtered.len(), CANARY_PAGE_SIZE),
+                "canary_top",
             ) {
                 page = p;
             }
@@ -3623,17 +4554,6 @@ impl RansomGuardApp {
                 }
             });
             ui.add_space(8.0);
-        }
-        if page_count > 1 {
-            if let Some(p) = list_pager(
-                ui,
-                page,
-                page_count,
-                &format!("共 {} 个诱饵 · 每页 {} 个", filtered.len(), CANARY_PAGE_SIZE),
-            ) {
-                self.canary_page = p;
-            }
-            ui.add_space(4.0);
         }
         if let Some(path) = copied {
             ui.output_mut(|o| o.copied_text = path.clone());
@@ -4692,7 +5612,7 @@ impl RansomGuardApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("数据库文件").size(11.5).color(c_muted()));
                 let path_text = sqlite_path.display().to_string();
-                if copyable_label(ui, &path_text, &path_text, 11.5, c_text()) {
+                if copyable_label(ui, &path_text, &path_text, 11.5, c_text(), false) {
                     store_toast = Some((format!("已复制数据库路径：{path_text}"), false));
                 }
             });
@@ -4800,7 +5720,7 @@ impl RansomGuardApp {
                         ui.painter().circle_filled(r.center(), 4.0, c_green());
                     }
                     if (k == "配置文件" || k == "审计日志")
-                        && copyable_label(ui, &v, &v, 12.0, c_text())
+                        && copyable_label(ui, &v, &v, 12.0, c_text(), false)
                     {
                         copied_item = Some(v.clone());
                     } else if k != "配置文件" && k != "审计日志" {
@@ -5701,6 +6621,15 @@ impl RansomGuardApp {
     ) -> (egui::Id, egui::Vec2, egui::Rect, f32) {
         ctx.request_repaint_after(Duration::from_millis(UI_REPAINT_MS));
 
+        // 合并后台线程加载完成的进程图标
+        let icon_queue = self.proc_icon_loaded.clone();
+        if let Ok(mut q) = icon_queue.lock() {
+            for (path, handle) in q.drain(..) {
+                self.proc_icons.insert(path.clone(), handle);
+                self.proc_icon_pending.remove(&path);
+            }
+        }
+
         let d = self.snapshot();
         let settings_now = self.shared.lock().unwrap().settings.clone();
         if self.big_screen {
@@ -5815,6 +6744,14 @@ impl RansomGuardApp {
                     "活动监视",
                     format!("{}", d.procs.len()),
                     "查看进程 CPU / 内存 / 磁盘 / 网络 / 能耗 / GPU 与异常占用",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
+                    Tab::Behavior,
+                    "进程行为",
+                    String::new(),
+                    "单进程深度画像：血缘、网络、文件句柄、签名、启动项、告警与行为时间线",
                 );
                 nav_item(
                     ui,
@@ -5980,11 +6917,37 @@ impl RansomGuardApp {
                 });
             });
 
-        // 主内容：整页统一滚动，避免各页内容被窗口高度截断
+        // 活动监视页：底部趋势图用独立面板固定在窗口下沿，列表只占剩余高度，
+        // 由 egui 分配高度，避免手算预留导致趋势卡被窗口下沿裁切
+        if self.tab == Tab::Process {
+            egui::TopBottomPanel::bottom("proc_trend_panel")
+                .frame(
+                    egui::Frame::none().fill(c_bg()).inner_margin(egui::Margin {
+                        left: 14.0,
+                        right: 14.0,
+                        top: 6.0,
+                        bottom: 14.0,
+                    }),
+                )
+                .show(ctx, |ui| {
+                    self.proc_chart_h = proc_trend_card(ui, &self.proc_hist, &d);
+                });
+        }
+
+        // 主内容：普通页面整页统一滚动；活动监视页顶部与底部趋势图固定，仅进程列表独立滚动
         let mut scroll_metrics = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(c_bg()))
             .show(ctx, |ui| {
+                if self.tab == Tab::Process {
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::symmetric(14.0, 14.0))
+                        .show(ui, |ui| {
+                            self.tab_process(ui, &d);
+                        });
+                    scroll_metrics = self.proc_scroll_metrics.take();
+                    return;
+                }
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_source("main_scroll")
                     .auto_shrink([false, false]);
@@ -6007,6 +6970,7 @@ impl RansomGuardApp {
                                     Tab::Canaries => self.tab_canaries(ui, &d),
                                     Tab::Intel => self.tab_intel(ui, &d),
                                     Tab::Process => self.tab_process(ui, &d),
+                                    Tab::Behavior => self.tab_behavior(ui, &d),
                                     Tab::Network => self.tab_network(ui, &d),
                                     Tab::Response => self.tab_response(ui, &d),
                                     Tab::Settings => self.tab_settings(ui),
@@ -6436,39 +7400,80 @@ impl RansomGuardApp {
         // 应用手动操作
         self.apply_actions(actions);
 
-        // 轻提示：操作结果 4 秒后自动消失
+        // 通知：普通操作结果 4 秒后自动消失；带导出文件的通知常驻，点「前往查看」定位文件、点 × 关闭
         if self
             .toast
             .as_ref()
-            .is_some_and(|t| t.created.elapsed() > Duration::from_secs(4))
+            .is_some_and(|t| t.path.is_none() && t.created.elapsed() > Duration::from_secs(4))
         {
             self.toast = None;
         }
+        let mut toast_close = false;
+        let mut toast_reveal: Option<String> = None;
         if let Some(t) = &self.toast {
             let col = if t.error { c_red() } else { c_green() };
             egui::Area::new(egui::Id::new("toast"))
                 .anchor(Align2::RIGHT_BOTTOM, [-18.0, -18.0])
                 .order(egui::Order::Foreground)
-                .interactable(false)
+                .interactable(t.path.is_some())
                 .show(ctx, |ui| {
                     egui::Frame::none()
                         .fill(c_card2())
                         .stroke(Stroke::new(1.0_f32, with_alpha(col, 170)))
                         .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
                         .show(ui, |ui| {
+                            ui.set_max_width(330.0);
                             ui.horizontal(|ui| {
-                                ui.add_space(10.0);
                                 let (r, _) = ui.allocate_exact_size(
                                     egui::vec2(8.0, 8.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().circle_filled(r.center(), 4.0, col);
-                                ui.label(RichText::new(&t.text).size(12.5).color(c_text()));
-                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(&t.text)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(c_text()),
+                                );
+                                if t.path.is_some() {
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if toast_close_btn(ui) {
+                                                toast_close = true;
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    ui.add_space(10.0);
+                                }
                             });
+                            if let Some(p) = &t.path {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(truncate_left(p, 52))
+                                        .size(11.0)
+                                        .color(c_muted()),
+                                )
+                                .on_hover_text(p.as_str());
+                                ui.add_space(9.0);
+                                if toast_action_btn(ui, "前往查看") {
+                                    toast_reveal = Some(p.clone());
+                                }
+                            }
                         });
                 });
             ctx.request_repaint_after(Duration::from_millis(UI_REPAINT_MS));
+        }
+        if toast_close {
+            self.toast = None;
+        }
+        if let Some(p) = toast_reveal {
+            match platform::reveal_path(&p) {
+                Ok(m) => self.show_toast(m, false),
+                Err(e) => self.show_toast(format!("打开位置失败：{e}"), true),
+            }
         }
 
         // 把设置草稿同步到共享状态
@@ -6494,9 +7499,9 @@ pub fn run(shared: Arc<Mutex<Shared>>) -> Result<(), eframe::Error> {
     let shot_mode = std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_some();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(if shot_mode {
-            [1440.0, 900.0]
+            [1680.0, 1000.0]
         } else {
-            [1120.0, 700.0]
+            [1280.0, 800.0]
         })
         .with_min_inner_size([800.0, 500.0])
         .with_maximized(!shot_mode && cfg!(target_os = "windows"))
@@ -6597,8 +7602,662 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+#[derive(Default)]
+struct NetSummary {
+    total: usize,
+    external: usize,
+    internal: usize,
+    blacklist_hits: usize,
+    risk_conns: usize,
+    external_procs: usize,
+    ports: Vec<(u32, usize)>,
+    procs: Vec<(String, u32, usize)>,
+    endpoints: Vec<(String, usize)>,
+    risky: Vec<(String, u32, String, bool)>,
+}
+
+fn is_unspecified_addr(ip: &str) -> bool {
+    matches!(ip, "" | "*" | "0.0.0.0" | "::")
+}
+
+fn is_internal_ip(ip: &str) -> bool {
+    let ip = ip.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Some(rest) = ip.strip_prefix("::ffff:") {
+        return is_internal_ip(rest);
+    }
+    if is_unspecified_addr(ip)
+        || ip == "::1"
+        || ip == "localhost"
+        || ip.starts_with("127.")
+        || ip.starts_with("10.")
+        || ip.starts_with("192.168.")
+        || ip.starts_with("169.254.")
+        || ip.starts_with("fe80:")
+        || ip.starts_with("fc")
+        || ip.starts_with("fd")
+    {
+        return true;
+    }
+    if let Some(rest) = ip.strip_prefix("172.") {
+        if let Some(second) = rest.split('.').next().and_then(|s| s.parse::<u8>().ok()) {
+            if (16..=31).contains(&second) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn port_service_label(port: u32) -> &'static str {
+    match port {
+        443 => "HTTPS",
+        80 => "HTTP",
+        8080 | 8443 => "Web",
+        53 => "DNS",
+        22 => "SSH",
+        445 => "SMB",
+        139 => "NetBIOS",
+        3389 => "RDP",
+        3306 => "MySQL",
+        5432 => "PG",
+        6379 => "Redis",
+        27017 => "Mongo",
+        25 | 465 | 587 => "SMTP",
+        110 | 995 => "POP3",
+        143 | 993 => "IMAP",
+        123 => "NTP",
+        1883 => "MQTT",
+        _ => "TCP",
+    }
+}
+
+fn build_net_summary(d: &Data, procs: &HashMap<u32, &ProcInfo>) -> NetSummary {
+    let total = d.conns.len();
+    let mut external = 0usize;
+    let mut blacklist_hits = 0usize;
+    let mut risk_conns = 0usize;
+    let mut ext_pids: HashSet<u32> = HashSet::new();
+    let mut port_counts: HashMap<u32, usize> = HashMap::new();
+    let mut proc_counts: HashMap<u32, usize> = HashMap::new();
+    let mut endpoint_counts: HashMap<String, usize> = HashMap::new();
+    let mut risky: Vec<(String, u32, String, bool)> = Vec::new();
+
+    for c in &d.conns {
+        let blocked = d.blacklist.iter().any(|b| b == &c.remote_address);
+        let risk_pid = d.danger.contains_key(&c.owning_process);
+        let ext = !is_internal_ip(&c.remote_address);
+        if ext {
+            external += 1;
+            ext_pids.insert(c.owning_process);
+        }
+        if blocked {
+            blacklist_hits += 1;
+        }
+        if blocked || risk_pid {
+            risk_conns += 1;
+            let pname = procs
+                .get(&c.owning_process)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "未知进程".into());
+            risky.push((
+                c.remote_address.clone(),
+                c.remote_port,
+                format!("{} (PID {})", pname, c.owning_process),
+                blocked,
+            ));
+        }
+        if c.remote_port > 0 {
+            *port_counts.entry(c.remote_port).or_insert(0) += 1;
+        }
+        *proc_counts.entry(c.owning_process).or_insert(0) += 1;
+        if !is_unspecified_addr(&c.remote_address) {
+            *endpoint_counts
+                .entry(c.remote_address.clone())
+                .or_insert(0) += 1;
+        }
+    }
+
+    let mut ports: Vec<(u32, usize)> = port_counts.into_iter().collect();
+    ports.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    ports.truncate(5);
+
+    let mut proc_list: Vec<(String, u32, usize)> = proc_counts
+        .into_iter()
+        .map(|(pid, count)| {
+            let name = procs
+                .get(&pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "未知进程".into());
+            (name, pid, count)
+        })
+        .collect();
+    proc_list.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
+    proc_list.truncate(5);
+
+    let mut endpoints: Vec<(String, usize)> = endpoint_counts.into_iter().collect();
+    endpoints.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    endpoints.truncate(5);
+
+    risky.sort_by(|a, b| b.3.cmp(&a.3));
+    risky.truncate(5);
+
+    NetSummary {
+        total,
+        external,
+        internal: total.saturating_sub(external),
+        blacklist_hits,
+        risk_conns,
+        external_procs: ext_pids.len(),
+        ports,
+        procs: proc_list,
+        endpoints,
+        risky,
+    }
+}
+
+fn network_conn_table(
+    ui: &mut egui::Ui,
+    d: &Data,
+    procs: &HashMap<u32, &ProcInfo>,
+    confirm: &mut Option<ConfirmAction>,
+    copied_item: &mut Option<String>,
+) {
+    let mut shown_count = 0usize;
+    egui::Grid::new("net_grid")
+        .num_columns(5)
+        .spacing(egui::vec2(12.0, 6.0))
+        .show(ui, |ui| {
+            for head in ["本地地址", "远程地址", "端口", "进程", "操作"] {
+                ui.label(RichText::new(head).size(12.0).strong().color(c_muted()));
+            }
+            ui.end_row();
+            let mut sorted: Vec<&ConnInfo> = d.conns.iter().collect();
+            sorted.sort_by_key(|c| {
+                if d.blacklist.iter().any(|b| b == &c.remote_address) {
+                    0
+                } else {
+                    1
+                }
+            });
+            let mut count = 0;
+            for c in sorted {
+                let blocked = d.blacklist.iter().any(|b| b == &c.remote_address);
+                let col = if blocked { c_red() } else { c_text() };
+                let pname = procs
+                    .get(&c.owning_process)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "?".into());
+                let local_txt = format!("{}:{}", c.local_address, c.local_port);
+                if copyable_label(ui, &local_txt, &local_txt, 12.0, c_muted(), false) {
+                    *copied_item = Some(local_txt);
+                }
+                let remote_txt = if blocked {
+                    format!("{} · 黑名单", c.remote_address)
+                } else {
+                    c.remote_address.clone()
+                };
+                if copyable_label(ui, &c.remote_address, &remote_txt, 12.0, col, false) {
+                    *copied_item = Some(c.remote_address.clone());
+                }
+                ui.label(
+                    RichText::new(format!("{}", c.remote_port))
+                        .size(12.0)
+                        .color(col),
+                );
+                let proc_txt = format!("{} (PID {})", pname, c.owning_process);
+                if copyable_label(
+                    ui,
+                    &proc_txt,
+                    &proc_txt,
+                    12.0,
+                    if blocked { c_red() } else { c_text() },
+                    false,
+                ) {
+                    *copied_item = Some(proc_txt);
+                }
+                if validate_ip(&c.remote_address).is_ok() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("封禁出站").size(11.0).color(c_text()),
+                            )
+                            .fill(c_accent_dim())
+                            .rounding(Rounding::same(6.0)),
+                        )
+                        .on_hover_text("阻断该 IP 的出站连接（需管理员 / root 权限）")
+                        .clicked()
+                    {
+                        *confirm = Some(ConfirmAction::Block {
+                            ip: c.remote_address.clone(),
+                        });
+                    }
+                } else {
+                    ui.label(RichText::new("—").size(11.0).color(c_muted()));
+                }
+                ui.end_row();
+                count += 1;
+                shown_count += 1;
+                if count >= 200 {
+                    break;
+                }
+            }
+        });
+    if shown_count == 0 {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("当前没有活跃网络连接")
+                .size(13.0)
+                .color(c_muted()),
+        );
+    }
+}
+
+fn network_metric_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: String,
+    color: Color32,
+    sub: String,
+) {
+    egui::Frame::none()
+        .fill(c_card2())
+        .rounding(Rounding::same(9.0))
+        .stroke(Stroke::new(1.0_f32, with_alpha(c_border(), 180)))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width((width - 20.0).max(40.0));
+            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.label(RichText::new(label).size(10.5).color(c_muted()));
+                ui.label(RichText::new(value).size(19.0).strong().color(color));
+                ui.label(RichText::new(sub).size(9.5).color(c_muted()));
+            });
+        });
+}
+
+fn network_chip(ui: &mut egui::Ui, label: &str, value: String, color: Color32) {
+    egui::Frame::none()
+        .fill(c_card2())
+        .rounding(Rounding::same(9.0))
+        .stroke(Stroke::new(1.0_f32, with_alpha(c_border(), 180)))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(104.0);
+            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.label(RichText::new(label).size(10.5).color(c_muted()));
+                ui.label(RichText::new(value).size(18.0).strong().color(color));
+            });
+        });
+}
+
+fn network_bar_row(ui: &mut egui::Ui, label: &str, value: String, frac: f32, color: Color32) {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::hover());
+    resp.on_hover_text(label);
+    let p = ui.painter();
+    p.text(
+        rect.left_top(),
+        Align2::LEFT_TOP,
+        truncate(label, 22),
+        FontId::proportional(11.5),
+        c_text(),
+    );
+    p.text(
+        rect.right_top(),
+        Align2::RIGHT_TOP,
+        value,
+        FontId::proportional(11.5),
+        color,
+    );
+    let track = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.bottom() - 5.0),
+        egui::vec2(rect.width(), 4.0),
+    );
+    p.rect_filled(track, Rounding::same(2.0), with_alpha(c_border(), 90));
+    let fill_w = (rect.width() * frac.clamp(0.0, 1.0)).max(2.0);
+    p.rect_filled(
+        egui::Rect::from_min_size(track.min, egui::vec2(fill_w, track.height())),
+        Rounding::same(2.0),
+        color,
+    );
+}
+
+fn network_insights(ui: &mut egui::Ui, d: &Data, s: &NetSummary) {
+    card(ui, "外联态势", |ui| {
+        let w = ui.available_width();
+        let gap = 8.0;
+        let tile_w = ((w - gap) / 2.0).max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            network_metric_tile(
+                ui,
+                tile_w,
+                "活跃连接",
+                format!("{}", s.total),
+                c_accent(),
+                "当前 TCP 连接".into(),
+            );
+            network_metric_tile(
+                ui,
+                tile_w,
+                "外部连接",
+                format!("{}", s.external),
+                if s.external > 0 { c_yellow() } else { c_green() },
+                if s.external > 0 {
+                    format!("涉及 {} 个进程", s.external_procs)
+                } else {
+                    "仅本机/内网".into()
+                },
+            );
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            network_metric_tile(
+                ui,
+                tile_w,
+                "黑名单命中",
+                format!("{}", s.blacklist_hits),
+                if s.blacklist_hits > 0 { c_red() } else { c_green() },
+                if s.blacklist_hits > 0 {
+                    "C2 情报命中".into()
+                } else {
+                    "未命中 C2".into()
+                },
+            );
+            network_metric_tile(
+                ui,
+                tile_w,
+                "风险进程连接",
+                format!("{}", s.risk_conns),
+                if s.risk_conns > 0 { c_red() } else { c_green() },
+                if s.risk_conns > 0 {
+                    "关联高危 PID".into()
+                } else {
+                    "进程状态正常".into()
+                },
+            );
+        });
+        ui.add_space(10.0);
+        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(w, 8.0), egui::Sense::hover());
+        let p = ui.painter();
+        if s.total > 0 {
+            p.rect_filled(bar_rect, Rounding::same(4.0), with_alpha(c_blue(), 180));
+            if s.external > 0 {
+                let frac = (s.external as f32 / s.total as f32).clamp(0.0, 1.0);
+                let ext_col = if s.blacklist_hits > 0 { c_red() } else { c_yellow() };
+                p.rect_filled(
+                    egui::Rect::from_min_size(
+                        bar_rect.min,
+                        egui::vec2((bar_rect.width() * frac).max(2.0), bar_rect.height()),
+                    ),
+                    Rounding::same(4.0),
+                    ext_col,
+                );
+            }
+        } else {
+            p.rect_filled(bar_rect, Rounding::same(4.0), with_alpha(c_border(), 100));
+        }
+        ui.add_space(5.0);
+        let ext_col = if s.blacklist_hits > 0 { c_red() } else { c_yellow() };
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, c_blue());
+            ui.label(RichText::new(format!("内网/本机 {}", s.internal)).size(10.5).color(c_muted()));
+            ui.add_space(6.0);
+            let (dot2, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot2.center(), 3.0, ext_col);
+            ui.label(RichText::new(format!("外部 {}", s.external)).size(10.5).color(c_muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let pct = if s.total > 0 {
+                    s.external as f32 * 100.0 / s.total as f32
+                } else {
+                    0.0
+                };
+                ui.label(
+                    RichText::new(format!("外联 {:.0}%", pct))
+                        .size(10.5)
+                        .strong()
+                        .color(ext_col),
+                );
+            });
+        });
+        ui.add_space(8.0);
+        let (advice, advice_col) = if s.blacklist_hits > 0 {
+            (
+                format!(
+                    "命中 {} 条 C2 黑名单连接，建议立即封禁并排查对应进程",
+                    s.blacklist_hits
+                ),
+                c_red(),
+            )
+        } else if s.risk_conns > 0 {
+            (
+                format!(
+                    "{} 条连接来自高危进程，建议核对外联行为",
+                    s.risk_conns
+                ),
+                c_yellow(),
+            )
+        } else if s.external > 0 {
+            (
+                format!(
+                    "存在 {} 条外部连接（涉及 {} 个进程），持续观察异常外联",
+                    s.external, s.external_procs
+                ),
+                c_yellow(),
+            )
+        } else {
+            ("当前连接均在本机或内网，未命中黑名单".to_string(), c_green())
+        };
+        egui::Frame::none()
+            .fill(with_alpha(advice_col, 18))
+            .rounding(Rounding::same(8.0))
+            .stroke(Stroke::new(1.0_f32, with_alpha(advice_col, 80)))
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.0, advice_col);
+                    ui.label(RichText::new(advice).size(11.0).color(c_text()));
+                });
+            });
+    });
+    ui.add_space(10.0);
+
+    card(ui, "端口分布 Top 5", |ui| {
+        if s.ports.is_empty() {
+            ui.label(RichText::new("暂无端口数据").size(12.0).color(c_muted()));
+        } else {
+            let max = s.ports[0].1.max(1) as f32;
+            for (port, count) in &s.ports {
+                let label = format!("{} · {}", port, port_service_label(*port));
+                network_bar_row(
+                    ui,
+                    &label,
+                    format!("{} 条", count),
+                    *count as f32 / max,
+                    c_accent(),
+                );
+            }
+        }
+    });
+    ui.add_space(10.0);
+
+    card(ui, "外联进程 Top 5", |ui| {
+        if s.procs.is_empty() {
+            ui.label(RichText::new("暂无进程连接").size(12.0).color(c_muted()));
+        } else {
+            let max = s.procs[0].2.max(1) as f32;
+            for (name, pid, count) in &s.procs {
+                let label = format!("{} · PID {}", name, pid);
+                network_bar_row(
+                    ui,
+                    &label,
+                    format!("{} 条", count),
+                    *count as f32 / max,
+                    c_blue(),
+                );
+            }
+        }
+    });
+    ui.add_space(10.0);
+
+    if !s.risky.is_empty() {
+        card(ui, "风险连接", |ui| {
+            for (ip, port, proc_name, blocked) in &s.risky {
+                let col = if *blocked { c_red() } else { c_yellow() };
+                ui.horizontal_wrapped(|ui| {
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.0, col);
+                    ui.label(
+                        RichText::new(format!("{}:{}", truncate(ip, 20), port))
+                            .size(11.5)
+                            .color(col),
+                    );
+                    ui.label(
+                        RichText::new(if *blocked { "黑名单" } else { "风险进程" })
+                            .size(9.5)
+                            .strong()
+                            .color(col),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!("进程 {}", truncate(proc_name, 22)))
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+                ui.add_space(5.0);
+            }
+        });
+        ui.add_space(10.0);
+    }
+
+    card(ui, "活跃端点 Top 5", |ui| {
+        if s.endpoints.is_empty() {
+            ui.label(RichText::new("暂无活跃端点").size(12.0).color(c_muted()));
+        } else {
+            let max = s.endpoints[0].1.max(1) as f32;
+            for (ip, count) in &s.endpoints {
+                network_bar_row(
+                    ui,
+                    ip,
+                    format!("{} 条", count),
+                    *count as f32 / max,
+                    c_blue(),
+                );
+            }
+        }
+    });
+
+    let net_alerts: Vec<&Alert> = d
+        .alerts
+        .iter()
+        .filter(|a| {
+            a.ip.is_some()
+                || a.category.contains("网络")
+                || a.title.contains("网络")
+                || a.title.contains("外联")
+                || a.title.contains("C2")
+                || a.title.contains("连接")
+                || a.title.contains("端口")
+        })
+        .take(5)
+        .collect();
+    if !net_alerts.is_empty() {
+        ui.add_space(10.0);
+        card(ui, "网络相关告警", |ui| {
+            for a in net_alerts {
+                let col = severity_color(a.severity);
+                ui.horizontal_wrapped(|ui| {
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.0, col);
+                    ui.label(
+                        RichText::new(truncate(&a.title, 20))
+                            .size(11.0)
+                            .color(c_text()),
+                    );
+                    ui.label(RichText::new(a.severity.label()).size(9.5).color(col));
+                });
+                ui.label(
+                    RichText::new(format!("{} · {}", a.time, truncate(&a.category, 12)))
+                        .size(10.0)
+                        .color(c_muted()),
+                );
+                ui.add_space(5.0);
+            }
+        });
+    }
+}
+
+fn network_compact_insights(ui: &mut egui::Ui, s: &NetSummary) {
+    card(ui, "外联态势", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            network_chip(ui, "活跃连接", format!("{}", s.total), c_accent());
+            network_chip(
+                ui,
+                "外部连接",
+                format!("{}", s.external),
+                if s.external > 0 { c_yellow() } else { c_green() },
+            );
+            network_chip(
+                ui,
+                "黑名单命中",
+                format!("{}", s.blacklist_hits),
+                if s.blacklist_hits > 0 { c_red() } else { c_green() },
+            );
+            network_chip(
+                ui,
+                "风险进程连接",
+                format!("{}", s.risk_conns),
+                if s.risk_conns > 0 { c_red() } else { c_green() },
+            );
+        });
+    });
+}
+
 fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// 通知右上角的关闭按钮（手绘叉号，避免字体缺字显示成方框）
+fn toast_close_btn(ui: &mut egui::Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, Rounding::same(5.0), c_card_hover());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let color = if hovered { c_text() } else { c_muted() };
+    let cross = rect.shrink(6.5);
+    let stroke = Stroke::new(1.4_f32, color);
+    let p = ui.painter();
+    p.line_segment([cross.left_top(), cross.right_bottom()], stroke);
+    p.line_segment([cross.right_top(), cross.left_bottom()], stroke);
+    resp.on_hover_text("关闭通知").clicked()
+}
+
+/// 通知里的主操作按钮（如「前往查看」）
+fn toast_action_btn(ui: &mut egui::Ui, label: &str) -> bool {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(11.5)
+                .strong()
+                .color(c_accent()),
+        )
+        .fill(with_alpha(c_accent(), 26))
+        .stroke(Stroke::new(1.0_f32, with_alpha(c_accent(), 130)))
+        .rounding(Rounding::same(6.0))
+        .min_size(egui::vec2(0.0, 24.0)),
+    )
+    .on_hover_text("在文件管理器中显示该报告")
+    .clicked()
 }
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -6818,7 +8477,8 @@ fn draw_flow_chain(ui: &mut egui::Ui, ctx: &egui::Context, chain: &FlowChain) {
     for (i, node) in chain.nodes.iter().enumerate() {
         let r = node_rect(i);
         let col = severity_color(node.severity);
-        p.rect_filled(r, Rounding::same(9.0), Color32::from_rgb(15, 23, 42));
+        // 卡片底色跟随主题：浅色主题下硬编码深蓝会让深色标题几乎看不清
+        p.rect_filled(r, Rounding::same(9.0), c_card());
         p.rect_stroke(
             r,
             Rounding::same(9.0),
@@ -7467,10 +9127,12 @@ fn copyable_label(
     display_text: &str,
     size: f32,
     color: Color32,
+    wrap: bool,
 ) -> bool {
     let resp = ui
         .add(
             egui::Label::new(RichText::new(display_text).size(size).color(color))
+                .wrap(wrap)
                 .sense(egui::Sense::click()),
         )
         .on_hover_text("双击复制");
@@ -7756,6 +9418,95 @@ fn fmt_mem(n: u64) -> String {
     }
 }
 
+/// 进程是否命中高风险指标阈值（用于「仅看异常」筛选与概览统计）
+#[allow(clippy::too_many_arguments)]
+fn proc_metrics_abnormal(
+    act: Option<&ProcActivity>,
+    cpu_thr: f32,
+    mem_thr: u64,
+    disk_thr: u64,
+    net_thr: u64,
+    gpu_thr: f32,
+) -> bool {
+    let Some(a) = act else {
+        return false;
+    };
+    a.cpu_percent.map(|v| v >= cpu_thr).unwrap_or(false)
+        || a.memory_bytes
+            .map(|v| mem_thr > 0 && v >= mem_thr)
+            .unwrap_or(false)
+        || a.disk_write_bps
+            .map(|v| disk_thr > 0 && v >= disk_thr)
+            .unwrap_or(false)
+        || a.net_tx_bps
+            .map(|v| net_thr > 0 && v >= net_thr)
+            .unwrap_or(false)
+        || a.gpu_percent.map(|v| v >= gpu_thr).unwrap_or(false)
+}
+
+/// 活动指标合计（底部汇总条与趋势图共用）
+#[derive(Default, Clone, Copy)]
+struct ProcTotals {
+    cpu_percent: f32,
+    mem_bytes: u64,
+    energy_watts: f32,
+    disk_read_bps: u64,
+    disk_write_bps: u64,
+    net_rx_bps: u64,
+    net_tx_bps: u64,
+    net_rx_pps: u64,
+    net_tx_pps: u64,
+    disk_read_bytes: u64,
+    disk_write_bytes: u64,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    threads: u64,
+    sampled: usize,
+}
+
+impl ProcTotals {
+    fn add(&mut self, a: &ProcActivity) {
+        if a.has_metrics() {
+            self.sampled += 1;
+        }
+        self.cpu_percent += a.cpu_percent.unwrap_or(0.0);
+        self.mem_bytes = self.mem_bytes.saturating_add(a.memory_bytes.unwrap_or(0));
+        self.energy_watts += a.energy_watts.unwrap_or(0.0);
+        self.disk_read_bps = self
+            .disk_read_bps
+            .saturating_add(a.disk_read_bps.unwrap_or(0));
+        self.disk_write_bps = self
+            .disk_write_bps
+            .saturating_add(a.disk_write_bps.unwrap_or(0));
+        self.net_rx_bps = self.net_rx_bps.saturating_add(a.net_rx_bps.unwrap_or(0));
+        self.net_tx_bps = self.net_tx_bps.saturating_add(a.net_tx_bps.unwrap_or(0));
+        self.net_rx_pps = self.net_rx_pps.saturating_add(a.net_rx_pps.unwrap_or(0));
+        self.net_tx_pps = self.net_tx_pps.saturating_add(a.net_tx_pps.unwrap_or(0));
+        self.disk_read_bytes = self
+            .disk_read_bytes
+            .saturating_add(a.disk_read_bytes.unwrap_or(0));
+        self.disk_write_bytes = self
+            .disk_write_bytes
+            .saturating_add(a.disk_write_bytes.unwrap_or(0));
+        self.net_rx_bytes = self
+            .net_rx_bytes
+            .saturating_add(a.net_rx_bytes.unwrap_or(0));
+        self.net_tx_bytes = self
+            .net_tx_bytes
+            .saturating_add(a.net_tx_bytes.unwrap_or(0));
+        self.threads = self.threads.saturating_add(a.threads.unwrap_or(0) as u64);
+    }
+
+    fn from_activities(acts: &[ProcActivity]) -> Self {
+        let mut t = Self::default();
+        for a in acts {
+            t.add(a);
+        }
+        t
+    }
+}
+
+
 fn fmt_bps_opt(v: Option<u64>) -> String {
     match v {
         Some(v) => format!("{}/s", fmt_size(v)),
@@ -7783,32 +9534,6 @@ fn fmt_net_cell(act: Option<&ProcActivity>) -> String {
         ),
         None => "— / —".into(),
     }
-}
-
-/// 进程是否命中高风险指标阈值（用于「仅看异常」筛选与概览统计）
-#[allow(clippy::too_many_arguments)]
-fn proc_metrics_abnormal(
-    act: Option<&ProcActivity>,
-    cpu_thr: f32,
-    mem_thr: u64,
-    disk_thr: u64,
-    net_thr: u64,
-    gpu_thr: f32,
-) -> bool {
-    let Some(a) = act else {
-        return false;
-    };
-    a.cpu_percent.map(|v| v >= cpu_thr).unwrap_or(false)
-        || a.memory_bytes
-            .map(|v| mem_thr > 0 && v >= mem_thr)
-            .unwrap_or(false)
-        || a.disk_write_bps
-            .map(|v| disk_thr > 0 && v >= disk_thr)
-            .unwrap_or(false)
-        || a.net_tx_bps
-            .map(|v| net_thr > 0 && v >= net_thr)
-            .unwrap_or(false)
-        || a.gpu_percent.map(|v| v >= gpu_thr).unwrap_or(false)
 }
 
 /// 活动监视表排序键（名称单独按字符串比较）
@@ -7852,55 +9577,466 @@ fn proc_sort_value(sort: ProcSort, p: &ProcInfo, act: Option<&ProcActivity>) -> 
     }
 }
 
+/// 累计 CPU 时间（毫秒）格式化为 `时:分:秒` / `分:秒`
+fn fmt_cpu_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 趋势火花线：支持单序列或多序列叠加，自动归一化到当前窗口最大值
+fn sparkline(ui: &mut egui::Ui, series: &[(&[f32], Color32)], height: f32) {
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, Rounding::same(8.0), with_alpha(c_card2(), 160));
+    p.rect_stroke(
+        rect,
+        Rounding::same(8.0),
+        Stroke::new(1.0_f32, with_alpha(c_border(), 180)),
+    );
+    for frac in [0.25_f32, 0.5, 0.75] {
+        let y = rect.top() + rect.height() * frac;
+        p.line_segment(
+            [
+                egui::pos2(rect.left() + 6.0, y),
+                egui::pos2(rect.right() - 6.0, y),
+            ],
+            Stroke::new(1.0_f32, with_alpha(c_border(), 90)),
+        );
+    }
+    let max = series
+        .iter()
+        .flat_map(|(d, _)| d.iter().copied())
+        .fold(0.0_f32, f32::max);
+    let max = if max <= 0.0 { 1.0 } else { max };
+    let inner = rect.shrink2(egui::vec2(6.0, 8.0));
+    for (data, color) in series {
+        if data.is_empty() {
+            continue;
+        }
+        let n = data.len();
+        let step = if n > 1 {
+            inner.width() / (n - 1) as f32
+        } else {
+            0.0
+        };
+        let pts: Vec<egui::Pos2> = data
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let x = inner.left() + step * i as f32;
+                let ratio = (v / max).clamp(0.0, 1.0);
+                let y = inner.bottom() - ratio * inner.height();
+                egui::pos2(x, y)
+            })
+            .collect();
+        if pts.len() >= 2 {
+            p.add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(4.0_f32, with_alpha(*color, 34)),
+            ));
+            p.add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(1.7_f32, *color),
+            ));
+        }
+        if let Some(last) = pts.last() {
+            p.circle_filled(*last, 2.6, *color);
+        }
+    }
+}
+
+/// 单个趋势图块：标题 + 可选图例 + 火花线 + 摘要行
+fn chart_block(
+    ui: &mut egui::Ui,
+    title: &str,
+    series: &[(&[f32], Color32)],
+    legend: &[(&str, Color32)],
+    lines: &[String],
+) {
+    let w = ui.available_width();
+    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(11.5).strong().color(c_text()));
+            if !legend.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (name, col) in legend.iter().rev() {
+                        ui.label(RichText::new(*name).size(10.0).color(c_muted()));
+                        let (r, _) = ui.allocate_exact_size(
+                            egui::vec2(10.0, 5.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(r, Rounding::same(2.0), *col);
+                    }
+                });
+            }
+        });
+        ui.add_space(1.0);
+        sparkline(ui, series, 34.0);
+        for line in lines {
+            ui.label(RichText::new(line).size(10.0).color(c_muted()));
+        }
+    });
+}
+
+/// 活动监视底部趋势图卡片：CPU / 内存 / 磁盘 / 网络实时火花线
+fn proc_trend_card(ui: &mut egui::Ui, hist: &ProcHistory, d: &Data) -> f32 {
+    let totals = ProcTotals::from_activities(&d.activities);
+    let mut top_cpu: Option<(&str, f32)> = None;
+    let mut top_mem: Option<(&str, u64)> = None;
+    let mut top_disk: Option<(&str, u64)> = None;
+    for a in &d.activities {
+        let n = if a.name.is_empty() {
+            "?"
+        } else {
+            a.name.as_str()
+        };
+        if let Some(c) = a.cpu_percent {
+            if top_cpu.map(|(_, v)| c > v).unwrap_or(true) {
+                top_cpu = Some((n, c));
+            }
+        }
+        if let Some(m) = a.memory_bytes {
+            if top_mem.map(|(_, v)| m > v).unwrap_or(true) {
+                top_mem = Some((n, m));
+            }
+        }
+        if let Some(w) = a.disk_write_bps {
+            if top_disk.map(|(_, v)| w > v).unwrap_or(true) {
+                top_disk = Some((n, w));
+            }
+        }
+    }
+    let trend_frame = egui::Frame::none()
+        .fill(c_card())
+        .rounding(Rounding::same(12.0))
+        .stroke(Stroke::new(1.0_f32, c_border()))
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(3.0, 13.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, Rounding::same(1.5), c_accent());
+            ui.label(
+                RichText::new("活动趋势 · 近 2 分钟")
+                    .size(13.0)
+                    .strong()
+                    .color(c_text()),
+            );
+        });
+        let cpu_lines = vec![
+            format!("进程合计 {:.1}%", totals.cpu_percent),
+            top_cpu
+                .map(|(n, v)| format!("最高 {} {:.1}%", truncate(n, 18), v))
+                .unwrap_or_else(|| "最高 —".into()),
+        ];
+        let mem_lines = vec![
+            format!("进程合计 {}", fmt_mem(totals.mem_bytes)),
+            top_mem
+                .map(|(n, v)| format!("最高 {} {}", truncate(n, 18), fmt_mem(v)))
+                .unwrap_or_else(|| "最高 —".into()),
+        ];
+        let disk_lines = vec![
+            format!(
+                "读 {}/s · 写 {}/s",
+                fmt_size(totals.disk_read_bps),
+                fmt_size(totals.disk_write_bps)
+            ),
+            top_disk
+                .map(|(n, v)| format!("写入最高 {} {}/s", truncate(n, 18), fmt_size(v)))
+                .unwrap_or_else(|| "写入最高 —".into()),
+        ];
+        let net_lines = vec![
+            format!(
+                "收 {}/s · 发 {}/s",
+                fmt_size(totals.net_rx_bps),
+                fmt_size(totals.net_tx_bps)
+            ),
+            format!(
+                "收包 {}/s · 发包 {}/s",
+                fmt_count(totals.net_rx_pps),
+                fmt_count(totals.net_tx_pps)
+            ),
+        ];
+        let per_row = if ui.available_width() >= 720.0 { 4 } else { 2 };
+        let blocks: Vec<(&str, Vec<(&[f32], Color32)>, Vec<(&str, Color32)>, Vec<String>)> = vec![
+            (
+                "CPU 负载",
+                vec![(hist.cpu.as_slice(), c_accent())],
+                vec![],
+                cpu_lines,
+            ),
+            (
+                "内存占用",
+                vec![(hist.mem.as_slice(), c_green())],
+                vec![],
+                mem_lines,
+            ),
+            (
+                "磁盘读写",
+                vec![
+                    (hist.disk_read.as_slice(), c_blue()),
+                    (hist.disk_write.as_slice(), c_red()),
+                ],
+                vec![("读", c_blue()), ("写", c_red())],
+                disk_lines,
+            ),
+            (
+                "网络收发",
+                vec![
+                    (hist.net_rx.as_slice(), c_blue()),
+                    (hist.net_tx.as_slice(), c_yellow()),
+                ],
+                vec![("收", c_blue()), ("发", c_yellow())],
+                net_lines,
+            ),
+        ];
+        let total_chunks = blocks.len().div_ceil(per_row);
+        for (ci, chunk) in blocks.chunks(per_row).enumerate() {
+            ui.columns(per_row, |cols| {
+                for (i, (title, series, legend, lines)) in chunk.iter().enumerate() {
+                    chart_block(&mut cols[i], title, series, legend, lines);
+                }
+            });
+            if ci + 1 < total_chunks {
+                ui.add_space(6.0);
+            }
+        }
+        let empty_trend = hist.cpu.is_empty()
+            && hist.mem.is_empty()
+            && hist.disk_read.is_empty()
+            && hist.net_rx.is_empty();
+        if empty_trend {
+            ui.label(
+                RichText::new("等待下一轮采样后开始绘制趋势…")
+                    .size(10.5)
+                    .color(c_muted()),
+            );
+        }
+        });
+    trend_frame.response.rect.height()
+}
+
 /// 蜜罐列表分页大小（避免 1000+ 诱饵一次性渲染卡顿）
 const CANARY_PAGE_SIZE: usize = 120;
 
 /// IOC 浏览分页大小（避免 8 万+ IOC 一次性渲染卡顿）
 const INTEL_PAGE_SIZE: usize = 60;
 
-/// 通用分页条：返回新的页码（用户点击翻页时）
-fn list_pager(ui: &mut egui::Ui, page: usize, page_count: usize, summary: &str) -> Option<usize> {
-    let mut next = page;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            RichText::new(format!("{summary} · 第 {}/{} 页", page + 1, page_count))
-                .size(11.5)
-                .color(c_muted()),
-        );
-        if page_count > 1 {
-            if ui
-                .add_enabled(page > 0, egui::Button::new(RichText::new("首页").size(11.5)))
-                .clicked()
-            {
-                next = 0;
-            }
-            if ui
-                .add_enabled(page > 0, egui::Button::new(RichText::new("上一页").size(11.5)))
-                .clicked()
-            {
-                next = page - 1;
-            }
-            if ui
-                .add_enabled(
-                    page + 1 < page_count,
-                    egui::Button::new(RichText::new("下一页").size(11.5)),
-                )
-                .clicked()
-            {
-                next = page + 1;
-            }
-            if ui
-                .add_enabled(
-                    page + 1 < page_count,
-                    egui::Button::new(RichText::new("末页").size(11.5)),
-                )
-                .clicked()
-            {
-                next = page_count - 1;
+/// 页码按钮：方形自绘，当前页实心高亮，悬停淡描边，禁用态整体降透明
+fn pager_btn(ui: &mut egui::Ui, label: &str, enabled: bool, active: bool, w: f32) -> bool {
+    let h = 24.0f32;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), sense);
+    let hovered = enabled && resp.hovered();
+    let (fill, border, fg) = if active {
+        (Some(c_accent()), c_accent(), c_bg())
+    } else if !enabled {
+        (
+            None,
+            with_alpha(c_border(), 70),
+            with_alpha(c_muted(), 85),
+        )
+    } else if hovered {
+        (Some(c_card_hover()), with_alpha(c_accent(), 150), c_text())
+    } else {
+        (None, c_border(), c_text())
+    };
+    let p = ui.painter_at(rect);
+    if let Some(f) = fill {
+        p.rect_filled(rect, Rounding::same(6.0), f);
+    }
+    p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border));
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(if active { 11.5 } else { 11.0 }),
+        fg,
+    );
+    if hovered {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    enabled && resp.clicked()
+}
+
+/// 页码按钮宽度：按位数自适应，避免 4 位数被压扁
+fn pager_page_w(p: usize) -> f32 {
+    let digits = (p + 1).to_string().len() as f32;
+    (digits * 6.6 + 15.0).max(28.0)
+}
+
+/// 生成页码按钮序列：首尾常驻，当前页附近展开，其余用省略号折叠
+fn pager_page_items(page: usize, page_count: usize) -> Vec<Option<usize>> {
+    if page_count <= 7 {
+        return (0..page_count).map(Some).collect();
+    }
+    let mut range_start = page.saturating_sub(1);
+    let mut range_end = (page + 1).min(page_count - 1);
+    if page <= 2 {
+        range_start = 0;
+        range_end = 3.min(page_count - 1);
+    }
+    if page + 2 >= page_count {
+        range_start = page_count.saturating_sub(4);
+        range_end = page_count - 1;
+    }
+    let mut pages = vec![0, page_count - 1];
+    for p in range_start..=range_end {
+        pages.push(p);
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    let mut items = Vec::new();
+    let mut prev: Option<usize> = None;
+    for p in pages {
+        if let Some(last) = prev {
+            if p > last + 1 {
+                items.push(None);
             }
         }
+        items.push(Some(p));
+        prev = Some(p);
+    }
+    items
+}
+
+/// 通用分页条：左侧统计摘要，右侧「翻页 + 页码 + 跳页」，单行右对齐
+fn list_pager(
+    ui: &mut egui::Ui,
+    page: usize,
+    page_count: usize,
+    summary: &str,
+    id_source: &str,
+) -> Option<usize> {
+    let mut next = page;
+    let jump_id = ui.id().with(("pager_jump", id_source));
+    let mut jump_text = ui
+        .memory(|m| m.data.get_temp::<String>(jump_id))
+        .unwrap_or_default();
+    let mut do_jump = false;
+
+    // 顶部细分割线，与上方列表内容区隔开
+    let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(sep, 0.0, with_alpha(c_border(), 140));
+    ui.add_space(9.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(
+            RichText::new(summary)
+                .size(11.0)
+                .color(c_muted()),
+        );
+        if page_count <= 1 {
+            return;
+        }
+
+        let items = pager_page_items(page, page_count);
+        let gap = 4.0f32;
+        let arrow_w = 26.0f32;
+        let dot_w = 14.0f32;
+        let jump_w = 44.0f32;
+        let mut ctrl_w = arrow_w * 2.0 + jump_w + gap;
+        for it in &items {
+            ctrl_w += match it {
+                Some(p) => pager_page_w(*p),
+                None => dot_w,
+            } + gap;
+        }
+        // 可用宽度不足时收起页码，只保留上一页 / 下一页 / 跳页
+        let avail = ui.available_width();
+        let compact = avail < ctrl_w + 24.0;
+        if compact {
+            ctrl_w = arrow_w * 2.0 + jump_w + gap;
+        }
+        // 控件整体靠右，与卡片右侧内边距对齐
+        ui.add_space((avail - ctrl_w).max(6.0));
+
+        if pager_btn(ui, "‹", page > 0, false, arrow_w) {
+            next = page.saturating_sub(1);
+        }
+        ui.add_space(gap);
+        if !compact {
+            for it in &items {
+                match it {
+                    Some(p) => {
+                        if pager_btn(ui, &(p + 1).to_string(), true, *p == page, pager_page_w(*p))
+                            && *p != page
+                        {
+                            next = *p;
+                        }
+                        ui.add_space(gap);
+                    }
+                    None => {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(dot_w, 24.0),
+                            Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.label(RichText::new("…").size(11.0).color(with_alpha(c_muted(), 170)));
+                            },
+                        );
+                        ui.add_space(gap);
+                    }
+                }
+            }
+        }
+        if pager_btn(ui, "›", page + 1 < page_count, false, arrow_w) {
+            next = page + 1;
+        }
+        ui.add_space(gap);
+
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut jump_text)
+                .desired_width(jump_w)
+                .hint_text("跳页")
+                .font(FontId::proportional(11.0))
+                .margin(egui::vec2(6.0, 3.0)),
+        );
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            do_jump = true;
+        }
+        edit.on_hover_text(format!("输入 1-{page_count} 后回车跳转"));
     });
+    ui.add_space(2.0);
+
+    if do_jump {
+        if let Ok(n) = jump_text.trim().parse::<usize>() {
+            let target = n.clamp(1, page_count) - 1;
+            if target != page {
+                next = target;
+            }
+        }
+        jump_text.clear();
+    }
+    ui.memory_mut(|m| m.data.insert_temp(jump_id, jump_text));
     if next != page {
         Some(next)
     } else {
@@ -8190,8 +10326,18 @@ fn stat_card(
         .inner_margin(egui::Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             let w = ui.available_width();
+            // 上下内边距 12*2；内容块（标签 22 + 数值 33 + 说明 14）垂直居中
+            let inner_h = if min_height > 0.0 {
+                (min_height - 24.0).max(0.0)
+            } else {
+                0.0
+            };
             ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
                 ui.set_width(w);
+                if inner_h > 0.0 {
+                    // 必须在标题行之前设置，否则会把标题行高度重复算进去导致卡片比左侧风险卡高
+                    ui.set_min_height(inner_h);
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(label).size(11.5).strong().color(c_muted()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -8203,14 +10349,14 @@ fn stat_card(
                     });
                 });
                 ui.add_space(3.0);
-                if min_height > 0.0 {
-                    // 上下内边距 12*2；内容块（标签 22 + 数值 33 + 说明 14）垂直居中
-                    let inner_h = (min_height - 24.0).max(0.0);
-                    ui.set_min_height(inner_h);
+                if inner_h > 0.0 {
                     ui.add_space(((inner_h - 72.0).max(0.0)) * 0.5);
                 }
                 ui.label(RichText::new(value).size(27.0).strong().color(color));
-                ui.label(RichText::new(sub).size(11.0).color(c_muted()));
+                ui.add(
+                    egui::Label::new(RichText::new(sub).size(11.0).color(c_muted()))
+                        .truncate(true),
+                );
             });
         });
     let click = resp.response.interact(egui::Sense::click());
@@ -8478,6 +10624,15 @@ fn draw_nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
                 p.line_segment([c + egui::vec2(-0.5, y), c + egui::vec2(6.0, y)], s);
             }
         }
+        Tab::Behavior => {
+            // 进程行为：中心节点 + 三个外延节点（血缘 / 网络 / 文件）
+            p.circle_stroke(c, 2.2, s);
+            for (dx, dy) in [(-5.6f32, -4.4f32), (5.6, -4.4), (0.0, 5.8)] {
+                let n = c + egui::vec2(dx, dy);
+                p.line_segment([c, n], s);
+                p.circle_stroke(n, 1.7, s);
+            }
+        }
         Tab::Network => {
             p.circle_stroke(c, 6.0, s);
             p.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], s);
@@ -8498,6 +10653,198 @@ fn draw_nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
             }
         }
     }
+}
+
+/// 从可执行文件路径推导出所属 `.app` 包路径
+fn app_bundle_path(exe: &str) -> Option<std::path::PathBuf> {
+    let idx = exe.find(".app/")?;
+    Some(std::path::PathBuf::from(&exe[..idx + 4]))
+}
+
+/// 画出进程图标：有纹理时贴图，否则用首字母色块占位
+fn draw_proc_icon(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    match tex {
+        Some(t) => {
+            ui.painter().image(
+                t.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            let seed = name.bytes().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+            let palette = [c_blue(), c_green(), c_yellow(), c_accent(), c_red()];
+            let col = palette[(seed as usize) % palette.len()];
+            ui.painter()
+                .rect_filled(rect, Rounding::same(4.0), with_alpha(col, 52));
+            let letter = name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".into());
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::proportional(9.5),
+                col,
+            );
+        }
+    }
+}
+
+/// 读取 .app 的 Info.plist 找出图标文件，回退到 Resources 下任意 .icns
+#[cfg(target_os = "macos")]
+fn bundle_icon_path(app: &std::path::Path) -> Option<std::path::PathBuf> {
+    let resources = app.join("Contents/Resources");
+    if let Ok(text) = std::fs::read_to_string(app.join("Contents/Info.plist")) {
+        if let Some(name) = plist_string_value(&text, "CFBundleIconFile") {
+            let mut path = resources.join(&name);
+            if path.extension().is_none() {
+                path.set_extension("icns");
+            }
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    std::fs::read_dir(resources)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().map(|e| e == "icns").unwrap_or(false))
+}
+
+/// 从 plist 文本中取出指定 key 的 string 值
+#[cfg(target_os = "macos")]
+fn plist_string_value(text: &str, key: &str) -> Option<String> {
+    let marker = format!("<key>{key}</key>");
+    let start = text.find(&marker)? + marker.len();
+    let rest = &text[start..];
+    let s = rest.find("<string>")? + "<string>".len();
+    let e = rest[s..].find("</string>")?;
+    let value = rest[s..s + e].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// 把 .icns 转成 32px PNG（`sips` 为系统自带工具，只在该进程首次出现时调用一次）
+#[cfg(target_os = "macos")]
+fn icns_to_png(icns: &std::path::Path) -> Option<Vec<u8>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let out = std::env::temp_dir().join(format!(
+        "rg-icon-{}-{}.png",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let status = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "png", "-Z", "32"])
+        .arg(icns)
+        .arg("--out")
+        .arg(&out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&out);
+        return None;
+    }
+    let bytes = std::fs::read(&out).ok();
+    let _ = std::fs::remove_file(&out);
+    bytes
+}
+
+/// PNG 字节解码为 egui 纹理图像（仅支持 RGB / RGBA）
+#[cfg(target_os = "macos")]
+fn png_to_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    let mut pixels = Vec::with_capacity((info.width * info.height) as usize);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for c in data.chunks_exact(4) {
+                pixels.push(Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
+            }
+        }
+        png::ColorType::Rgb => {
+            for c in data.chunks_exact(3) {
+                pixels.push(Color32::from_rgb(c[0], c[1], c[2]));
+            }
+        }
+        _ => return None,
+    }
+    Some(egui::ColorImage {
+        size: [info.width as usize, info.height as usize],
+        pixels,
+    })
+}
+
+/// 加载并注册一个 .app 图标纹理（在后台线程调用）
+#[cfg(target_os = "macos")]
+fn load_app_icon(ctx: &egui::Context, app: &std::path::Path) -> Option<egui::TextureHandle> {
+    let icns = bundle_icon_path(app)?;
+    let png = icns_to_png(&icns)?;
+    let image = png_to_color_image(&png)?;
+    Some(ctx.load_texture(
+        format!("proc-icon:{}", app.display()),
+        image,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_app_icon(_ctx: &egui::Context, _app: &std::path::Path) -> Option<egui::TextureHandle> {
+    None
+}
+
+/// 活动监视维度标签（对齐 macOS 活动监视器的分段控件）
+fn proc_view_tab(ui: &mut egui::Ui, active: bool, label: &str) -> bool {
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(
+            label.to_string(),
+            egui::FontId::proportional(12.0),
+            c_text(),
+        )
+        .size()
+        .x
+    });
+    let w = (text_w + 24.0).max(46.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, Rounding::same(7.0), c_accent());
+    } else {
+        p.rect_stroke(
+            rect,
+            Rounding::same(7.0),
+            Stroke::new(1.0_f32, with_alpha(c_border(), 130)),
+        );
+        if hovered {
+            p.rect_filled(rect, Rounding::same(7.0), c_card_hover());
+        }
+    }
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        if active { c_bg() } else { c_muted() },
+    );
+    resp.clicked()
 }
 
 fn nav_item(
@@ -8576,6 +10923,12 @@ fn nav_item(
 }
 
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    // 浅色主题下小字号彩色文字对比度偏低，混入深色提高可读性（背景与描边仍用原色）
+    let text_col = if theme::current_kind().is_light() {
+        mix(color, Color32::from_rgb(20, 26, 36), 0.22)
+    } else {
+        color
+    };
     egui::Frame::none()
         .fill(with_alpha(color, 24))
         .rounding(Rounding::same(11.0))
@@ -8586,9 +10939,21 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (r, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
                 ui.painter().circle_filled(r.center(), 3.0, color);
-                ui.label(RichText::new(text).size(10.8).strong().color(color));
+                ui.label(RichText::new(text).size(10.8).strong().color(text_col));
             });
         });
+}
+
+/// 进程行为页的「键：值」行，值支持自动换行，避免长路径 / 哈希撑破卡片
+fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+        ui.label(RichText::new(key).size(11.5).color(c_muted()));
+        ui.add(
+            egui::Label::new(RichText::new(value).size(11.5).color(c_text()))
+                .wrap(true),
+        );
+    });
 }
 
 fn draw_gauge(ui: &mut egui::Ui, risk: u8) {
@@ -8666,32 +11031,62 @@ fn alert_row(
     confirm: &mut Option<ConfirmAction>,
 ) {
     let sev_col = severity_color(a.severity);
+    // 未处理的严重告警在深色主题里用暖深底；浅色主题改用极淡的同色底，避免深底 + 深色标题看不清
+    let light = theme::current_kind().is_light();
     let fill = if a.acknowledged {
         c_card()
     } else if a.severity == Severity::Critical {
-        Color32::from_rgb(38, 22, 29)
+        if light {
+            with_alpha(c_red(), 20)
+        } else {
+            Color32::from_rgb(38, 22, 29)
+        }
     } else if a.severity == Severity::High {
-        Color32::from_rgb(36, 30, 22)
+        if light {
+            with_alpha(c_yellow(), 24)
+        } else {
+            Color32::from_rgb(36, 30, 22)
+        }
     } else {
         c_card2()
     };
-    egui::Frame::none()
+    let frame = egui::Frame::none()
         .fill(fill)
         .rounding(Rounding::same(10.0))
         .stroke(Stroke::new(1.0_f32, c_border()))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - 8.0).max(120.0));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        chip(ui, a.severity.label(), sev_col);
-                        ui.label(
-                            RichText::new(format!("{}  {}", a.time, a.category))
-                                .size(11.0)
-                                .color(c_muted()),
-                        );
+            // 用内边距替代手写宽度计算，避免内容比卡片宽导致右侧溢出被裁切
+            let w = ui.available_width();
+            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.set_width(w);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}  {}", a.time, a.category))
+                            .size(11.0)
+                            .color(c_muted()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if a.acknowledged {
+                            ui.label(RichText::new("已处理").size(11.0).color(c_muted()));
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(&a.title)
+                        .size(14.5)
+                        .strong()
+                        .color(if a.acknowledged { c_muted() } else { c_text() }),
+                );
+                if !a.detail.is_empty() {
+                    ui.label(RichText::new(&a.detail).size(11.5).color(c_muted()));
+                }
+                // ATT&CK 标签与自动处置单独成行并自动换行，避免和标题挤在同一行时被压成竖排
+                if !a.attack.is_empty() || !a.auto_action.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         for tag in &a.attack {
                             chip(ui, tag.as_str(), c_accent());
                         }
@@ -8702,111 +11097,123 @@ fn alert_row(
                                     .color(c_green()),
                             );
                         }
-                        if a.acknowledged {
-                            ui.label(RichText::new("已处理").size(11.0).color(c_muted()));
-                        }
                     });
-                    ui.label(
-                        RichText::new(&a.title)
-                            .size(14.5)
-                            .strong()
-                            .color(if a.acknowledged { c_muted() } else { c_text() }),
-                    );
-                    if !a.detail.is_empty() {
-                        ui.label(RichText::new(&a.detail).size(11.5).color(c_muted()));
+                }
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if a.acknowledged {
+                                    "恢复待处理"
+                                } else {
+                                    "标记已处理"
+                                })
+                                .size(11.5),
+                            )
+                            .rounding(Rounding::same(6.0)),
+                        )
+                        .on_hover_text(if a.acknowledged {
+                            "重新标记为待处理"
+                        } else {
+                            "确认已核查，不再计入高危待处理"
+                        })
+                        .clicked()
+                    {
+                        actions.push(if a.acknowledged {
+                            UiAction::Unack(a.id)
+                        } else {
+                            UiAction::Ack(a.id)
+                        });
                     }
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
+                    if let Some(pid) = a.pid {
                         if ui
                             .add(
-                                egui::Button::new(
-                                    RichText::new(if a.acknowledged {
-                                        "恢复待处理"
-                                    } else {
-                                        "标记已处理"
-                                    })
-                                    .size(11.5),
-                                )
-                                .rounding(Rounding::same(6.0)),
+                                egui::Button::new(RichText::new("定位进程").size(11.5))
+                                    .fill(c_card2())
+                                    .stroke(Stroke::new(1.0_f32, c_border()))
+                                    .rounding(Rounding::same(6.0)),
                             )
-                            .on_hover_text(if a.acknowledged {
-                                "重新标记为待处理"
-                            } else {
-                                "确认已核查，不再计入高危待处理"
-                            })
+                            .on_hover_text(format!("切换到活动监视并定位 PID {pid}"))
                             .clicked()
                         {
-                            actions.push(if a.acknowledged {
-                                UiAction::Unack(a.id)
-                            } else {
-                                UiAction::Ack(a.id)
+                            actions.push(UiAction::FocusPid(pid));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("结束进程").size(11.5))
+                                    .fill(c_accent_dim())
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .on_hover_text(format!("结束 PID {pid}（需二次确认）"))
+                            .clicked()
+                        {
+                            *confirm = Some(ConfirmAction::Kill {
+                                pid,
+                                name: truncate(&a.title, 28),
                             });
                         }
-                        if let Some(pid) = a.pid {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("定位进程").size(11.5))
-                                        .fill(c_card2())
-                                        .stroke(Stroke::new(1.0_f32, c_border()))
-                                        .rounding(Rounding::same(6.0)),
-                                )
-                                .on_hover_text(format!("切换到活动监视并定位 PID {pid}"))
-                                .clicked()
-                            {
-                                actions.push(UiAction::FocusPid(pid));
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("结束进程").size(11.5))
-                                        .fill(c_accent_dim())
-                                        .rounding(Rounding::same(6.0)),
-                                )
-                                .on_hover_text(format!("结束 PID {pid}（需二次确认）"))
-                                .clicked()
-                            {
-                                *confirm = Some(ConfirmAction::Kill {
-                                    pid,
-                                    name: truncate(&a.title, 28),
-                                });
-                            }
-                        }
-                        if let Some(ref ip) = a.ip {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("封禁出站 IP").size(11.5))
-                                        .fill(c_accent_dim())
-                                        .rounding(Rounding::same(6.0)),
-                                )
-                                .on_hover_text(format!("封禁 {ip} 的出站连接（需二次确认）"))
-                                .clicked()
-                            {
-                                *confirm = Some(ConfirmAction::Block { ip: ip.clone() });
-                            }
-                        }
-                        if let Some(path) =
-                            crate::model::flow::extract_path_from_detail(&a.detail)
+                    }
+                    if let Some(ref ip) = a.ip {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("封禁出站 IP").size(11.5))
+                                    .fill(c_accent_dim())
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .on_hover_text(format!("封禁 {ip} 的出站连接（需二次确认）"))
+                            .clicked()
                         {
-                            let low = path.to_ascii_lowercase();
-                            if low.starts_with("/users/shared") || a.title.contains("共享目录") {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("取消共享").size(11.5))
-                                            .fill(c_accent_dim())
-                                            .rounding(Rounding::same(6.0)),
-                                    )
-                                    .on_hover_text("移除与该路径关联的网络共享（需二次确认）")
-                                    .clicked()
-                                {
-                                    *confirm = Some(ConfirmAction::Unshare { path });
-                                }
+                            *confirm = Some(ConfirmAction::Block { ip: ip.clone() });
+                        }
+                    }
+                    if let Some(path) = crate::model::flow::extract_path_from_detail(&a.detail) {
+                        let low = path.to_ascii_lowercase();
+                        if low.starts_with("/users/shared") || a.title.contains("共享目录") {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("取消共享").size(11.5))
+                                        .fill(c_accent_dim())
+                                        .rounding(Rounding::same(6.0)),
+                                )
+                                .on_hover_text("移除与该路径关联的网络共享（需二次确认）")
+                                .clicked()
+                            {
+                                *confirm = Some(ConfirmAction::Unshare { path });
                             }
                         }
-                    });
-                    ui.add_space(6.0);
+                    }
                 });
-                ui.add_space(4.0);
             });
         });
+    // 严重级别角标：贴附卡片左上角，替代左侧与 ATT&CK 标签对称的胶囊，右侧留给时间 / 来源与标签
+    let rect = frame.response.rect;
+    let label = a.severity.label();
+    let badge_w = 16.0 + label.chars().count() as f32 * 11.5;
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 12.0, rect.top() - 9.0),
+        egui::vec2(badge_w, 18.0),
+    );
+    let painter = ui.painter_at(rect.expand(12.0));
+    painter.rect_filled(badge, Rounding::same(9.0), sev_col);
+    painter.rect_stroke(
+        badge,
+        Rounding::same(9.0),
+        Stroke::new(1.0_f32, with_alpha(c_bg(), 150)),
+    );
+    let txt_col = if a.severity == Severity::Medium {
+        Color32::from_rgb(38, 30, 10)
+    } else {
+        Color32::WHITE
+    };
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.0),
+        txt_col,
+    );
     ui.add_space(5.0);
 }
 
@@ -8850,6 +11257,7 @@ mod layout_tests {
                     net_tx_bps: Some(256 * i as u64),
                     energy_watts: Some(0.3),
                     gpu_percent: Some(0.0),
+                    ..Default::default()
                 });
                 g.conns.push(crate::model::ConnInfo {
                     local_address: "127.0.0.1".to_string(),
@@ -8920,8 +11328,15 @@ mod layout_tests {
             proc_filter: String::new(),
             proc_sort: ProcSort::Cpu,
             proc_sort_desc: true,
+            proc_view: ProcView::Overview,
+            proc_icons: HashMap::new(),
+            proc_icon_pending: HashSet::new(),
+            proc_icon_loaded: Arc::new(Mutex::new(Vec::new())),
             proc_only_abnormal: false,
             proc_selected: None,
+            proc_hist: ProcHistory::default(),
+            proc_scroll_metrics: None,
+            proc_chart_h: 0.0,
             proc_scroll_to: None,
             expanded_chain: None,
             alert_filter: None,
@@ -8948,8 +11363,29 @@ mod layout_tests {
             intel_type_filter: "全部".to_string(),
             intel_show_subs: false,
             intel_page: 0,
+            behavior_pid_input: String::new(),
+            behavior_pid: None,
             doc_shots: None,
         }
+    }
+
+    #[test]
+    fn behavior_tab_renders_without_detail() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut app = test_app();
+        app.tab = Tab::Behavior;
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let _ = app.draw_with_scroll_metrics(ctx);
+            });
+        }
+        assert!(app.tab == Tab::Behavior, "进程行为页签应保持选中");
     }
 
     #[test]
@@ -8989,6 +11425,39 @@ mod layout_tests {
     }
 
     #[test]
+    fn overview_top_cards_have_equal_height() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+        let raw = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut app = test_app();
+        app.tab = Tab::Overview;
+        let mut cards: Vec<(f32, f32, f32)> = Vec::new();
+        for _ in 0..2 {
+            cards.clear();
+            let out = ctx.run(raw(), |ctx| {
+                let _ = app.draw_with_scroll_metrics(ctx);
+            });
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                    if r.fill == c_card() && r.rect.width() > 150.0 && r.rect.width() < 400.0 {
+                        cards.push((r.rect.min.y, r.rect.width(), r.rect.height()));
+                    }
+                }
+            }
+        }
+        assert_eq!(cards.len(), 4, "应找到顶部四张卡片: {cards:?}");
+        let h0 = cards[0].2;
+        assert!(
+            cards.iter().all(|(_, _, h)| (h - h0).abs() <= 0.6),
+            "总览顶部卡片高度不一致: {cards:?}"
+        );
+    }
+
+    #[test]
     fn overview_bottom_cards_have_equal_height() {
         let ctx = egui::Context::default();
         install_style(&ctx);
@@ -9013,15 +11482,21 @@ mod layout_tests {
                 }
             }
         }
-        let bottom_y = cards
+        // 按 y 分组，取最靠下且包含两张卡片的行（忽略单张全宽卡片）
+        let mut rows: Vec<(f32, Vec<f32>)> = Vec::new();
+        for (y, h) in &cards {
+            if let Some(row) = rows.iter_mut().find(|(ry, _)| (ry - *y).abs() <= 1.0) {
+                row.1.push(*h);
+            } else {
+                rows.push((*y, vec![*h]));
+            }
+        }
+        let bottom: Vec<f32> = rows
             .iter()
-            .map(|(y, _)| *y)
-            .fold(f32::MIN, |a, b| a.max(b));
-        let bottom: Vec<f32> = cards
-            .iter()
-            .filter(|(y, _)| (y - bottom_y).abs() <= 1.0)
-            .map(|(_, h)| *h)
-            .collect();
+            .filter(|(_, hs)| hs.len() == 2)
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .map(|(_, hs)| hs.clone())
+            .unwrap_or_default();
         assert_eq!(bottom.len(), 2, "应找到底部两张卡片: {cards:?}");
         assert!(
             (bottom[0] - bottom[1]).abs() <= 0.6,
@@ -9041,7 +11516,6 @@ mod layout_tests {
             (Tab::Checks, "安全自检"),
             (Tab::Canaries, "蜜罐诱饵"),
             (Tab::Intel, "威胁情报"),
-            (Tab::Process, "进程"),
             (Tab::Network, "网络"),
             (Tab::Response, "响应记录"),
             (Tab::Settings, "设置"),
@@ -9113,6 +11587,69 @@ mod layout_tests {
                 );
                 let _ = id2;
             }
+        }
+    }
+
+    /// 活动监视页：底部趋势图固定，仅进程列表独立滚动
+    #[test]
+    fn process_tab_fixed_trend_and_scrollable_list() {
+        for (w, h) in [(1024.0_f32, 600.0_f32), (1280.0, 720.0), (1440.0, 900.0)] {
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            let mut app = test_app();
+            app.tab = Tab::Process;
+            let raw = || egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut metrics = None;
+            for _ in 0..7 {
+                let _ = ctx.run(raw(), |ctx| {
+                    metrics = Some(app.draw_with_scroll_metrics(ctx));
+                });
+            }
+            let (id, content_size, inner_rect, offset) = metrics.unwrap();
+            assert!(
+                content_size.x >= inner_rect.width() - 30.0,
+                "{w}x{h}: 进程表应铺满可用宽度 content_w={} inner_w={}",
+                content_size.x,
+                inner_rect.width()
+            );
+            assert!(
+                inner_rect.height() > 60.0,
+                "{w}x{h}: 进程列表视口高度过小 inner={}",
+                inner_rect.height()
+            );
+            assert!(
+                inner_rect.bottom() <= h - 140.0,
+                "{w}x{h}: 列表下方应留出固定趋势图区域 inner_bottom={} screen={h}",
+                inner_rect.bottom()
+            );
+            assert!(
+                content_size.y > inner_rect.height(),
+                "{w}x{h}: 进程列表应可独立滚动 content={} inner={}",
+                content_size.y,
+                inner_rect.height()
+            );
+            assert!(
+                offset.abs() < 2.0,
+                "{w}x{h}: 初始列表偏移应为 0 offset={offset}"
+            );
+            let max_scroll = (content_size.y - inner_rect.height()).max(0.0);
+            let mut state = egui::scroll_area::State::load(&ctx, id).unwrap_or_default();
+            state.offset.y = max_scroll;
+            state.store(&ctx, id);
+            let mut metrics2 = None;
+            let _ = ctx.run(raw(), |ctx| {
+                metrics2 = Some(app.draw_with_scroll_metrics(ctx));
+            });
+            let (_id2, content2, inner2, offset2) = metrics2.unwrap();
+            let expected = (content2.y - inner2.height()).max(0.0);
+            assert!(
+                (offset2 - expected).abs() <= 2.0,
+                "{w}x{h}: 列表无法滚动到底部 offset={offset2} expected={expected}"
+            );
         }
     }
 

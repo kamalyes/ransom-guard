@@ -1,14 +1,14 @@
 //! 后台线程与 UI 共享状态 / Shared runtime state
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::load_settings_with_warnings;
 use crate::constants::limits::{DEDUP_CAPACITY, HISTORY_INITIAL, MAX_ALERTS, MAX_AUTO_LOG};
 use crate::core::audit::append_audit;
 use crate::core::util::time::now_hms;
 use crate::model::{
-    Alert, CheckItem, ConnInfo, Decision, EventInfo, FlowChain, ProcActivity, ProcInfo,
-    ServiceInfo, Settings, Severity, SystemPosture,
+    Alert, CheckItem, ConnInfo, Decision, EventInfo, FlowChain, ProcActivity, ProcBehavior,
+    ProcEvent, ProcInfo, ServiceInfo, Settings, Severity, SystemPosture,
 };
 
 /// 后台线程与 UI 共享的状态
@@ -106,6 +106,12 @@ pub struct Shared {
     pub esf_parents: HashMap<u32, u32>,
     /// 活动异常连续命中计数（规则:pid → 连续采样次数），用于抑制瞬时峰值误报
     pub activity_streaks: HashMap<String, u8>,
+    /// 进程行为画像（「进程行为」页签按需采集结果）
+    pub behavior: Option<ProcBehavior>,
+    /// 进程行为采集是否进行中
+    pub behavior_running: bool,
+    /// ESF 最近事件环形缓冲，供「进程行为」时间线按 PID 过滤
+    pub esf_events: VecDeque<ProcEvent>,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -191,6 +197,9 @@ impl Shared {
             esf_stats: EsfStats::default(),
             esf_parents: HashMap::new(),
             activity_streaks: HashMap::new(),
+            behavior: None,
+            behavior_running: false,
+            esf_events: VecDeque::new(),
             seen: HashSet::new(),
             next_id,
         };

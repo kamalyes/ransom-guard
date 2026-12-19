@@ -11,6 +11,18 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// 从左侧截断长文本，保留尾部（例如文件路径末尾的文件名）
+pub fn truncate_left(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out = String::from('…');
+        out.extend(s.chars().skip(count - max_chars));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24,5 +36,11 @@ mod tests {
     fn truncate_by_chars_with_ellipsis() {
         assert_eq!(truncate("你好世界abc", 4), "你好世界…");
         assert_eq!(truncate("abc", 3), "abc");
+    }
+
+    #[test]
+    fn truncate_left_keeps_tail() {
+        assert_eq!(truncate_left("/tmp/a/b.json", 20), "/tmp/a/b.json");
+        assert_eq!(truncate_left("/Users/a/b.json", 8), "…a/b.json");
     }
 }

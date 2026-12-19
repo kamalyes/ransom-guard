@@ -49,3 +49,9 @@ pub const ENTROPY_SAMPLE_BYTES: usize = 64 * 1024;
 pub const ENTROPY_THRESHOLD: f64 = 7.2;
 /// 决策记录保留上限
 pub const MAX_DECISIONS: usize = 200;
+/// ESF 事件环形缓冲上限（供进程行为时间线）
+pub const MAX_PROC_EVENTS: usize = 600;
+/// 进程行为画像保留的文件句柄上限
+pub const MAX_BEHAVIOR_FILES: usize = 400;
+/// 进程行为画像保留的加载库上限
+pub const MAX_BEHAVIOR_LIBS: usize = 200;

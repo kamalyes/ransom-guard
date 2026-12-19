@@ -23,6 +23,7 @@ use crate::core::detect::{registry, rules_signature, signature_policy};
 use crate::core::respond::file_guard::{self, GuardDecision};
 use crate::core::util::file::sample_file_entropy;
 use crate::core::util::text::truncate;
+use crate::core::util::time::now_hms;
 use crate::core::watch::canary::{is_canary_path, resolve_process_for_pid, verify_canary};
 use crate::core::watch::filters::{
     normalize_extensions, suspicious_extension, ten_min_bucket,
@@ -406,11 +407,66 @@ pub fn handle_event(shared: &Arc<Mutex<Shared>>, event: &EsfEvent) {
     let _ = handle_event_decide(shared, event);
 }
 
+/// 把事件写入共享环形缓冲，供「进程行为」页签的时间线按 PID 过滤
+fn record_proc_event(shared: &Arc<Mutex<Shared>>, event: &EsfEvent) {
+    let (pid, kind, detail) = match event {
+        EsfEvent::Exec { pid, path, args, .. } => {
+            let mut detail = path.clone();
+            if !args.is_empty() {
+                detail.push(' ');
+                detail.push_str(&args.join(" "));
+            }
+            (*pid, "exec".to_string(), truncate(&detail, 240))
+        }
+        EsfEvent::Mmap { pid, path } => (*pid, "mmap".to_string(), path.clone()),
+        EsfEvent::Rename { pid, path, target } => {
+            (*pid, "rename".to_string(), format!("{path} → {target}"))
+        }
+        EsfEvent::Unlink { pid, path } => (*pid, "unlink".to_string(), path.clone()),
+        EsfEvent::Write { pid, path } => (*pid, "write".to_string(), path.clone()),
+        EsfEvent::Mount {
+            pid,
+            path,
+            unmount,
+        } => (
+            *pid,
+            if *unmount { "umount" } else { "mount" }.to_string(),
+            path.clone(),
+        ),
+        EsfEvent::Fork { pid, child_pid } => (
+            *pid,
+            "fork".to_string(),
+            format!("派生子进程 PID {child_pid}"),
+        ),
+        EsfEvent::Exit { pid } => (*pid, "exit".to_string(), String::new()),
+        EsfEvent::Auth {
+            pid,
+            action,
+            path,
+            target,
+            ..
+        } => {
+            let detail = match target {
+                Some(t) => format!("{path} → {t}"),
+                None => path.clone(),
+            };
+            (*pid, action.to_ascii_lowercase(), detail)
+        }
+    };
+    let mut s = shared.lock().unwrap();
+    if s.esf_events.len() >= crate::constants::limits::MAX_PROC_EVENTS {
+        s.esf_events.pop_front();
+    }
+    s.esf_events
+        .push_back(crate::model::ProcEvent::new(pid, now_hms(), kind, detail));
+}
+
 /// 处理单条 ESF 事件；AUTH 事件返回 allow / deny 决策
 pub fn handle_event_decide(
     shared: &Arc<Mutex<Shared>>,
     event: &EsfEvent,
 ) -> Option<GuardDecision> {
+    record_proc_event(shared, event);
     let decision = match event {
         EsfEvent::Exec {
             pid,

@@ -1,6 +1,7 @@
 //! 领域核心逻辑 / Domain core
 
 pub mod audit;
+pub mod behavior;
 pub mod collect;
 pub mod correlate;
 pub mod detect;
