@@ -2,6 +2,10 @@
 /target/
 /dist/
 /vendor/
+/esf/build/
+/drivers/windows/RansomGuardMinifilter/x64/
+/drivers/windows/RansomGuardMinifilter/dist/
+*.sys
 
 # 本地运行时数据与数据库
 *.db

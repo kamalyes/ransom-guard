@@ -136,3 +136,8 @@ pub fn signature_supported() -> bool {
 pub fn esf_status() -> String {
     imp::esf_status()
 }
+
+/// Windows minifilter 内核拦截状态（macOS 使用 EndpointSecurity）
+pub fn minifilter_status() -> String {
+    imp::minifilter_status()
+}

@@ -99,3 +99,7 @@ pub fn signature_supported() -> bool {
 pub fn esf_status() -> String {
     "当前平台不支持 EndpointSecurity".into()
 }
+
+pub fn minifilter_status() -> String {
+    "当前平台不支持内核级文件拦截".into()
+}

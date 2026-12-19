@@ -13,6 +13,12 @@ use crate::model::Settings;
 pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
     let mut warnings = Vec::new();
 
+    // 原生 ESF 客户端仅 macOS 可用，其它平台保存配置时自动关闭，避免误以为已启用内核拦截
+    if s.esf_native_enabled && !cfg!(target_os = "macos") {
+        warnings.push("ESF 内核拦截仅 macOS 可用，已自动关闭".into());
+        s.esf_native_enabled = false;
+    }
+
     // 黑名单：合法且可封禁的 IP，去重并规范化
     let mut ips = Vec::new();
     let mut seen_ip = HashSet::new();

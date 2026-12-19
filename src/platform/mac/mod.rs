@@ -60,3 +60,8 @@ pub fn signature_supported() -> bool {
 pub fn esf_status() -> String {
     esf::status()
 }
+
+/// macOS 使用 EndpointSecurity，不涉及 minifilter
+pub fn minifilter_status() -> String {
+    "macOS 使用 EndpointSecurity（RansomGuardESF），不需要 minifilter".into()
+}

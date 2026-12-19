@@ -74,6 +74,8 @@ pub struct Settings {
     pub file_guard_enabled: bool,
     /// ESF AUTH_EXEC 执行拦截：按代码签名策略返回 allow / deny
     pub exec_guard_enabled: bool,
+    /// 原生 ESF 客户端（macOS）：helper 在内核态直接拒绝未授权写入 / 改名 / 删除
+    pub esf_native_enabled: bool,
     /// 活动监视与异常占用检测：按进程采集 CPU / 内存 / 线程 / 磁盘 / 网络 / 能耗 / GPU
     pub activity_monitor_enabled: bool,
     /// 持续高 CPU 阈值（单核百分比，多核可超过 100）
@@ -163,6 +165,7 @@ impl Default for Settings {
             memscan_enabled: true,
             file_guard_enabled: true,
             exec_guard_enabled: true,
+            esf_native_enabled: false,
             activity_monitor_enabled: true,
             activity_cpu_threshold: 90,
             activity_memory_mb: 2048,

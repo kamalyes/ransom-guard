@@ -104,6 +104,8 @@ pub struct Shared {
     pub esf_stats: EsfStats,
     /// ESF fork 事件维护的 PID → 父 PID 映射（用于告警中的进程链展示）
     pub esf_parents: HashMap<u32, u32>,
+    /// 原生 ESF helper 连接与运行状态
+    pub esf_native_status: String,
     /// 活动异常连续命中计数（规则:pid → 连续采样次数），用于抑制瞬时峰值误报
     pub activity_streaks: HashMap<String, u8>,
     /// 进程行为画像（「进程行为」页签按需采集结果）
@@ -208,6 +210,7 @@ impl Shared {
             sqlite_status,
             esf_stats: EsfStats::default(),
             esf_parents: HashMap::new(),
+            esf_native_status: String::new(),
             activity_streaks: HashMap::new(),
             behavior: None,
             behavior_running: false,

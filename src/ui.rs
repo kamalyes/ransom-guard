@@ -686,6 +686,8 @@ struct Data {
     /// 保险箱托管业务运行状态与最近操作提示
     vault_states: Vec<VaultServiceState>,
     vault_message: String,
+    /// ESF 原生 helper 连接与运行状态
+    esf_native_status: String,
 }
 
 pub struct RansomGuardApp {
@@ -1274,6 +1276,7 @@ impl RansomGuardApp {
             virus_message: g.virus_message.clone(),
             vault_states: g.vault_states.clone(),
             vault_message: g.vault_message.clone(),
+            esf_native_status: g.esf_native_status.clone(),
         }
     }
 
@@ -4176,11 +4179,23 @@ impl RansomGuardApp {
         });
         ui.label(
             RichText::new(
-                "只有白名单进程可以写入受保护目录；其它进程写入会立即产生严重告警，接入 ESF AUTH 后由内核直接拒绝",
+                "只有白名单进程可以写入受保护目录；其它进程写入会立即产生严重告警，接入 ESF（原生 helper 或事件流）后由内核直接拒绝",
             )
             .size(11.5)
             .color(c_muted()),
         );
+        if self.settings_draft.esf_native_enabled {
+            let (label, col) = if d.esf_native_status.contains("就绪") {
+                ("ESF 内核拦截已生效", c_green())
+            } else if d.esf_native_status.contains("失败")
+                || d.esf_native_status.contains("退出")
+            {
+                ("ESF 内核拦截未生效", c_red())
+            } else {
+                ("ESF 内核拦截启动中", c_muted())
+            };
+            chip(ui, label, col);
+        }
         ui.add_space(10.0);
 
         if !vault_ok {
@@ -6821,6 +6836,137 @@ impl RansomGuardApp {
             self.show_toast(msg, err);
         }
         ui.add_space(10.0);
+        let helper = crate::core::esf_native::helper_path();
+        let native_running = self.shared.lock().unwrap().esf_native_status.clone();
+        let mut native_toast: Option<(String, bool)> = None;
+        card(
+            ui,
+            if cfg!(target_os = "macos") {
+                "ESF 内核拦截（macOS）"
+            } else {
+                "内核级文件拦截（Windows）"
+            },
+            |ui| {
+            if !cfg!(target_os = "macos") {
+                ui.label(
+                    RichText::new(
+                        "Windows 内核拦截由 minifilter 驱动实现（drivers/windows/RansomGuardMinifilter）：命中保险箱白名单、诱饵与勒索后缀时直接返回拒绝。驱动需自行用 WDK 构建并完成 Microsoft 驱动签名后才能加载；未安装时轮询监控仍会在加密行为出现后立即挂起 / 结束进程并从可信副本回滚",
+                    )
+                    .size(11.5)
+                    .color(c_text()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("驱动状态").size(11.5).color(c_muted()));
+                    let (text, col) = if native_running.is_empty() {
+                        ("未检测（启动后自动检测）", c_muted())
+                    } else if native_running.contains("生效") {
+                        (native_running.as_str(), c_green())
+                    } else {
+                        (native_running.as_str(), c_red())
+                    };
+                    ui.label(RichText::new(text).size(11.5).color(col));
+                });
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("刷新驱动状态").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .clicked()
+                {
+                    let status = platform::minifilter_status();
+                    self.shared.lock().unwrap().esf_native_status = status.clone();
+                    let ok = status.contains("生效");
+                    native_toast = Some((status, !ok));
+                }
+                field_hint(
+                    ui,
+                    "安装 / 更新策略：管理员执行 scripts\\install-minifilter.ps1；卸载：scripts\\uninstall-minifilter.ps1；也可由已签名 minifilter 或外部 EDR 输出 JSONL，经 --esf-feed 接入",
+                );
+                return;
+            }
+            ui.checkbox(
+                &mut self.settings_draft.esf_native_enabled,
+                "启用原生 EndpointSecurity 客户端（内核直接拒绝未授权写入 / 创建 / 改名 / 删除）",
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("helper").size(11.5).color(c_muted()));
+                match &helper {
+                    Some(p) => {
+                        let text = p.display().to_string();
+                        if copyable_label(ui, &text, &text, 11.5, c_text(), false) {
+                            native_toast = Some((format!("已复制 helper 路径：{text}"), false));
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("未找到 RansomGuardESF：运行 scripts/build-esf-macos.sh 或使用安装包")
+                                .size(11.5)
+                                .color(c_red()),
+                        );
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("运行状态").size(11.5).color(c_muted()));
+                let (text, col) = if !native_running.is_empty() {
+                    let err = native_running.contains("失败")
+                        || native_running.contains("退出")
+                        || native_running.contains("未找到");
+                    (native_running.as_str(), if err { c_red() } else { c_green() })
+                } else if self.settings_draft.esf_native_enabled {
+                    ("等待启动（保存配置后拉起 helper）", c_muted())
+                } else {
+                    ("未启用", c_muted())
+                };
+                ui.label(RichText::new(text).size(11.5).color(col));
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("检测 helper 与 entitlement").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("检查 helper 是否存在、是否带 com.apple.developer.endpoint-security.client")
+                    .clicked()
+                {
+                    match &helper {
+                        Some(p) => {
+                            let ent = crate::core::esf_native::entitlement_state(p);
+                            let ok = ent.contains("已具备");
+                            native_toast = Some((format!("{}：{ent}", p.display()), !ok));
+                        }
+                        None => {
+                            native_toast = Some((
+                                "未找到 RansomGuardESF，请先构建或使用安装包".into(),
+                                true,
+                            ));
+                        }
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("停止 helper").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .clicked()
+                {
+                    match crate::core::esf_native::stop() {
+                        Ok(m) => native_toast = Some((m, false)),
+                        Err(e) => native_toast = Some((e, true)),
+                    }
+                }
+            });
+            field_hint(
+                ui,
+                "helper 需 Apple 特批 entitlement 且以 root 运行（安装器注册守护进程或 sudo）；未接入时由轮询监控兜底，AUTH 事件流仍可通过 --esf-feed 接入",
+            );
+        });
+        if let Some((msg, err)) = native_toast {
+            self.show_toast(msg, err);
+        }
+        ui.add_space(10.0);
         let mut open_modal: Option<ListModal> = None;
         if let Some(t) = settings_list_card(
             ui,
@@ -6985,6 +7131,17 @@ impl RansomGuardApp {
                         theme::set_kind(theme::ThemeKind::from_id(&clean.theme));
                         apply_theme(ui.ctx());
                         self.shared.lock().unwrap().settings = clean.clone();
+                        // ESF 原生 helper 随开关即时启停（helper 缺失或无 entitlement 时把原因带回提示）
+                        let mut native_error: Option<String> = None;
+                        if cfg!(target_os = "macos") {
+                            if clean.esf_native_enabled {
+                                if let Err(e) = crate::core::esf_native::start(&self.shared) {
+                                    native_error = Some(e);
+                                }
+                            } else if let Ok(m) = crate::core::esf_native::stop() {
+                                self.shared.lock().unwrap().log(m);
+                            }
+                        }
                         // 登录自启界面随设置即时生效（后台守护不受影响）
                         if let Err(e) = platform::autostart::apply(clean.launch_ui_at_login) {
                             self.show_toast(e, true);
@@ -6994,16 +7151,21 @@ impl RansomGuardApp {
                             let _ = trial::refresh(&clean);
                         }
                         let msg = format!(
-                            "配置已保存 → {}{}",
+                            "配置已保存 → {}{}{}",
                             config_path().display(),
                             if warnings.is_empty() {
                                 String::new()
                             } else {
                                 format!("（{}）", warnings.join("；"))
-                            }
+                            },
+                            native_error
+                                .as_ref()
+                                .map(|e| format!("；ESF 内核拦截未启动：{e}"))
+                                .unwrap_or_default()
                         );
+                        let failed = native_error.is_some();
                         self.shared.lock().unwrap().log(msg.clone());
-                        self.show_toast(msg, false);
+                        self.show_toast(msg, failed);
                     }
                     Err(e) => {
                         let msg = format!("保存配置失败：{e}");

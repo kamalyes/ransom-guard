@@ -166,6 +166,8 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **云端威胁情报** | 内置 MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io 五源订阅 + 自定义订阅，按间隔自动刷新；解析存储 IP / 域名 / URL / SHA-256，检测规则接入 IP（网络连接）与 SHA-256（进程可执行文件）匹配，命中生成严重告警并触发钉钉 / 企业微信通知；支持 VirusTotal / AbuseIPDB 在线信誉查询与 12 小时 TTL 缓存；「威胁情报」页面展示每个聚合源的逐子源成功 / 失败明细（ThreatFeeds.io 28 个免费源全部可查失败原因）、支持按类型与关键字搜索复制 IOC，并支持「排查本机是否中招」比对活跃连接、进程命令行、进程文件哈希、已有告警与蜜罐命中，输出结构化线索报告（CLI `--intel-check [--json]`） |
 | **macOS 代码签名策略** | Santa 风格规则（`binary` / `certificate` / `team_id` / `signing_id` / `cdhash` / `identifier`），支持白名单默认拒绝、通配符与规则级 `paths` / `exclude_paths` 路径作用域；优先级 `binary` > `certificate` > `team_id` > `signing_id` > `cdhash` > `identifier` |
 | **ESF 事件流与 AUTH 决策** | `--esf-feed` 接入外部已授权 ESF 客户端 JSONL 事件流（`exec` 含事件签名 / `mmap` / `close(modified)` / `mount` / `unmount` / `fork` / `exit` / `rename` / `write` / `unlink` / `auth_*`）；`--esf-response` 返回 `allow` / `deny` 文件操作与 `auth_exec` 执行拦截决策；fork/exit 维护进程链并在告警中展示，设置页展示 ESF 事件流统计 |
+| **ESF 内核拦截（macOS）** | 随包分发的 `RansomGuardESF`（Swift + EndpointSecurity）订阅 `AUTH_OPEN` 写模式 / `AUTH_CREATE` / `AUTH_TRUNCATE` / `AUTH_RENAME` / `AUTH_UNLINK`，按保险箱目录、进程白名单、诱饵特征与勒索后缀在**内核态直接返回 deny**；helper 读取数据目录 `esf_policy.json`，以 NDJSON 回传连接状态与拦截事件（告警分类「保险箱」，ATT&CK T1486），「防护设置」页展示 helper 路径 / entitlement / 运行状态并支持一键启停；helper 需 Apple 特批 entitlement 且以 root 运行，缺失时保留轮询监控兜底；CLI `--esf-native [--json] [--seconds N]` 前台探活与事件流诊断，`--esf-status [--json]` 输出平台 / helper / entitlement / 运行状态 |
+| **Windows minifilter（骨架）** | `drivers/windows/RansomGuardMinifilter` 提供 WDK 驱动骨架：`IRP_MJ_CREATE` 写/删除与 `IRP_MJ_SET_INFORMATION` 改名/删除/截断预处理，按注册表策略（保险箱目录 / 进程白名单 / 诱饵前缀 / 勒索后缀）返回 `STATUS_ACCESS_DENIED`，并通过通信端口上报拦截事件；`install-minifilter.ps1` 从 `config.json` 下发策略并 `fltmc load`，`uninstall-minifilter.ps1` 卸载；驱动需自行用 WDK 构建并完成 Microsoft 驱动签名，未安装时由轮询监控兜底 |
 | **SQLite 事件存储** | 可选开启（默认）：告警、确认状态与自动处置结果写入 `events.db`（WAL 模式），重启后恢复最近告警并延续编号，按保留天数（默认 30 天，可配 1–365）启动与手动清理过期事件，数据库异常自动回退内存并提示状态 |
 | **主题色开关** | 内置深空蓝（默认）/ 极光青 / 暗夜紫 / 暖阳琥珀 / 浅色明亮 5 套配色，设置页主题卡片与顶栏快捷按钮即时切换，保存后持久化到配置 |
 | **进程内存扫描** | Windows `ReadProcessMemory` / macOS `mach_vm_read_overwrite` 双编码（ASCII + UTF-16LE）扫描，取证转储同样适用 |
@@ -343,6 +345,7 @@ ransom-guard --verify-auth-code "RG1.xxx.xxx"
 | `--check-update [--json] [--manifest URL] [--channel stable\|beta]` | 只读检查新版本：配置了签名清单时按通道 / 最低版本 / 灰度 / 定向白名单 / 授权要求评估，未配置则查询 GitHub Releases 公共 API，输出可用版本、本平台安装包、SHA256 与下载地址 |
 | `--scan-memory [--pid N] [--json]` | 扫描进程内存与 `forensics/` 转储文件 |
 | `--esf-feed <路径>` / `--esf-response <路径>` | 接入外部 ESF JSONL 事件流并写回 AUTH `allow` / `deny` 决策；`--esf-feed` 也读取环境变量 `RANSOM_GUARD_ESF_FEED`，`--esf-response` 缺省为 `-`（stdout），也可指定追加写入文件 |
+| `--esf-native [--json] [--seconds N]` / `--esf-status [--json]` | 原生 ESF helper 前台诊断（写策略 → 探活 → 流式输出拦截事件）与只读状态（平台 / helper / entitlement / 策略路径 / 运行状态；Windows 同时输出 minifilter 服务与加载状态） |
 | `--mode panel --control <URL> [--token T] [--check]` | 集群远程控制台（只访问 Control HTTP/API），查看 Agent / 告警 / 策略漂移 / Hunt / 命令 / 审计 |
 | `--db <DSN>`（master）/ `--outbox <路径>`（agent） | 集群角色参数：Master PostgreSQL DSN 与 Agent SQLite outbox 路径，详见「分布式集群（P8b / P8c）」 |
 | `--tls-cert/--tls-key/--tls-ca/--tls-revoked`（master）、`--master-tls-*`/`--listen-tls-*`/`--auth-config`（control）、`--tls-*`（agent）、`--control-ca`（panel） | P8c 集群安全参数：内部 mTLS、Control HTTPS、RBAC/OIDC 配置与 Panel CA 证书 |
@@ -470,6 +473,7 @@ ESF 实时事件流（`exec` / `mmap` / `close` / `mount` / `unmount` / `fork` /
 - `self_protect` / `license_code`：自我防护开关与绑定本机的离线授权码（关闭防护与卸载时校验）
 - `intel_enabled` / `intel_feed_url` / `abusech_auth_key`：威胁情报总开关、自定义 IOC 订阅源与 abuse.ch 统一 Auth-Key；`virustotal_api_key` / `abuseipdb_api_key` 为可选的在线信誉查询密钥
 - `memscan_enabled` / `file_guard_enabled` / `exec_guard_enabled`：危险进程内存与取证转储扫描、ESF AUTH 文件操作拦截、ESF AUTH_EXEC 执行拦截开关
+- `esf_native_enabled`：原生 ESF 内核拦截开关（仅 macOS，默认关闭；保存后即时启停 helper）
 - `activity_monitor_enabled` / `activity_cpu_threshold` / `activity_memory_mb` / `activity_disk_write_mbps` / `activity_net_tx_mbps` / `activity_gpu_threshold`：活动监视与异常占用检测开关及阈值（CPU 为单核 100% 口径，多核可超过 100%；默认 90% / 2048 MB / 20 MB/s / 2 MB/s / 85%，保存时自动限幅）
 
 ## 分布式集群（P8b / P8c）
@@ -589,7 +593,7 @@ P8c 能力与约束：
 
 RansomGuard 是**用户态行为检测与快速止血工具**：
 
-- **内核态强制拦截依赖外部能力**：macOS 原生 ESF 客户端需要 Apple 特批 entitlement；Windows 未附带签名 minifilter 驱动，通过 `--esf-feed` / `--esf-response` 预留同一决策协议
+- **内核态强制拦截依赖签名能力**：macOS 需 Apple 特批的 EndpointSecurity entitlement 并以 root 运行 helper；Windows 提供 minifilter 驱动骨架，但需自行用 WDK 构建并完成 Microsoft 驱动签名后才能加载，未加载时通过 `--esf-feed` / `--esf-response` 接入外部已签名驱动或 EDR
 - **内存扫描受权限限制**：Windows 需管理员读取其他进程；macOS 非 root / 未授权进程 `task_for_pid` 会失败，可依赖 `forensics/` 转储扫描兜底
 - **活动监视指标受平台/权限限制**：macOS 通过 `proc_pid_rusage` / `proc_pidinfo` 采集本用户进程的 CPU、内存、线程、磁盘读写与能耗，通过 `nettop` 采集网络收发，无公开的非特权按进程 GPU 接口（显示 `—`），其他用户进程可能因权限不足缺少指标；Windows 通过性能计数器获取 CPU / 磁盘读写 / GPU（best effort），网络收发与能耗无低开销按进程接口（显示 `—`）；首次采样无历史基线时速率显示 `—`，异常占用需连续 2 个采集周期命中才告警
 - **在线情报需自行配置**：启用在线查询会将可疑外联 IP / 危险进程哈希发送到 VirusTotal / AbuseIPDB，敏感环境请使用本地 IOC 源或关闭 `intel_enabled`
@@ -621,8 +625,10 @@ src/
 ├── master/ / controlapi/ / agent/ / protocol/  # 集群骨架
 └── bin/                    # 主程序外的集群与安装向导可执行入口
 assets/virusdb/seed.json    # 内置病毒库种子（哈希 + 规则 + 后缀）
+esf/                        # macOS RansomGuardESF（Swift + EndpointSecurity + entitlement）
+drivers/windows/            # Windows minifilter 驱动骨架（WDK 工程 + 构建脚本）
 rules/                      # 外置检测、自检与签名策略
-scripts/                    # 安装 / 卸载脚本
+scripts/                    # 安装 / 卸载脚本（含 minifilter 安装与策略下发）
 docs/                       # 概览、架构、规则格式与参考资料
 ```
 

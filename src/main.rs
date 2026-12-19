@@ -8,8 +8,8 @@ use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
-    collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, sandbox, selfprotect,
-    trial, update, vault, virusdb, watch,
+    collect, detect, esf, esf_native, hunt, intel, intel_scan, license, memscan, patch, sandbox,
+    selfprotect, trial, update, vault, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -534,6 +534,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let patch_scan = args.iter().any(|a| a == "--patch-scan");
     let patch_install = args.iter().any(|a| a == "--patch-install");
     let sandbox_mode = args.iter().any(|a| a == "--sandbox");
+    let esf_status_mode = args.iter().any(|a| a == "--esf-status");
+    let esf_native_mode = args.iter().any(|a| a == "--esf-native");
     let read_only_cli = cli_check
         || collect_mode
         || hunt_mode
@@ -544,7 +546,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || intel_check
         || patch_scan
         || patch_install
-        || sandbox_mode;
+        || sandbox_mode
+        || esf_status_mode
+        || esf_native_mode;
 
     if watchdog {
         std::process::exit(run_watchdog());
@@ -620,6 +624,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --sandbox [--json]：在临时目录真实验证检测与处置全链路后退出
     if sandbox_mode {
         std::process::exit(sandbox::run(args.iter().any(|a| a == "--json")));
+    }
+
+    // --esf-status [--json]：输出 ESF 平台状态 / helper / entitlement / 运行状态后退出
+    if esf_status_mode {
+        let (enabled, policy, running) = {
+            let s = shared.lock().unwrap();
+            (
+                s.settings.esf_native_enabled,
+                esf_native::policy_path(),
+                s.esf_native_status.clone(),
+            )
+        };
+        let helper = esf_native::helper_path();
+        let entitlement = helper
+            .as_ref()
+            .map(|p| esf_native::entitlement_state(p))
+            .unwrap_or_else(|| "未找到 helper".into());
+        let platform_status = platform::esf_status();
+        let minifilter = platform::minifilter_status();
+        if args.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "platform": platform_status,
+                    "minifilter": minifilter,
+                    "enabled": enabled,
+                    "helper": helper.as_ref().map(|p| p.display().to_string()),
+                    "entitlement": entitlement,
+                    "policy": policy.display().to_string(),
+                    "running": running,
+                })
+            );
+        } else {
+            println!("平台: {platform_status}");
+            println!("内核对文件拦截: {minifilter}");
+            println!(
+                "配置: {}",
+                if enabled { "已启用" } else { "未启用" }
+            );
+            println!(
+                "helper: {}",
+                helper
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "未找到（scripts/build-esf-macos.sh）".into())
+            );
+            println!("entitlement: {entitlement}");
+            println!("策略: {}", policy.display());
+            println!(
+                "运行状态: {}",
+                if running.is_empty() { "未运行" } else { running.as_str() }
+            );
+        }
+        return Ok(());
+    }
+
+    // --esf-native [--json] [--seconds N]：前台探活并流式输出内核拦截事件
+    if esf_native_mode {
+        let secs = flag_value(&args, "--seconds")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(8);
+        let settings = shared.lock().unwrap().settings.clone();
+        std::process::exit(esf_native::diagnose(
+            &settings,
+            args.iter().any(|a| a == "--json"),
+            secs,
+        ));
     }
 
     // 自我防护：安装路径下对程序包/自启配置施加不可变保护并周期恢复
@@ -1085,12 +1156,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ESF 实时事件：接入外部 JSONL 事件流；未接入时记录 entitlement 状态
     if !demo && platform::supported() {
-        match esf_feed {
+        match esf_feed.clone() {
             Some(feed) => {
                 let resp = esf_response.clone().unwrap_or_else(|| "-".to_string());
                 {
                     let mut s = shared.lock().unwrap();
                     s.log(format!("ESF 事件流接入: {feed}（AUTH 响应输出: {resp}）"));
+                    s.esf_native_status = format!("已由外部事件流接管: {feed}");
                 }
                 esf::start_feed_with_response(shared.clone(), feed, Some(resp));
             }
@@ -1101,6 +1173,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             None => {}
         }
+    }
+
+    // 原生 ESF helper：由随包分发的 RansomGuardESF 在内核态直接拒绝未授权写入
+    if !demo && cfg!(target_os = "macos") && esf_feed.is_none() {
+        let enabled = shared.lock().unwrap().settings.esf_native_enabled;
+        if enabled {
+            match esf_native::start(&shared) {
+                Ok(m) => {
+                    let mut s = shared.lock().unwrap();
+                    s.log(m);
+                }
+                Err(e) => {
+                    let mut s = shared.lock().unwrap();
+                    s.esf_native_status = format!("启动失败：{e}");
+                    s.log(format!("ESF 内核拦截未启动: {e}"));
+                }
+            }
+        }
+    }
+
+    // Windows minifilter：安装后由 SCM 加载，启动时检测一次供界面展示
+    if !demo && cfg!(target_os = "windows") {
+        let status = platform::minifilter_status();
+        let mut s = shared.lock().unwrap();
+        s.esf_native_status = status.clone();
+        s.log(format!("Windows minifilter: {status}"));
     }
 
     // 启动时与运行期间按配置间隔自动同步云端威胁情报（多源订阅 + 命中告警通知）

@@ -61,11 +61,13 @@ make_app_bundle() {
 
 stage_mac() {
   local target="$1" out="$2" zip="$3"
-  local bin_dir
+  local bin_dir arch
   if [[ "$target" == "host" ]]; then
     bin_dir="$ROOT/target/release"
+    arch="$(uname -m)"
   else
     bin_dir="$ROOT/target/$target/release"
+    arch="x86_64"
   fi
   echo "==> 打包 $out"
   rm -rf "$out"
@@ -80,11 +82,32 @@ stage_mac() {
   make_app_bundle "$out/$MAC_APP" "Ransom Guard" "ransom-guard" "com.kamalyes.ransom-guard"
   cp "$bin_dir/ransom-guard" "$out/$MAC_APP/Contents/MacOS/ransom-guard"
 
+  # 原生 ESF helper：随包分发（无 entitlement 时界面会提示需 Apple 特批签名）
+  local esf_helper="$ROOT/esf/build/RansomGuardESF"
+  local esf_archs
+  esf_archs="$(lipo -archs "$esf_helper" 2>/dev/null || true)"
+  if [[ -x "$esf_helper" && "$esf_archs" == *"$arch"* ]]; then
+    cp "$esf_helper" "$out/$MAC_APP/Contents/MacOS/RansomGuardESF"
+    cp "$esf_helper" "$out/RansomGuardESF"
+  elif [[ -x "$esf_helper" ]]; then
+    echo "警告: ESF helper 架构 ($esf_archs) 不含 $arch，跳过嵌入"
+  else
+    echo "警告: 未找到 ESF helper，先运行 scripts/build-esf-macos.sh"
+  fi
+
   make_app_bundle "$out/$INSTALLER_APP" "Ransom Guard Installer" "ransom-guard-setup" "com.kamalyes.ransom-guard-installer"
   cp "$bin_dir/ransom-guard-setup" "$out/$INSTALLER_APP/Contents/MacOS/ransom-guard-setup"
 
-  codesign --force --deep --sign - "$out/$MAC_APP" >/dev/null 2>&1 || echo "警告: 主应用签名失败"
-  codesign --force --deep --sign - "$out/$INSTALLER_APP" >/dev/null 2>&1 || echo "警告: 安装器签名失败"
+  local mac_identity="${RANSOM_GUARD_MAC_IDENTITY:--}"
+  if [[ -f "$out/$MAC_APP/Contents/MacOS/RansomGuardESF" ]]; then
+    # helper 已由 build-esf-macos.sh 单独签名；不能再被 --deep 重签，否则会丢失 entitlement
+    codesign --force --sign "$mac_identity" "$out/$MAC_APP" >/dev/null 2>&1 \
+      || echo "警告: 主应用签名失败"
+  else
+    codesign --force --deep --sign "$mac_identity" "$out/$MAC_APP" >/dev/null 2>&1 \
+      || echo "警告: 主应用签名失败"
+  fi
+  codesign --force --deep --sign "$mac_identity" "$out/$INSTALLER_APP" >/dev/null 2>&1 || echo "警告: 安装器签名失败"
 
   rm -f "$zip"
   (cd "$(dirname "$out")" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$zip")
@@ -104,6 +127,7 @@ stage_windows() {
   sign_windows_exes "$out"
   cp "$ROOT/scripts/install-windows.ps1" "$ROOT/scripts/install-windows.cmd" \
      "$ROOT/scripts/uninstall-windows.ps1" "$ROOT/scripts/trust-windows-codesign.cmd" \
+     "$ROOT/scripts/install-minifilter.ps1" "$ROOT/scripts/uninstall-minifilter.ps1" \
      "$ROOT/README.md" "$out/"
   cp -R "$ROOT/rules" "$out/rules"
   rm -f "$zip"
@@ -148,6 +172,8 @@ sign_windows_exes() {
 }
 
 mkdir -p dist
+echo "==> 构建 macOS ESF helper"
+bash "$ROOT/scripts/build-esf-macos.sh" || echo "警告: ESF helper 构建失败，发布包将不含内核拦截 helper"
 stage_mac "host" "$ROOT/dist/RansomGuard-${VER}-macOS-arm64" "$ROOT/dist/RansomGuard-${VER}-macOS-arm64.zip"
 stage_mac "x86_64-apple-darwin" "$ROOT/dist/RansomGuard-${VER}-macOS-x64" "$ROOT/dist/RansomGuard-${VER}-macOS-x64.zip"
 stage_windows

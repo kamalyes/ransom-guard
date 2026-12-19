@@ -6,6 +6,7 @@ pub mod collect;
 pub mod correlate;
 pub mod detect;
 pub mod esf;
+pub mod esf_native;
 pub mod forensics;
 pub mod http;
 pub mod hunt;
