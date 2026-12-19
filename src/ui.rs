@@ -773,6 +773,15 @@ impl RansomGuardApp {
             9 => Tab::Response,
             _ => Tab::Overview,
         };
+        // TEMP-VERIFY: 小窗口下带采集数据的进程行为页截图
+        if idx == 6 {
+            let pid = std::process::id();
+            self.behavior_pid_input = pid.to_string();
+            self.behavior_pid = Some(pid);
+            let b = crate::core::behavior::collect(&self.shared, pid);
+            self.shared.lock().unwrap().behavior = Some(b);
+            self.tab = Tab::Behavior;
+        }
         match idx {
             10 => {
                 self.big_screen = true;
@@ -3520,14 +3529,16 @@ impl RansomGuardApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("路径").size(11.5).color(c_muted()));
                     let shown = b.path.as_deref().unwrap_or("—");
-                    if copyable_label(ui, shown, shown, 11.5, c_text(), true) {
+                    let display = truncate(shown, 110);
+                    if copyable_label(ui, shown, &display, 11.5, c_text(), false) {
                         ui.output_mut(|o| o.copied_text = shown.to_string());
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("命令行").size(11.5).color(c_muted()));
                     let shown = b.cmd.as_deref().unwrap_or("—");
-                    if copyable_label(ui, shown, shown, 11.5, c_text(), true) {
+                    let display = truncate(shown, 140);
+                    if copyable_label(ui, shown, &display, 11.5, c_text(), false) {
                         ui.output_mut(|o| o.copied_text = shown.to_string());
                     }
                 });
@@ -3665,9 +3676,11 @@ impl RansomGuardApp {
                             .color(c_muted()),
                     );
                 } else {
+                    let handles_h =
+                        (ui.ctx().screen_rect().height() * 0.22).clamp(110.0, 180.0);
                     egui::ScrollArea::vertical()
                         .id_source("behavior_handles")
-                        .max_height(170.0)
+                        .max_height(handles_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for l in &b.listeners {
@@ -3721,9 +3734,11 @@ impl RansomGuardApp {
                             .color(c_muted()),
                     );
                 } else {
+                    let timeline_h =
+                        (ui.ctx().screen_rect().height() * 0.26).clamp(120.0, 220.0);
                     egui::ScrollArea::vertical()
                         .id_source("behavior_timeline")
-                        .max_height(220.0)
+                        .max_height(timeline_h)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for ev in b.events.iter().take(80) {
@@ -3750,7 +3765,7 @@ impl RansomGuardApp {
 
         };
         // 宽屏两列排布（左：概览 / 签名 / 血缘；右：网络 / 句柄 / 告警 / 时间线），窄屏回落单列
-        if ui.available_width() >= 960.0 {
+        if ui.available_width() >= 1120.0 {
             ui.columns(2, |cols| {
                 draw_left(&mut cols[0]);
                 draw_right(&mut cols[1]);
@@ -8243,12 +8258,19 @@ fn network_conn_table(
     copied_item: &mut Option<String>,
 ) {
     let mut shown_count = 0usize;
+    // 窄窗口隐藏「本地地址」列，避免 5 列把表格撑出容器
+    let narrow = ui.available_width() < 640.0;
     egui::Grid::new("net_grid")
-        .num_columns(5)
+        .num_columns(if narrow { 4 } else { 5 })
         .spacing(egui::vec2(12.0, 6.0))
         .show(ui, |ui| {
-            for head in ["本地地址", "远程地址", "端口", "进程", "操作"] {
-                ui.label(RichText::new(head).size(12.0).strong().color(c_muted()));
+            let heads: &[&str] = if narrow {
+                &["远程地址", "端口", "进程", "操作"]
+            } else {
+                &["本地地址", "远程地址", "端口", "进程", "操作"]
+            };
+            for head in heads {
+                ui.label(RichText::new(*head).size(12.0).strong().color(c_muted()));
             }
             ui.end_row();
             let mut sorted: Vec<&ConnInfo> = d.conns.iter().collect();
@@ -8267,16 +8289,19 @@ fn network_conn_table(
                     .get(&c.owning_process)
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| "?".into());
-                let local_txt = format!("{}:{}", c.local_address, c.local_port);
-                if copyable_label(ui, &local_txt, &local_txt, 12.0, c_muted(), false) {
-                    *copied_item = Some(local_txt);
+                if !narrow {
+                    let local_txt = format!("{}:{}", c.local_address, c.local_port);
+                    let local_show = truncate(&local_txt, 26);
+                    if copyable_label(ui, &local_txt, &local_show, 12.0, c_muted(), false) {
+                        *copied_item = Some(local_txt);
+                    }
                 }
-                let remote_txt = if blocked {
-                    format!("{} · 黑名单", c.remote_address)
+                let remote_show = if blocked {
+                    format!("{} · 黑名单", truncate(&c.remote_address, 20))
                 } else {
-                    c.remote_address.clone()
+                    truncate(&c.remote_address, 24).to_string()
                 };
-                if copyable_label(ui, &c.remote_address, &remote_txt, 12.0, col, false) {
+                if copyable_label(ui, &c.remote_address, &remote_show, 12.0, col, false) {
                     *copied_item = Some(c.remote_address.clone());
                 }
                 ui.label(
@@ -8285,10 +8310,11 @@ fn network_conn_table(
                         .color(col),
                 );
                 let proc_txt = format!("{} (PID {})", pname, c.owning_process);
+                let proc_show = format!("{} (PID {})", truncate(&pname, 14), c.owning_process);
                 if copyable_label(
                     ui,
                     &proc_txt,
-                    &proc_txt,
+                    &proc_show,
                     12.0,
                     if blocked { c_red() } else { c_text() },
                     false,
