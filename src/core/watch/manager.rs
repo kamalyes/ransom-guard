@@ -199,6 +199,116 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                         s.file_total += 1;
                         s.file_rate = rate;
 
+                        // 保险箱：未授权进程写入业务目录 → 立即挂起 / 结束、回滚副本并告警
+                        if crate::core::vault::enabled(&s.settings) {
+                            let mut suspended = false;
+                            let mut suspend_label = "";
+                            let mut alerted = 0usize;
+                            let mut rolled_back = 0usize;
+                            for p in &paths {
+                                if !crate::core::vault::is_vault_path(&s.settings, p) {
+                                    continue;
+                                }
+                                let ps = p.display().to_string();
+                                let found = guess_process_for_watcher(&s.procs, &s.danger_pids, &ps);
+                                let (pid, name, allowed) = match &found {
+                                    Some((pid, name, _)) => (
+                                        Some(*pid),
+                                        name.clone(),
+                                        crate::core::vault::writer_allowed(&s.settings, *pid),
+                                    ),
+                                    None => (None, "未知进程".to_string(), false),
+                                };
+                                // 白名单进程的正常写入：刷新可信副本
+                                if allowed {
+                                    crate::core::vault::remember_throttled(p);
+                                    continue;
+                                }
+                                // 先冻结攻击进程，再回滚文件，避免回滚后被再次覆盖
+                                if !suspended {
+                                    if let Some(pid) = pid {
+                                        let exe = s
+                                            .procs
+                                            .iter()
+                                            .find(|x| x.process_id == pid)
+                                            .and_then(|x| x.executable_path.clone());
+                                        if !crate::core::trial::restricted() {
+                                            if s.settings.auto_suspend
+                                                && crate::platform::suspend_process(
+                                                    pid,
+                                                    exe.as_deref(),
+                                                )
+                                                .is_ok()
+                                            {
+                                                suspended = true;
+                                                suspend_label = "已挂起进程";
+                                            } else if s.settings.auto_kill
+                                                && crate::platform::kill_process(
+                                                    pid,
+                                                    exe.as_deref(),
+                                                )
+                                                .is_ok()
+                                            {
+                                                suspended = true;
+                                                suspend_label = "已结束进程";
+                                            }
+                                        }
+                                    }
+                                }
+                                if crate::core::vault::restore(p) {
+                                    rolled_back += 1;
+                                }
+                                if alerted >= 3 {
+                                    continue;
+                                }
+                                alerted += 1;
+                                let pid_desc = pid
+                                    .map(|pid| format!("{name} (PID {pid})"))
+                                    .unwrap_or_else(|| name.clone());
+                                let mut action = String::new();
+                                if suspended {
+                                    action.push_str(suspend_label);
+                                }
+                                if rolled_back > 0 {
+                                    if !action.is_empty() {
+                                        action.push('，');
+                                    }
+                                    action.push_str("已回滚保险箱副本");
+                                }
+                                let id = s.raise_tagged(
+                                    Severity::Critical,
+                                    "保险箱",
+                                    "保险箱目录出现未授权写入",
+                                    &format!(
+                                        "路径: {} | 进程: {} | 仅白名单进程可写入业务目录{}",
+                                        truncate(&ps, 200),
+                                        pid_desc,
+                                        if action.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" | 自动处置: {action}")
+                                        }
+                                    ),
+                                    pid,
+                                    None,
+                                    crate::core::vault::dedup_key(&ps, &bucket),
+                                    vec!["T1565".into()],
+                                );
+                                if let Some(id) = id {
+                                    if !action.is_empty() {
+                                        s.set_alert_auto_action(id, &action);
+                                        s.log(format!("保险箱自动处置: {action} | {ps}"));
+                                    }
+                                }
+                                if let Some(pid) = pid {
+                                    s.danger_pids.insert(pid);
+                                    s.danger_reason
+                                        .insert(pid, "未授权写入保险箱目录".to_string());
+                                }
+                                refresh_risk(&mut s);
+                            }
+                        }
+
                         if let Some(p) = canary_hit {
                             s.last_file_hit = p.clone();
                             let (tampered, entropy) =

@@ -54,6 +54,74 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
     }
     s.watch_dirs = dirs;
 
+    // 保险箱：受保护目录仅保留绝对路径并去重
+    let mut vault_dirs = Vec::new();
+    let mut seen_vault = HashSet::new();
+    let mut dropped_vault = 0usize;
+    for raw in &s.vault_dirs {
+        let d = raw.trim();
+        if d.is_empty() || !PathBuf::from(d).is_absolute() {
+            dropped_vault += 1;
+            continue;
+        }
+        if seen_vault.insert(d.to_string()) && vault_dirs.len() < 30 {
+            vault_dirs.push(d.to_string());
+        }
+    }
+    if dropped_vault > 0 {
+        warnings.push(format!("已忽略 {dropped_vault} 个非绝对保险箱目录"));
+    }
+    s.vault_dirs = vault_dirs;
+
+    // 保险箱白名单进程：去空白、去重、限制长度
+    let mut procs = Vec::new();
+    let mut seen_proc = HashSet::new();
+    for raw in &s.vault_allowed_processes {
+        let name = raw.trim();
+        if name.is_empty() || name.chars().count() > 128 || name.contains(['\n', '\r', '|']) {
+            continue;
+        }
+        if seen_proc.insert(name.to_ascii_lowercase()) && procs.len() < 60 {
+            procs.push(name.to_string());
+        }
+    }
+    s.vault_allowed_processes = procs;
+
+    // 托管业务：名称 / 命令必填，工作目录可空或绝对路径，按名称去重
+    let mut services = Vec::new();
+    let mut seen_svc = HashSet::new();
+    for raw in &s.vault_services {
+        let name = raw.name.trim().to_string();
+        let command = raw.command.trim().to_string();
+        if name.is_empty() || command.is_empty() || name.chars().count() > 64 {
+            continue;
+        }
+        if !seen_svc.insert(name.to_ascii_lowercase()) || services.len() >= 32 {
+            continue;
+        }
+        let work_dir = raw.work_dir.trim().to_string();
+        let work_dir = if work_dir.is_empty() || PathBuf::from(&work_dir).is_absolute() {
+            work_dir
+        } else {
+            String::new()
+        };
+        let args = raw
+            .args
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty() && a.chars().count() <= 512)
+            .take(32)
+            .collect();
+        services.push(crate::model::VaultService {
+            name,
+            command,
+            args,
+            work_dir,
+            auto_start: raw.auto_start,
+        });
+    }
+    s.vault_services = services;
+
     // 勒索后缀：统一小写并确保以 . 开头，仅允许字母数字与下划线
     let mut exts = Vec::new();
     let mut seen_ext = HashSet::new();

@@ -22,6 +22,8 @@ pub struct LicenseInfo {
     pub expires: String,
     pub holder: String,
     pub serial: String,
+    /// 已授权的付费插件模块（vault / business / cluster / unattended），空表示仅基础版
+    pub modules: Vec<String>,
 }
 
 impl LicenseInfo {
@@ -69,6 +71,31 @@ impl LicenseInfo {
             "uninstall" => "卸载/关闭防护授权".to_string(),
             "license" => "正式授权".to_string(),
             other => other.to_string(),
+        }
+    }
+
+    /// 是否包含某个付费插件模块授权（企业版默认包含全部模块）
+    pub fn has_module(&self, module: &str) -> bool {
+        if self.is_uninstall() {
+            return false;
+        }
+        if self.edition == "enterprise" {
+            return true;
+        }
+        self.modules
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(module))
+    }
+
+    /// 模块列表展示
+    pub fn modules_label(&self) -> String {
+        if self.edition == "enterprise" {
+            return "全部插件".to_string();
+        }
+        if self.modules.is_empty() {
+            "基础版（无付费插件）".to_string()
+        } else {
+            self.modules.join(" / ")
         }
     }
 }
@@ -278,6 +305,7 @@ pub fn generate_keypair() -> Result<(String, String), String> {
 }
 
 /// 用私钥签发授权码
+#[allow(clippy::too_many_arguments)]
 pub fn sign_license(
     private_key_b64: &str,
     machine: &str,
@@ -286,20 +314,22 @@ pub fn sign_license(
     expires: &str,
     holder: &str,
     serial: &str,
+    modules: &str,
 ) -> Result<String, String> {
     let pkcs8 = b64url_decode(private_key_b64)?;
     let kp = Ed25519KeyPair::from_pkcs8(&pkcs8)
         .map_err(|_| "授权私钥格式非法".to_string())?;
     let clean = |s: &str| s.replace(['|', '\n', '\r'], " ").trim().to_string();
     let payload = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}",
         clean(machine).to_uppercase(),
         clean(kind),
         clean(edition),
         clean(expires),
         clean(holder),
         clean(serial),
-        "1"
+        "1",
+        clean(modules)
     );
     let sig = kp.sign(payload.as_bytes());
     Ok(format!(
@@ -338,6 +368,15 @@ pub fn verify_code_for_machine(code: &str, machine: &str) -> Result<LicenseInfo,
         expires: fields[3].to_string(),
         holder: fields[4].to_string(),
         serial: fields[5].to_string(),
+        modules: fields
+            .get(7)
+            .map(|m| {
+                m.split(',')
+                    .map(|x| x.trim().to_ascii_lowercase())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     if normalize_machine(&info.machine) != normalize_machine(machine) {
         return Err(format!(
@@ -410,6 +449,7 @@ mod tests {
             "2099-12-31",
             "测试用户",
             "SN-001",
+            "vault,business",
         )
         .unwrap();
         // 通过环境变量注入测试公钥
@@ -433,6 +473,7 @@ mod tests {
             "2000-01-01",
             "",
             "SN-002",
+            "",
         )
         .unwrap();
         assert!(verify_code_for_machine(&expired, machine).is_err());

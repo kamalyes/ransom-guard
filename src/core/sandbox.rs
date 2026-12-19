@@ -16,7 +16,7 @@ use crate::constants::limits::{
 use crate::core::respond::file_guard;
 use crate::core::util::file::sample_file_entropy;
 use crate::core::{selfprotect, watch};
-use crate::model::Shared;
+use crate::model::{Settings, Shared};
 
 /// 单个验证阶段结果
 #[derive(Clone, Debug)]
@@ -434,7 +434,59 @@ pub fn run(json: bool) -> i32 {
         t,
     );
 
-    // 阶段 7：处置闭环（真实挂起 / 恢复 / 结束测试子进程）
+    // 阶段 7：白名单归因（进程名 / 镜像路径匹配）
+    let t = Instant::now();
+    let mut attribution: Option<bool> = None;
+    let mut attribution_detail = "当前平台无法读取进程身份".to_string();
+    if let Some((name, exe)) = crate::platform::process_identity(std::process::id()) {
+        let base = exe
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&exe)
+            .to_string();
+        let mut probe = Settings::default();
+        probe.vault_allowed_processes = vec![base.clone()];
+        let self_allowed = crate::core::vault::writer_allowed(&probe, std::process::id());
+        probe.vault_allowed_processes = vec!["definitely-not-this-process".into()];
+        let other_denied = !crate::core::vault::writer_allowed(&probe, std::process::id());
+        attribution = Some(self_allowed && other_denied);
+        attribution_detail = format!(
+            "进程 {} ({}) · 白名单命中={} · 非白名单拒绝={}",
+            name,
+            base,
+            yes_no(self_allowed),
+            yes_no(other_denied)
+        );
+    }
+    report.push("白名单归因", attribution, attribution_detail, t);
+
+    // 阶段 8：保险箱副本回滚（即使加密已发生，也能还原业务文件）
+    let t = Instant::now();
+    let vault_file = dir.join("业务账套.dat");
+    let original = pseudo_random_bytes(4096, 0xC0FF_EE00_1234_5678);
+    let vault_ok = std::fs::write(&vault_file, &original).is_ok();
+    let remembered = vault_ok && crate::core::vault::remember(&vault_file);
+    let encrypted_payload = pseudo_random_bytes(8192, 0xDEAD_BEEF_9876_5432);
+    let attacked = std::fs::write(&vault_file, &encrypted_payload).is_ok();
+    let restored = crate::core::vault::restore(&vault_file);
+    let same = std::fs::read(&vault_file)
+        .map(|data| data == original)
+        .unwrap_or(false);
+    crate::core::vault::forget(&vault_file);
+    report.push(
+        "保险箱副本回滚",
+        Some(remembered && attacked && restored && same),
+        format!(
+            "建立可信副本={} · 模拟加密覆盖={} · 回滚还原={} · 内容一致={}",
+            yes_no(remembered),
+            yes_no(attacked),
+            yes_no(restored),
+            yes_no(same)
+        ),
+        t,
+    );
+
+    // 阶段 9：处置闭环（真实挂起 / 恢复 / 结束测试子进程）
     let t = Instant::now();
     let response = run_response_stage();
     let response_detail = match response {
@@ -444,7 +496,7 @@ pub fn run(json: bool) -> i32 {
     };
     report.push("挂起与结束处置", response, response_detail, t);
 
-    // 阶段 8：保活自愈（被杀后能否自动拉起）
+    // 阶段 10：保活自愈（被杀后能否自动拉起）
     let t = Instant::now();
     let (registered, detail) = kill_guard_status();
     let installed = selfprotect::is_installed_location();
@@ -460,7 +512,7 @@ pub fn run(json: bool) -> i32 {
         t,
     );
 
-    // 阶段 9：沙箱清理
+    // 阶段 11：沙箱清理
     let t = Instant::now();
     drop(guard);
     let cleaned = !dir.exists();
@@ -494,6 +546,14 @@ fn deny_label(denied: bool) -> &'static str {
         "拒绝"
     } else {
         "放行"
+    }
+}
+
+fn yes_no(v: bool) -> &'static str {
+    if v {
+        "是"
+    } else {
+        "否"
     }
 }
 

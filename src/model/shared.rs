@@ -120,6 +120,10 @@ pub struct Shared {
     pub virus_scanning: bool,
     /// 病毒库最近一次操作结果提示
     pub virus_message: String,
+    /// 保险箱托管业务运行状态（按服务名）
+    pub vault_states: Vec<crate::model::VaultServiceState>,
+    /// 保险箱最近一次操作结果提示
+    pub vault_message: String,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -212,6 +216,8 @@ impl Shared {
             virus_hits: Vec::new(),
             virus_scanning: false,
             virus_message: String::new(),
+            vault_states: Vec::new(),
+            vault_message: String::new(),
             seen: HashSet::new(),
             next_id,
         };

@@ -9,7 +9,7 @@ use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
     collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, sandbox, selfprotect,
-    trial, update, virusdb, watch,
+    trial, update, vault, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -111,7 +111,7 @@ fn run_license_cli(args: &[String]) -> Option<i32> {
         let machine = match flag_value(args, "--machine").filter(|v| !v.starts_with("--")) {
             Some(v) => v,
             None => {
-                eprintln!("用法: ransom-guard --gen-license --machine <机器码> [--key-file <私钥文件>] [--kind license|uninstall] [--edition personal|pro|enterprise] [--days 365] [--holder 名称] [--serial 编号]");
+                eprintln!("用法: ransom-guard --gen-license --machine <机器码> [--key-file <私钥文件>] [--kind license|uninstall] [--edition personal|pro|enterprise] [--days 365] [--holder 名称] [--serial 编号] [--modules vault,business,cluster,unattended]");
                 return Some(2);
             }
         };
@@ -155,8 +155,19 @@ fn run_license_cli(args: &[String]) -> Option<i32> {
         let serial = flag_value(args, "--serial")
             .filter(|v| !v.starts_with("--"))
             .unwrap_or_else(|| chrono::Local::now().format("%Y%m%d%H%M%S").to_string());
-        match license::sign_license(&privkey, &machine, &kind, &edition, &expires, &holder, &serial)
-        {
+        let modules = flag_value(args, "--modules")
+            .filter(|v| !v.starts_with("--"))
+            .unwrap_or_default();
+        match license::sign_license(
+            &privkey,
+            &machine,
+            &kind,
+            &edition,
+            &expires,
+            &holder,
+            &serial,
+            &modules,
+        ) {
             Ok(code) => {
                 println!("{code}");
                 Some(0)
@@ -1060,6 +1071,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // 到期封禁决策自动解除（Decision TTL）
             bouncer::purge_expired(&s2);
+            // 保险箱托管业务状态同步与自动拉起
+            vault::refresh(&s2);
             thread::sleep(Duration::from_secs(2));
             }
         });

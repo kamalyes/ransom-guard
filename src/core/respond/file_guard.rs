@@ -42,7 +42,7 @@ impl GuardDecision {
 /// - 写入或改名为勒索加密后缀：拒绝（删除勒索后缀文件放行，便于清理）
 pub fn decide(
     settings: &Settings,
-    _pid: u32,
+    pid: u32,
     action: &str,
     path: &str,
     target: Option<&str>,
@@ -62,6 +62,22 @@ pub fn decide(
     }
     let path = path.trim();
     let target = target.map(str::trim).filter(|t| !t.is_empty());
+
+    // 保险箱：受保护业务目录只允许白名单进程写入（金蝶云 / Redis / 数据库等）
+    if crate::core::vault::enabled(settings) && !path.is_empty()
+        && crate::core::vault::is_vault_path(settings, Path::new(path))
+        && !crate::core::vault::writer_allowed(settings, pid)
+    {
+        return GuardDecision::deny("保险箱目录：进程不在写入白名单");
+    }
+    if let Some(t) = target {
+        if crate::core::vault::enabled(settings)
+            && crate::core::vault::is_vault_path(settings, Path::new(t))
+            && !crate::core::vault::writer_allowed(settings, pid)
+        {
+            return GuardDecision::deny("保险箱目录：拒绝未授权进程写入");
+        }
+    }
 
     // 诱饵蜜罐：源路径或改名目标路径任一命中即拒绝
     if !path.is_empty() && is_canary_path(Path::new(path)) {

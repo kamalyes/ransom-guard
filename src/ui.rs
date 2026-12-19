@@ -455,6 +455,7 @@ enum Tab {
     Process,
     Behavior,
     Network,
+    Vault,
     Response,
     Settings,
 }
@@ -543,7 +544,7 @@ struct ShotScene {
     kind: ShotKind,
 }
 
-const DOC_SHOT_SCENES: [ShotScene; 15] = [
+const DOC_SHOT_SCENES: [ShotScene; 16] = [
     // 顺序与左侧导航从上到下完全一致
     ShotScene { name: "01-overview", kind: ShotKind::Png },
     ShotScene { name: "02-flow", kind: ShotKind::Png },
@@ -555,8 +556,9 @@ const DOC_SHOT_SCENES: [ShotScene; 15] = [
     ShotScene { name: "08-virus", kind: ShotKind::Png },
     ShotScene { name: "09-behavior", kind: ShotKind::Png },
     ShotScene { name: "10-network", kind: ShotKind::Png },
-    ShotScene { name: "11-response", kind: ShotKind::Png },
-    ShotScene { name: "12-settings", kind: ShotKind::Png },
+    ShotScene { name: "11-vault", kind: ShotKind::Png },
+    ShotScene { name: "12-response", kind: ShotKind::Png },
+    ShotScene { name: "13-settings", kind: ShotKind::Png },
     ShotScene {
         name: "demo-bigscreen",
         kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
@@ -681,6 +683,9 @@ struct Data {
     virus_hits: Vec<VirusHit>,
     virus_scanning: bool,
     virus_message: String,
+    /// 保险箱托管业务运行状态与最近操作提示
+    vault_states: Vec<VaultServiceState>,
+    vault_message: String,
 }
 
 pub struct RansomGuardApp {
@@ -751,6 +756,15 @@ pub struct RansomGuardApp {
     virus_url_input: String,
     virus_import_input: String,
     virus_key_input: String,
+    /// 保险箱受保护目录与白名单进程文本（每行一个）
+    vault_dirs_text: String,
+    vault_procs_text: String,
+    /// 新增托管业务表单
+    vault_new_name: String,
+    vault_new_cmd: String,
+    vault_new_args: String,
+    vault_new_dir: String,
+    vault_new_auto: bool,
     /// 首次启动引导当前步骤；None 表示不展示
     onboarding: Option<usize>,
     /// 体验期结束后的激活弹窗（可先稍后处理，再从顶栏重新打开）
@@ -808,6 +822,8 @@ impl RansomGuardApp {
             None
         };
         let virus_url_default = settings.virus_update_url.clone();
+        let vault_dirs_default = settings.vault_dirs.join("\n");
+        let vault_procs_default = settings.vault_allowed_processes.join("\n");
         let mut app = Self {
             shared,
             tab: Tab::Overview,
@@ -856,6 +872,13 @@ impl RansomGuardApp {
             virus_url_input: virus_url_default,
             virus_import_input: String::new(),
             virus_key_input: String::new(),
+            vault_dirs_text: vault_dirs_default,
+            vault_procs_text: vault_procs_default,
+            vault_new_name: String::new(),
+            vault_new_cmd: String::new(),
+            vault_new_args: String::new(),
+            vault_new_dir: String::new(),
+            vault_new_auto: true,
             onboarding,
             trial_gate,
             trial_code: String::new(),
@@ -996,8 +1019,9 @@ impl RansomGuardApp {
             7 => Tab::Virus,
             8 => Tab::Behavior,
             9 => Tab::Network,
-            10 => Tab::Response,
-            11 => Tab::Settings,
+            10 => Tab::Vault,
+            11 => Tab::Response,
+            12 => Tab::Settings,
             _ => Tab::Overview,
         };
         // 活动监视页：选中本进程，展示详情面板与挂起 / 恢复入口
@@ -1008,10 +1032,10 @@ impl RansomGuardApp {
             self.proc_only_abnormal = false;
         }
         match idx {
-            12 => {
+            13 => {
                 self.big_screen = true;
             }
-            13 => {
+            14 => {
                 self.lock_cleared_for = 0;
                 // 截图用：注入一条真实结构的勒索告警，展示「勒索现场」（仅截图模式触发）
                 let pid = std::process::id();
@@ -1027,7 +1051,7 @@ impl RansomGuardApp {
                     "doc-shot-ransom-scene".to_string(),
                 );
             }
-            14 => {
+            15 => {
                 // 彩蛋截图：关闭大屏红色预警分支，让暴走彩蛋遮罩可展示
                 self.settings_draft.shield_enabled = false;
                 self.big_screen = true;
@@ -1248,6 +1272,8 @@ impl RansomGuardApp {
             virus_hits: g.virus_hits.clone(),
             virus_scanning: g.virus_scanning,
             virus_message: g.virus_message.clone(),
+            vault_states: g.vault_states.clone(),
+            vault_message: g.vault_message.clone(),
         }
     }
 
@@ -4119,6 +4145,422 @@ impl RansomGuardApp {
         }
     }
 
+    /// 保险箱：受保护业务目录白名单 + 托管业务进程（金蝶云 / Redis 等）
+    fn tab_vault(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let vault_ok = crate::core::plugin::enabled(&self.settings_draft, "vault");
+        let business_ok = crate::core::plugin::enabled(&self.settings_draft, "business");
+        let lines = |text: &str| -> Vec<String> {
+            text.split(['\n', ',', ';'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("保险箱").size(20.0).strong());
+            ui.label(
+                RichText::new("业务目录写入白名单 + 业务进程托管")
+                    .size(12.0)
+                    .color(c_muted()),
+            );
+            chip(
+                ui,
+                if vault_ok { "保险箱已授权" } else { "保险箱未授权" },
+                if vault_ok { c_green() } else { c_red() },
+            );
+            chip(
+                ui,
+                if business_ok { "业务托管已授权" } else { "业务托管未授权" },
+                if business_ok { c_green() } else { c_red() },
+            );
+        });
+        ui.label(
+            RichText::new(
+                "只有白名单进程可以写入受保护目录；其它进程写入会立即产生严重告警，接入 ESF AUTH 后由内核直接拒绝",
+            )
+            .size(11.5)
+            .color(c_muted()),
+        );
+        ui.add_space(10.0);
+
+        if !vault_ok {
+            let mut activate = false;
+            card(ui, "插件未激活", |ui| {
+                ui.label(
+                    RichText::new(
+                        "保险箱与业务托管属于付费插件：公开版可查看与配置，但需要包含 vault / business 模块的激活码才会实际拦截与托管",
+                    )
+                    .size(12.0)
+                    .color(c_text()),
+                );
+                ui.add_space(4.0);
+                field_hint(
+                    ui,
+                    "激活方式：在「防护设置 → 授权与体验期」粘贴授权码；企业版授权默认包含全部插件",
+                );
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("前往激活").size(12.0).strong())
+                            .fill(c_accent())
+                            .rounding(Rounding::same(7.0)),
+                    )
+                    .clicked()
+                {
+                    activate = true;
+                }
+            });
+            if activate {
+                self.trial_gate = true;
+            }
+            ui.add_space(10.0);
+        }
+
+        let mut save = false;
+        card(ui, "保险箱策略", |ui| {
+            ui.add_enabled_ui(vault_ok, |ui| {
+                ui.checkbox(
+                    &mut self.settings_draft.vault_enabled,
+                    "启用保险箱（未授权时仅保存配置，不执行拦截）",
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("受保护目录（每行一个绝对路径）").size(11.5).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.vault_dirs_text)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("例如 /data/kingdee 或 D:\\Kingdee\\Data"),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("允许写入的进程白名单（每行一个进程名）").size(11.5).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.vault_procs_text)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("例如 redis-server、mysqld.exe、K3CloudManager.exe、w3wp.exe"),
+                );
+                field_hint(
+                    ui,
+                    "白名单为空时任何进程写入都会告警；建议填写完整可执行路径，纯进程名可能被同名程序伪装；未授权写入会先冻结进程再从可信副本回滚",
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                save = ui
+                    .add(
+                        egui::Button::new(RichText::new("保存保险箱配置").size(12.0).strong())
+                            .fill(c_accent())
+                            .rounding(Rounding::same(7.0)),
+                    )
+                    .on_hover_text("写入配置文件；保险箱开关与白名单立即生效，监控目录需重启后生效")
+                    .clicked();
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("立即创建可信副本").size(11.5))
+                            .fill(c_card2())
+                            .stroke(Stroke::new(1.0_f32, c_border()))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("为受保护目录内现有文件建立回滚副本，未授权写入后可一键还原")
+                    .clicked()
+                {
+                    let n = crate::core::vault::baseline_now(&self.shared);
+                    self.show_toast(
+                        if n > 0 {
+                            format!("已为 {n} 个业务文件建立可信副本")
+                        } else {
+                            "没有可建立副本的文件（需启用保险箱并完成授权）".to_string()
+                        },
+                        n == 0,
+                    );
+                }
+            });
+        });
+        if save {
+            let mut clean = self.settings_draft.clone();
+            clean.vault_dirs = lines(&self.vault_dirs_text);
+            clean.vault_allowed_processes = lines(&self.vault_procs_text);
+            let warnings = sanitize_settings(&mut clean);
+            match save_settings(&clean) {
+                Ok(()) => {
+                    self.settings_draft = clean.clone();
+                    self.vault_dirs_text = clean.vault_dirs.join("\n");
+                    self.vault_procs_text = clean.vault_allowed_processes.join("\n");
+                    self.shared.lock().unwrap().settings = clean;
+                    self.show_toast(
+                        format!(
+                            "保险箱配置已保存{}",
+                            if warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!("（{}）", warnings.join("；"))
+                            }
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => self.show_toast(format!("保存保险箱配置失败：{e}"), true),
+            }
+        }
+
+        ui.add_space(10.0);
+        let mut action: Option<(bool, String)> = None;
+        let mut remove: Option<usize> = None;
+        let mut add_preset: Option<usize> = None;
+        let mut add_custom = false;
+        let services = self.settings_draft.vault_services.clone();
+        card(ui, "托管业务", |ui| {
+            ui.label(
+                RichText::new("由本程序拉起并监控业务进程；异常退出后自动重启")
+                    .size(11.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (i, p) in crate::core::vault::PRESETS.iter().enumerate() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(format!("添加 {}", p.name)).size(11.5))
+                                .fill(c_card2())
+                                .stroke(Stroke::new(1.0_f32, c_border()))
+                                .rounding(Rounding::same(6.0)),
+                        )
+                        .on_hover_text(p.note)
+                        .clicked()
+                    {
+                        add_preset = Some(i);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            if services.is_empty() {
+                ui.label(
+                    RichText::new("还没有托管业务，可用上方模板一键添加")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+            }
+            for (i, svc) in services.iter().enumerate() {
+                let state = d.vault_states.iter().find(|s| s.name == svc.name);
+                let running = state.map(|s| s.running).unwrap_or(false);
+                egui::Frame::none()
+                    .fill(c_card2())
+                    .rounding(Rounding::same(9.0))
+                    .stroke(Stroke::new(1.0_f32, c_border()))
+                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&svc.name).size(13.0).strong().color(c_text()));
+                            chip(
+                                ui,
+                                if running { "运行中" } else { "未运行" },
+                                if running { c_green() } else { c_muted() },
+                            );
+                            if let Some(st) = state {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}{}",
+                                        st.status,
+                                        if st.restarts > 0 {
+                                            format!(" · 自动拉起 {} 次", st.restarts)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ))
+                                    .size(10.5)
+                                    .color(c_muted()),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if running { "停止" } else { "启动" })
+                                                .size(11.5),
+                                        )
+                                        .fill(if running { with_alpha(c_red(), 40) } else { c_card() })
+                                        .stroke(Stroke::new(1.0_f32, c_border()))
+                                        .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some((!running, svc.name.clone()));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("移除").size(11.0))
+                                            .fill(c_card())
+                                            .stroke(Stroke::new(1.0_f32, c_border()))
+                                            .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · 工作目录 {} · 自动启动 {}",
+                                truncate(&svc.display(), 90),
+                                if svc.work_dir.is_empty() { "-" } else { &svc.work_dir },
+                                if svc.auto_start { "是" } else { "否" }
+                            ))
+                            .size(10.0)
+                            .color(c_muted()),
+                        );
+                    });
+                ui.add_space(6.0);
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("添加自定义业务").size(11.5).color(c_muted()));
+            ui.horizontal_wrapped(|ui| {
+                let w = (ui.available_width() - 260.0).clamp(90.0, 160.0);
+                text_input(ui, &mut self.vault_new_name, "名称", w);
+                text_input(ui, &mut self.vault_new_cmd, "可执行文件路径", w * 1.6);
+                text_input(ui, &mut self.vault_new_args, "参数（空格分隔）", w * 1.4);
+                text_input(ui, &mut self.vault_new_dir, "工作目录（可空）", w);
+                ui.checkbox(&mut self.vault_new_auto, "自启");
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("添加").size(11.5).strong())
+                            .fill(c_accent())
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .clicked()
+                {
+                    add_custom = true;
+                }
+            });
+        });
+
+        if let Some(i) = add_preset {
+            let p = crate::core::vault::PRESETS[i];
+            if !self
+                .settings_draft
+                .vault_services
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(p.name))
+            {
+                self.settings_draft.vault_services.push(VaultService {
+                    name: p.name.to_string(),
+                    command: p.command.to_string(),
+                    args: p.args.iter().map(|a| a.to_string()).collect(),
+                    work_dir: String::new(),
+                    auto_start: true,
+                });
+                for proc in p.processes {
+                    if !self
+                        .settings_draft
+                        .vault_allowed_processes
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(proc))
+                    {
+                        self.settings_draft
+                            .vault_allowed_processes
+                            .push((*proc).to_string());
+                    }
+                }
+                self.vault_procs_text =
+                    self.settings_draft.vault_allowed_processes.join("\n");
+                self.show_toast(format!("已添加 {} 模板，请按实际安装路径修改后保存", p.name), false);
+            } else {
+                self.show_toast(format!("{} 已在托管列表中", p.name), true);
+            }
+        }
+        if add_custom {
+            let name = self.vault_new_name.trim().to_string();
+            let cmd = self.vault_new_cmd.trim().to_string();
+            if name.is_empty() || cmd.is_empty() {
+                self.show_toast("请填写业务名称与可执行文件路径", true);
+            } else if self
+                .settings_draft
+                .vault_services
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&name))
+            {
+                self.show_toast(format!("{name} 已在托管列表中"), true);
+            } else {
+                self.settings_draft.vault_services.push(VaultService {
+                    name,
+                    command: cmd,
+                    args: self
+                        .vault_new_args
+                        .split_whitespace()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    work_dir: self.vault_new_dir.trim().to_string(),
+                    auto_start: self.vault_new_auto,
+                });
+                self.vault_new_name.clear();
+                self.vault_new_cmd.clear();
+                self.vault_new_args.clear();
+                self.vault_new_dir.clear();
+                self.show_toast("已添加自定义业务，保存保险箱配置后生效", false);
+            }
+        }
+        if let Some(i) = remove {
+            if i < self.settings_draft.vault_services.len() {
+                let name = self.settings_draft.vault_services.remove(i).name;
+                self.show_toast(format!("已移除 {name}，保存后生效"), false);
+            }
+        }
+        if let Some((start, name)) = action {
+            let result = if start {
+                crate::core::vault::start(&self.shared, &name)
+            } else {
+                crate::core::vault::stop(&self.shared, &name)
+            };
+            match result {
+                Ok(msg) => self.show_toast(msg, false),
+                Err(e) => self.show_toast(e, true),
+            }
+        }
+
+        ui.add_space(10.0);
+        card(ui, "最近保险箱拦截", |ui| {
+            let hits: Vec<&Alert> = d
+                .alerts
+                .iter()
+                .filter(|a| a.category == "保险箱")
+                .take(6)
+                .collect();
+            if hits.is_empty() {
+                ui.label(
+                    RichText::new("暂无未授权写入记录")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+            }
+            for a in hits {
+                ui.horizontal_wrapped(|ui| {
+                    chip(ui, a.severity.label(), severity_color(a.severity));
+                    ui.label(RichText::new(&a.time).size(10.5).color(c_muted()));
+                    ui.label(RichText::new(&a.title).size(11.5).color(c_text()));
+                });
+                ui.label(RichText::new(truncate(&a.detail, 160)).size(10.5).color(c_muted()));
+                ui.add_space(4.0);
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "运行状态：{} · 最近操作：{}",
+                if d.vault_states.iter().any(|s| s.running) {
+                    "托管业务运行中"
+                } else {
+                    "暂无托管业务运行"
+                },
+                if d.vault_message.is_empty() {
+                    "-"
+                } else {
+                    &d.vault_message
+                }
+            ))
+            .size(10.5)
+            .color(c_muted()),
+        );
+    }
+
     fn tab_network(&mut self, ui: &mut egui::Ui, d: &Data) {
         let confirm = &mut self.confirm;
         ui.horizontal(|ui| {
@@ -6048,6 +6490,7 @@ impl RansomGuardApp {
                     if !info.serial.is_empty() {
                         extra.push(format!("编号 {}", info.serial));
                     }
+                    extra.push(format!("插件 {}", info.modules_label()));
                     extra.push(format!("绑定机器 {}", info.machine));
                     ui.label(RichText::new(extra.join(" · ")).size(11.0).color(c_muted()));
                 }
@@ -6059,6 +6502,23 @@ impl RansomGuardApp {
                     );
                 }
             }
+            ui.add_space(6.0);
+            ui.label(RichText::new("插件授权").size(11.5).color(c_muted()));
+            ui.horizontal_wrapped(|ui| {
+                for p in crate::core::plugin::PLUGINS {
+                    if p.free {
+                        chip(ui, &format!("{} · 免费", p.name), c_green());
+                    } else if crate::core::plugin::enabled(&self.settings_draft, p.key) {
+                        chip(ui, &format!("{} · 已授权", p.name), c_green());
+                    } else {
+                        chip(ui, &format!("{} · 需激活码", p.name), c_red());
+                    }
+                }
+            });
+            field_hint(
+                ui,
+                "保险箱 vault / 业务托管 business / 集群 cluster / 无人值守 unattended 按模块授权，企业版默认包含全部",
+            );
             ui.add_space(6.0);
             ui.label(
                 RichText::new("授权码（RG1.xxx.xxx，离线 Ed25519 签名，绑定机器码与有效期）")
@@ -8707,6 +9167,21 @@ impl RansomGuardApp {
                 nav_item(
                     ui,
                     &mut self.tab,
+                    Tab::Vault,
+                    "保险箱",
+                    if d.vault_states.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "{}",
+                            d.vault_states.iter().filter(|s| s.running).count()
+                        )
+                    },
+                    "受保护业务目录 + 托管金蝶云 / Redis 等业务进程",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
                     Tab::Response,
                     "响应记录",
                     String::new(),
@@ -9000,6 +9475,7 @@ impl RansomGuardApp {
                                     Tab::Virus => self.tab_virus(ui, &d),
                                     Tab::Behavior => self.tab_behavior(ui, &d),
                                     Tab::Network => self.tab_network(ui, &d),
+                                    Tab::Vault => self.tab_vault(ui, &d),
                                     Tab::Response => self.tab_response(ui, &d),
                                     Tab::Settings => self.tab_settings(ui),
                                 }
@@ -12946,9 +13422,19 @@ fn draw_nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
             }
         }
         Tab::Network => {
-            p.circle_stroke(c, 6.0, s);
-            p.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], s);
+            p.circle_stroke(c + egui::vec2(0.0, 0.0), 6.0, s);
             p.line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(0.0, 6.0)], s);
+            p.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], s);
+        }
+        Tab::Vault => {
+            // 保险箱：锁体 + 锁梁
+            p.rect_stroke(
+                egui::Rect::from_center_size(c + egui::vec2(0.0, 2.5), egui::vec2(10.0, 8.0)),
+                Rounding::same(2.0),
+                s,
+            );
+            p.circle_stroke(c + egui::vec2(0.0, -4.0), 3.2, s);
+            p.circle_filled(c + egui::vec2(0.0, 2.0), 1.3, col);
         }
         Tab::Response => {
             p.circle_stroke(c, 6.0, s);
@@ -13900,6 +14386,13 @@ mod layout_tests {
             virus_url_input: String::new(),
             virus_import_input: String::new(),
             virus_key_input: String::new(),
+            vault_dirs_text: String::new(),
+            vault_procs_text: String::new(),
+            vault_new_name: String::new(),
+            vault_new_cmd: String::new(),
+            vault_new_args: String::new(),
+            vault_new_dir: String::new(),
+            vault_new_auto: true,
             onboarding: None,
             trial_gate: false,
             trial_code: String::new(),

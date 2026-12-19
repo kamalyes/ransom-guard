@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::vault::VaultService;
 use crate::constants::extensions::DEFAULT_WATCH_EXTS;
 use crate::constants::limits::{BLOCK_TTL_DEFAULT, BURST_THRESHOLD_DEFAULT};
 use crate::constants::network::DEFAULT_BLACKLIST;
@@ -107,6 +108,14 @@ pub struct Settings {
     pub update_notify: bool,
     /// 登录后自动打开界面（后台守护由安装脚本注册，始终开机自启）
     pub launch_ui_at_login: bool,
+    /// 保险箱：启用受保护业务目录（需授权版 vault 插件）
+    pub vault_enabled: bool,
+    /// 保险箱受保护目录：只有白名单进程可写入
+    pub vault_dirs: Vec<String>,
+    /// 允许写入保险箱目录的进程名白名单（不区分大小写）
+    pub vault_allowed_processes: Vec<String>,
+    /// 托管业务：由本程序拉起并监控的业务进程（金蝶云 / Redis 等）
+    pub vault_services: Vec<VaultService>,
     /// 病毒库自动更新开关
     pub virus_auto_update: bool,
     /// 病毒库在线地址（可多个，逗号分隔；支持 RGUP1 签名包）
@@ -171,6 +180,10 @@ impl Default for Settings {
             update_auto_relaunch: false,
             update_notify: true,
             launch_ui_at_login: true,
+            vault_enabled: false,
+            vault_dirs: Vec::new(),
+            vault_allowed_processes: Vec::new(),
+            vault_services: Vec::new(),
             virus_auto_update: false,
             virus_update_url: String::new(),
             virus_update_hours: 24,
