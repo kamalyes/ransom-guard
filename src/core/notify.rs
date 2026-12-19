@@ -1,6 +1,7 @@
 //! 告警外发通知 / Alert notifications via DingTalk & WeCom webhooks
 
 use crate::core::http;
+use crate::core::update;
 use crate::model::*;
 
 fn hostname() -> String {
@@ -140,9 +141,128 @@ pub fn preview_alert() -> Alert {
     }
 }
 
+/// 升级事件通知正文（钉钉 Markdown）
+pub fn render_update_dingtalk(event: &str, info: &update::UpdateInfo, machine: &str) -> String {
+    format!(
+        "### RansomGuard 版本更新 · v{}\n\n- **事件**: {}\n- **当前版本**: v{}\n- **最新版本**: v{}\n- **升级策略**: {}\n- **主机**: {}\n- **机器码**: {}\n\n**更新摘要**\n\n{}\n\n> 下载页：{}",
+        info.latest,
+        event,
+        info.current,
+        info.latest,
+        if info.required { "强制升级" } else { "可选升级" },
+        hostname(),
+        machine,
+        update_notes(info),
+        info.page_url
+    )
+}
+
+/// 升级事件通知正文（企业微信 Markdown）
+pub fn render_update_wecom(event: &str, info: &update::UpdateInfo, machine: &str) -> String {
+    format!(
+        "**RansomGuard 版本更新 · v{}**\n> 事件：{}\n> 当前版本：v{}\n> 最新版本：v{}\n> 升级策略：{}\n> 主机：{}\n> 机器码：{}\n\n**更新摘要**\n{}\n\n> 下载页：{}",
+        info.latest,
+        event,
+        info.current,
+        info.latest,
+        if info.required { "强制升级" } else { "可选升级" },
+        hostname(),
+        machine,
+        update_notes(info),
+        info.page_url
+    )
+}
+
+fn update_notes(info: &update::UpdateInfo) -> String {
+    let notes = info.notes.trim();
+    if notes.is_empty() {
+        "（无更新说明）".to_string()
+    } else {
+        truncate_chars(notes, 800)
+    }
+}
+
+/// 发送钉钉升级通知
+pub fn send_update_dingtalk(
+    webhook: &str,
+    event: &str,
+    info: &update::UpdateInfo,
+    machine: &str,
+) -> Result<String, String> {
+    let url = webhook.trim();
+    if url.is_empty() {
+        return Err("钉钉 webhook 为空".into());
+    }
+    let text = render_update_dingtalk(event, info, machine);
+    let body = serde_json::json!({
+        "msgtype": "markdown",
+        "markdown": { "title": "RansomGuard 版本更新", "text": text }
+    });
+    let resp = http::post_json(url, &[], &body, 256 * 1024).map_err(|e| format!("钉钉{e}"))?;
+    let status = resp.status;
+    let resp_text = resp.text();
+    if (200..300).contains(&status) && resp_text.contains("\"errcode\":0") {
+        Ok("钉钉升级通知成功".into())
+    } else {
+        Err(format!("钉钉返回异常: HTTP {status} {resp_text}"))
+    }
+}
+
+/// 发送企业微信升级通知
+pub fn send_update_wecom(
+    webhook: &str,
+    event: &str,
+    info: &update::UpdateInfo,
+    machine: &str,
+) -> Result<String, String> {
+    let url = webhook.trim();
+    if url.is_empty() {
+        return Err("企业微信 webhook 为空".into());
+    }
+    let content = render_update_wecom(event, info, machine);
+    let body = serde_json::json!({
+        "msgtype": "markdown",
+        "markdown": { "content": content }
+    });
+    let resp = http::post_json(url, &[], &body, 256 * 1024).map_err(|e| format!("企业微信{e}"))?;
+    let status = resp.status;
+    let resp_text = resp.text();
+    if (200..300).contains(&status) && resp_text.contains("\"errcode\":0") {
+        Ok("企业微信升级通知成功".into())
+    } else {
+        Err(format!("企业微信返回异常: HTTP {status} {resp_text}"))
+    }
+}
+
+/// 升级事件（发现新版本 / 开始自动升级 / 升级完成）按配置异步推送
+pub fn maybe_notify_update(settings: &Settings, event: &str, info: &update::UpdateInfo) {
+    if !settings.notify_enabled || !settings.update_notify || settings.demo {
+        return;
+    }
+    let ding = settings.dingtalk_webhook.trim().to_string();
+    let wecom = settings.wecom_webhook.trim().to_string();
+    if ding.is_empty() && wecom.is_empty() {
+        return;
+    }
+    let info = info.clone();
+    let event = event.to_string();
+    let machine = crate::core::license::current_machine_code();
+    std::thread::spawn(move || {
+        if !ding.is_empty() {
+            if let Err(e) = send_update_dingtalk(&ding, &event, &info, &machine) {
+                crate::core::audit::append_audit(&format!("notify: 钉钉升级通知失败: {e}"));
+            }
+        }
+        if !wecom.is_empty() {
+            if let Err(e) = send_update_wecom(&wecom, &event, &info, &machine) {
+                crate::core::audit::append_audit(&format!("notify: 企业微信升级通知失败: {e}"));
+            }
+        }
+    });
+}
+
 /// 设置页“发送测试”使用：向指定通道发送一条测试消息
-pub fn send_test(settings: &Settings, which: &str) -> Result<String, String> {
-    let alert = Alert {
+pub fn send_test(settings: &Settings, which: &str) -> Result<String, String> {    let alert = Alert {
         id: 0,
         time: chrono::Local::now().format("%H:%M:%S").to_string(),
         severity: Severity::High,
@@ -165,6 +285,31 @@ pub fn send_test(settings: &Settings, which: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_templates_render_versions_and_strategy() {
+        let info = update::UpdateInfo {
+            current: "0.2.0".into(),
+            latest: "0.3.0".into(),
+            published_at: "2026-12-20T00:00:00Z".into(),
+            notes: "修复若干问题".into(),
+            page_url: update::RELEASES_PAGE.into(),
+            asset: None,
+            required: true,
+            sha256: String::new(),
+            signed: true,
+        };
+        let ding = render_update_dingtalk("发现新版本", &info, "C6A4-EAB9");
+        assert!(ding.contains("v0.3.0"));
+        assert!(ding.contains("发现新版本"));
+        assert!(ding.contains("强制升级"));
+        assert!(ding.contains("C6A4-EAB9"));
+        assert!(ding.contains("修复若干问题"));
+        let wecom = render_update_wecom("升级完成", &info, "C6A4-EAB9");
+        assert!(wecom.contains("升级完成"));
+        assert!(wecom.contains("最新版本：v0.3.0"));
+        assert!(wecom.contains("机器码：C6A4-EAB9"));
+    }
 
     #[test]
     fn preview_templates_render_alert_fields() {

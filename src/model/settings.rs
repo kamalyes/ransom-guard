@@ -101,6 +101,10 @@ pub struct Settings {
     pub update_post_hook: String,
     /// 发现验签过的更新时自动下载并安装（断点续传 + SHA256 校验）
     pub update_auto_install: bool,
+    /// 安装完成后自动重启（配合自动安装可实现全程无人值守升级）
+    pub update_auto_relaunch: bool,
+    /// 发现新版本 / 开始自动升级 / 升级完成时推送钉钉 / 企业微信（复用通知通道）
+    pub update_notify: bool,
     /// 病毒库自动更新开关
     pub virus_auto_update: bool,
     /// 病毒库在线地址（可多个，逗号分隔；支持 RGUP1 签名包）
@@ -162,6 +166,8 @@ impl Default for Settings {
             update_pre_hook: String::new(),
             update_post_hook: String::new(),
             update_auto_install: false,
+            update_auto_relaunch: false,
+            update_notify: true,
             virus_auto_update: false,
             virus_update_url: String::new(),
             virus_update_hours: 24,

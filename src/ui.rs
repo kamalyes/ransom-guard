@@ -760,6 +760,14 @@ pub struct RansomGuardApp {
     update_state: Arc<Mutex<UpdateState>>,
     /// 本次运行是否已自动拉起过升级，避免每帧重复触发
     auto_upgrade_started: bool,
+    /// 本次运行已推送过升级通知的版本号，避免重复打扰
+    update_notified: Option<String>,
+    /// 升级完成通知是否已推送
+    upgrade_done_notified: bool,
+    /// 自动重启的倒计时起点（安装完成后设置）
+    auto_relaunch_at: Option<Instant>,
+    /// 最近一次发现的更新信息（升级完成后通知复用）
+    last_update_info: Option<update::UpdateInfo>,
     /// 勒索现场当前展示的告警 ID 与进入时间（用于入场动画）
     ransom_shown_for: u64,
     ransom_since: Instant,
@@ -852,6 +860,10 @@ impl RansomGuardApp {
             trial_code: String::new(),
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             auto_upgrade_started: false,
+            update_notified: None,
+            upgrade_done_notified: false,
+            auto_relaunch_at: None,
+            last_update_info: None,
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,
@@ -6633,7 +6645,20 @@ impl RansomGuardApp {
                             .color(c_yellow()),
                     );
                 }
-                UpdateState::Installing(p) => draw_update_progress(ui, p),
+                UpdateState::Installing(p) => {
+                    draw_update_progress(ui, p);
+                    if p.done && self.settings_draft.update_auto_relaunch {
+                        let left = self
+                            .auto_relaunch_at
+                            .map(|at| at.saturating_duration_since(Instant::now()).as_secs())
+                            .unwrap_or(0);
+                        ui.label(
+                            RichText::new(format!("无人值守：{left} 秒后自动重启并启用新版本"))
+                                .size(10.5)
+                                .color(c_accent()),
+                        );
+                    }
+                }
                 UpdateState::UpgradeFailed(e) => {
                     ui.label(
                         RichText::new(format!("升级失败：{e}"))
@@ -6685,6 +6710,21 @@ impl RansomGuardApp {
                 ui.checkbox(&mut self.settings_draft.update_auto_install, "自动安装已验签更新");
                 ui.label(
                     RichText::new("下载断点续传，SHA256 通过后才安装")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.settings_draft.update_auto_relaunch,
+                    "安装完成后自动重启",
+                );
+                ui.checkbox(
+                    &mut self.settings_draft.update_notify,
+                    "发现更新时推送钉钉 / 企业微信",
+                );
+                ui.label(
+                    RichText::new("依赖通知总开关，两项同开即全程无人值守")
                         .size(10.5)
                         .color(c_muted()),
                 );
@@ -6828,20 +6868,75 @@ impl eframe::App for RansomGuardApp {
         if self.doc_shots.is_some() {
             self.doc_shots_step(ctx);
         }
+        // 发现新版本：按配置主动推送一次（每个版本每次运行只推一次）
+        let available = self.update_state.lock().ok().and_then(|g| match &*g {
+            UpdateState::Available(info) => Some(info.clone()),
+            _ => None,
+        });
+        if let Some(info) = &available {
+            self.last_update_info = Some(info.clone());
+            if self.update_notified.as_deref() != Some(info.latest.as_str()) {
+                self.update_notified = Some(info.latest.clone());
+                if self.settings_draft.update_notify
+                    && self.settings_draft.notify_enabled
+                    && !self.settings_draft.demo
+                {
+                    let event = if self.settings_draft.update_auto_install && update::installable(info)
+                    {
+                        "开始自动升级"
+                    } else {
+                        "发现新版本"
+                    };
+                    let settings = self.settings_draft.clone();
+                    let info = info.clone();
+                    std::thread::spawn(move || notify::maybe_notify_update(&settings, event, &info));
+                }
+            }
+        }
         // 自动安装：仅对本机开放的验签更新触发一次，避免每帧重复启动
         if self.settings_draft.update_auto_install
             && !self.auto_upgrade_started
             && !self.settings_draft.demo
         {
-            let pending = self.update_state.lock().ok().and_then(|g| match &*g {
-                UpdateState::Available(info) if update::installable(info) => Some(info.clone()),
-                _ => None,
-            });
-            if let Some(info) = pending {
+            if let Some(info) = available.clone().filter(|i| update::installable(i)) {
                 self.auto_upgrade_started = true;
                 self.show_toast(format!("发现新版本 v{}，开始自动升级", info.latest), false);
                 self.spawn_upgrade(info);
             }
+        }
+        // 升级完成：推送通知，并按配置无人值守重启
+        let install_done = self
+            .update_state
+            .lock()
+            .ok()
+            .map(|g| matches!(&*g, UpdateState::Installing(p) if p.done))
+            .unwrap_or(false);
+        if install_done {
+            if !self.upgrade_done_notified {
+                self.upgrade_done_notified = true;
+                if self.settings_draft.update_notify
+                    && self.settings_draft.notify_enabled
+                    && !self.settings_draft.demo
+                {
+                    if let Some(info) = self.last_update_info.clone() {
+                        let settings = self.settings_draft.clone();
+                        std::thread::spawn(move || {
+                            notify::maybe_notify_update(&settings, "升级完成", &info)
+                        });
+                    }
+                }
+            }
+            if self.settings_draft.update_auto_relaunch {
+                let at = *self
+                    .auto_relaunch_at
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
+                if Instant::now() >= at {
+                    update::relaunch();
+                }
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        } else {
+            self.auto_relaunch_at = None;
         }
         let _ = self.draw_with_scroll_metrics(ctx);
     }
@@ -13681,6 +13776,10 @@ mod layout_tests {
             trial_code: String::new(),
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             auto_upgrade_started: false,
+            update_notified: None,
+            upgrade_done_notified: false,
+            auto_relaunch_at: None,
+            last_update_info: None,
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,

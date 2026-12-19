@@ -214,6 +214,11 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
         warnings.push("自动安装只对签名升级清单生效，已关闭自动安装".into());
         s.update_auto_install = false;
     }
+    // 自动重启依赖自动安装，单独开启没有意义
+    if s.update_auto_relaunch && !s.update_auto_install {
+        warnings.push("自动重启需要同时开启自动安装，已关闭自动重启".into());
+        s.update_auto_relaunch = false;
+    }
     // 病毒库自动更新：地址逐条校验，越界间隔回退 24 小时
     s.virus_update_url = s
         .virus_update_url
@@ -361,6 +366,22 @@ mod tests {
         let warnings = sanitize_settings(&mut s2);
         assert!(!s2.update_auto_install);
         assert!(warnings.iter().any(|w| w.contains("自动安装")));
+
+        // 自动重启依赖自动安装，单独开启会被关闭
+        let mut s3 = Settings {
+            update_manifest_url: "https://example.com/update.rgup".into(),
+            update_auto_install: true,
+            update_auto_relaunch: true,
+            ..Settings::default()
+        };
+        sanitize_settings(&mut s3);
+        assert!(s3.update_auto_relaunch);
+        let mut s4 = Settings {
+            update_auto_relaunch: true,
+            ..Settings::default()
+        };
+        sanitize_settings(&mut s4);
+        assert!(!s4.update_auto_relaunch, "无自动安装时自动重启必须关闭");
         let _ = std::fs::remove_file(&hook);
     }
 }
