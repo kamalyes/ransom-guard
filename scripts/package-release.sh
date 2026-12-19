@@ -103,7 +103,8 @@ stage_windows() {
   done
   sign_windows_exes "$out"
   cp "$ROOT/scripts/install-windows.ps1" "$ROOT/scripts/install-windows.cmd" \
-     "$ROOT/scripts/uninstall-windows.ps1" "$ROOT/README.md" "$out/"
+     "$ROOT/scripts/uninstall-windows.ps1" "$ROOT/scripts/trust-windows-codesign.cmd" \
+     "$ROOT/README.md" "$out/"
   cp -R "$ROOT/rules" "$out/rules"
   rm -f "$zip"
   (cd "$ROOT/dist" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$zip")
@@ -124,7 +125,12 @@ sign_windows_exes() {
     return 0
   fi
   local exe
+  local ts_url="${RANSOM_GUARD_WINDOWS_TS:-http://timestamp.digicert.com}"
   for exe in "$out"/*.exe; do
+    # 优先带 RFC3161 时间戳（证书过期后签名仍有效）；时间戳服务不可达时回退为无时间戳签名
+    osslsigncode sign -certs "$cert" -key "$key" \
+      -n "Ransom Guard" -i "https://github.com/kamalyes/ransom-guard" \
+      -ts "$ts_url" -h sha256 -in "$exe" -out "$exe.signed" >/dev/null 2>&1 || \
     osslsigncode sign -certs "$cert" -key "$key" \
       -n "Ransom Guard" -i "https://github.com/kamalyes/ransom-guard" \
       -h sha256 -in "$exe" -out "$exe.signed" >/dev/null 2>&1 || {
@@ -134,9 +140,11 @@ sign_windows_exes() {
       }
     mv "$exe.signed" "$exe"
   done
-  # 附上公钥证书，方便用户把自签根证书加入「受信任的根证书颁发机构」
+  # 附上公钥证书与一键信任脚本，方便用户把自签根证书加入「受信任的根证书颁发机构」
   cp "$cert" "$out/ransom-guard-codesign.crt"
-  echo "==> Windows 可执行文件已用自签证书签名"
+  local fp
+  fp="$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//')"
+  echo "==> Windows 可执行文件已用自签证书签名（SHA256 指纹 ${fp:-未知}）"
 }
 
 mkdir -p dist

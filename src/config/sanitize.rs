@@ -189,6 +189,39 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
         warnings.push("体验期起点格式非法，已清空".into());
         s.trial_first_run.clear();
     }
+    // 升级通道与签名清单地址
+    let channel = s.update_channel.trim().to_ascii_lowercase();
+    if channel == "stable" || channel == "beta" {
+        s.update_channel = channel;
+    } else {
+        if !channel.is_empty() {
+            warnings.push(format!("未知升级通道 {channel}，已回退 stable"));
+        }
+        s.update_channel = "stable".to_string();
+    }
+    s.update_manifest_url = s.update_manifest_url.trim().to_string();
+    if !s.update_manifest_url.is_empty()
+        && !(s.update_manifest_url.starts_with("https://")
+            || s.update_manifest_url.starts_with("http://"))
+    {
+        warnings.push("升级清单地址必须是 http(s) URL，已清空".into());
+        s.update_manifest_url.clear();
+    }
+    // 病毒库自动更新：地址逐条校验，越界间隔回退 24 小时
+    s.virus_update_url = s
+        .virus_update_url
+        .split(',')
+        .map(|u| u.trim())
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://") || u.starts_with("file://"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if !(1..=168).contains(&s.virus_update_hours) {
+        warnings.push(format!(
+            "病毒库更新间隔 {} 小时越界，已修正为 24 小时",
+            s.virus_update_hours
+        ));
+        s.virus_update_hours = 24;
+    }
     let theme = s.theme.trim().to_ascii_lowercase();    if ["slate", "aurora", "violet", "ember", "light"].contains(&theme.as_str()) {
         s.theme = theme;
     } else {

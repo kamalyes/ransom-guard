@@ -18,6 +18,7 @@ use crate::core::notify;
 use crate::core::respond::bouncer;
 use crate::core::selfprotect;
 use crate::core::trial;
+use crate::core::update;
 use crate::core::respond::guard::validate_ip;
 use crate::core::util::text::{truncate, truncate_left};
 use crate::model::*;
@@ -29,6 +30,17 @@ use crate::platform;
 enum NotifyPreviewChannel {
     DingTalk,
     WeCom,
+}
+
+/// 在线升级检查状态（后台线程写入，界面只读展示）
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UpdateState {
+    Idle,
+    Checking,
+    Latest(String),
+    Available(update::UpdateInfo),
+    Blocked(String),
+    Failed(String),
 }
 
 /// 活动监视表排序字段
@@ -741,6 +753,8 @@ pub struct RansomGuardApp {
     trial_gate: bool,
     /// 激活弹窗内的授权码输入（与设置页草稿独立，避免未激活就被写入配置）
     trial_code: String,
+    /// 在线升级检查状态（后台线程写、界面只读）
+    update_state: Arc<Mutex<UpdateState>>,
     /// 勒索现场当前展示的告警 ID 与进入时间（用于入场动画）
     ransom_shown_for: u64,
     ransom_since: Instant,
@@ -779,6 +793,7 @@ impl RansomGuardApp {
         } else {
             None
         };
+        let virus_url_default = settings.virus_update_url.clone();
         let mut app = Self {
             shared,
             tab: Tab::Overview,
@@ -824,12 +839,13 @@ impl RansomGuardApp {
             behavior_pid: None,
             virus_search: String::new(),
             virus_panel: VirusPanel::Hashes,
-            virus_url_input: String::new(),
+            virus_url_input: virus_url_default,
             virus_import_input: String::new(),
             virus_key_input: String::new(),
             onboarding,
             trial_gate,
             trial_code: String::new(),
+            update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,
@@ -847,7 +863,53 @@ impl RansomGuardApp {
             });
             app.doc_shot_apply(0);
         }
+        // 启动后后台检查一次新版本（演示 / 截图 / 显式关闭时不打扰）
+        if !app.settings_draft.demo
+            && app.settings_draft.update_check_enabled
+            && std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_none()
+            && std::env::var_os("RANSOM_GUARD_NO_UPDATE_CHECK").is_none()
+        {
+            app.spawn_update_check();
+        }
         app
+    }
+
+    /// 后台检查 GitHub Releases / 签名升级清单，结果写入共享状态供界面展示
+    fn spawn_update_check(&self) {
+        if let Ok(mut g) = self.update_state.lock() {
+            if matches!(*g, UpdateState::Checking) {
+                return;
+            }
+            *g = UpdateState::Checking;
+        }
+        // 收集规则上下文：机器码、授权编号、通道与签名清单地址
+        let ctx = {
+            let settings = self.shared.lock().unwrap().settings.clone();
+            let (licensed, serial) = match trial::current().as_ref().map(|e| &e.verdict) {
+                Some(trial::Verdict::Licensed(info)) => (true, Some(info.serial.clone())),
+                _ => (false, None),
+            };
+            update::CheckContext {
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                machine: license::current_machine_code(),
+                license_serial: serial,
+                licensed,
+                channel: settings.update_channel.clone(),
+                manifest_url: settings.update_manifest_url.clone(),
+            }
+        };
+        let state = self.update_state.clone();
+        std::thread::spawn(move || {
+            let result = update::check_with_context(&ctx);
+            if let Ok(mut g) = state.lock() {
+                *g = match result {
+                    Ok(update::CheckResult::Available(info)) => UpdateState::Available(info),
+                    Ok(update::CheckResult::UpToDate { latest }) => UpdateState::Latest(latest),
+                    Ok(update::CheckResult::Blocked { reason }) => UpdateState::Blocked(reason),
+                    Err(e) => UpdateState::Failed(e),
+                };
+            }
+        });
     }
 
     fn doc_shot_apply(&mut self, idx: usize) {
@@ -6448,6 +6510,166 @@ impl RansomGuardApp {
                 ui.add_space(2.0);
             }
         });
+        ui.add_space(10.0);
+        let mut check_update = false;
+        let mut open_page: Option<String> = None;
+        let update_state = self
+            .update_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(UpdateState::Idle);
+        card(ui, "版本与在线升级", |ui| {
+            ui.label(
+                RichText::new("检查源：GitHub Releases 公共 API（匿名，无需账号）")
+                    .size(11.0)
+                    .color(c_muted()),
+            );
+            match &update_state {
+                UpdateState::Idle => {
+                    ui.label(RichText::new("尚未检查更新").size(11.5).color(c_muted()));
+                }
+                UpdateState::Checking => {
+                    ui.label(RichText::new("正在检查更新…").size(11.5).color(c_accent()));
+                }
+                UpdateState::Latest(v) => {
+                    ui.label(
+                        RichText::new(format!("已是最新版本 v{v}"))
+                            .size(11.5)
+                            .color(c_green()),
+                    );
+                }
+                UpdateState::Available(info) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "发现新版本 v{}（当前 v{}）",
+                            info.latest, info.current
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(c_green()),
+                    );
+                    if let Some(a) = &info.asset {
+                        ui.label(
+                            RichText::new(format!(
+                                "本平台安装包：{} · {}",
+                                a.name,
+                                fmt_size(a.size)
+                            ))
+                            .size(11.0)
+                            .color(c_text()),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("发布时间：{}", info.published_at))
+                            .size(10.5)
+                            .color(c_muted()),
+                    );
+                }
+                UpdateState::Blocked(reason) => {
+                    ui.label(
+                        RichText::new(format!("暂不可升级：{reason}"))
+                            .size(11.0)
+                            .color(c_muted()),
+                    );
+                }
+                UpdateState::Failed(e) => {
+                    ui.label(
+                        RichText::new(format!("检查失败：{e}"))
+                            .size(11.0)
+                            .color(c_yellow()),
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.settings_draft.update_check_enabled,
+                    "启动时自动检查更新",
+                );
+                ui.label(
+                    RichText::new("关闭后仍可手动检查")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("升级通道").size(11.0).color(c_muted()));
+                for (id, label) in [("stable", "稳定版"), ("beta", "测试版")] {
+                    let sel = self.settings_draft.update_channel == id;
+                    if ui.selectable_label(sel, label).clicked() {
+                        self.settings_draft.update_channel = id.to_string();
+                    }
+                }
+                ui.label(
+                    RichText::new("定向 / 灰度版本由签名升级清单下发")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("签名清单").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.update_manifest_url)
+                        .desired_width(340.0)
+                        .hint_text("https://.../update.rgup（留空用 GitHub Releases）"),
+                );
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(
+                RichText::new("本地病毒库升级")
+                    .size(12.0)
+                    .strong()
+                    .color(c_text()),
+            );
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings_draft.virus_auto_update, "自动更新病毒库");
+                ui.label(RichText::new("间隔").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::DragValue::new(&mut self.settings_draft.virus_update_hours)
+                        .clamp_range(1..=168),
+                );
+                ui.label(RichText::new("小时").size(11.0).color(c_muted()));
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("在线地址").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.virus_update_url)
+                        .desired_width(340.0)
+                        .hint_text("https://.../virusdb.json（逗号分隔，支持 RGUP1 签名包）"),
+                );
+            });
+            ui.label(
+                RichText::new("签名包先验签再合并，防止在线病毒库被中间人投毒；也可在病毒库页手动导入")
+                    .size(10.5)
+                    .color(c_muted()),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("立即检查更新").clicked() {
+                    check_update = true;
+                }
+                if let UpdateState::Available(info) = &update_state {
+                    if ui.button("打开下载页").clicked() {
+                        open_page = Some(info.page_url.clone());
+                    }
+                }
+                ui.label(
+                    RichText::new("升级需管理员权限覆盖安装，下载后按安装向导操作")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+            });
+        });
+        if check_update {
+            self.spawn_update_check();
+        }
+        if let Some(url) = open_page {
+            match update::open_releases_page(&url) {
+                Ok(()) => self.show_toast("已在浏览器打开下载页", false),
+                Err(e) => self.show_toast(e, true),
+            }
+        }
         if let Some(t) = copied_item {
             self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
         }
@@ -8299,6 +8521,15 @@ impl RansomGuardApp {
                                 if chip_click(ui, &label, col) {
                                     self.trial_gate = true;
                                 }
+                            }
+                        }
+                        // 有新版本时提示，点击进入设置页的升级卡片
+                        if let Some(ver) = self.update_state.lock().ok().and_then(|g| match &*g {
+                            UpdateState::Available(info) => Some(info.latest.clone()),
+                            _ => None,
+                        }) {
+                            if chip_click(ui, &format!("可升级 v{ver}"), c_green()) {
+                                self.tab = Tab::Settings;
                             }
                         }
                         if !d.collect_error.is_empty() && chip_click(ui, "采集中断", c_red()) {
@@ -13225,6 +13456,7 @@ mod layout_tests {
             onboarding: None,
             trial_gate: false,
             trial_code: String::new(),
+            update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,

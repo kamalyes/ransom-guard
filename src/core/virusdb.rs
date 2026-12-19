@@ -122,8 +122,25 @@ pub fn save(db: &VirusDb) -> Result<(), String> {
 }
 
 /// 解析库内容：JSON 以 { 开头，YAML 含 hashes:/rules:，其余按 CSV（每行 sha256[,family[,severity[,tags|...]]]）
+/// 支持 `RGUP1.<载荷>.<签名>` 签名包：先验签再解析，避免在线病毒库被中间人投毒
 pub fn parse_payload(text: &str) -> Result<VirusDb, String> {
     let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(crate::core::update::POLICY_PREFIX) {
+        let rest = rest
+            .strip_prefix('.')
+            .ok_or("签名病毒库格式非法（缺少分隔符）")?;
+        let mut parts = rest.split('.');
+        let payload_b64 = parts.next().unwrap_or("");
+        let sig_b64 = parts.next().unwrap_or("");
+        if payload_b64.is_empty() || sig_b64.is_empty() || parts.next().is_some() {
+            return Err("签名病毒库格式非法（应为 RGUP1.<载荷>.<签名>）".into());
+        }
+        let bytes = crate::core::license::verify_signed_text(payload_b64, sig_b64)
+            .map_err(|e| format!("病毒库签名校验失败: {e}"))?;
+        let payload =
+            String::from_utf8(bytes).map_err(|_| "病毒库载荷不是有效文本".to_string())?;
+        return parse_payload(&payload);
+    }
     if trimmed.starts_with('{') {
         let mut db: VirusDb =
             serde_json::from_str(trimmed).map_err(|e| format!("JSON 解析失败: {e}"))?;

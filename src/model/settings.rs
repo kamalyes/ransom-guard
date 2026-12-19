@@ -89,6 +89,18 @@ pub struct Settings {
     pub auto_patch_enabled: bool,
     /// 自动打补丁检查并安装周期（小时，1–168）
     pub auto_patch_interval_hours: u64,
+    /// 启动时自动检查新版本（GitHub Releases / 签名升级清单）
+    pub update_check_enabled: bool,
+    /// 升级通道：stable / beta（beta 才会收到 beta 清单）
+    pub update_channel: String,
+    /// 签名升级清单地址（RGUP1，留空则回退 GitHub Releases API）
+    pub update_manifest_url: String,
+    /// 病毒库自动更新开关
+    pub virus_auto_update: bool,
+    /// 病毒库在线地址（可多个，逗号分隔；支持 RGUP1 签名包）
+    pub virus_update_url: String,
+    /// 病毒库自动更新间隔（小时）
+    pub virus_update_hours: u64,
 }
 
 impl Default for Settings {
@@ -138,6 +150,12 @@ impl Default for Settings {
             activity_gpu_threshold: 85,
             auto_patch_enabled: false,
             auto_patch_interval_hours: 24,
+            update_check_enabled: true,
+            update_channel: "stable".to_string(),
+            update_manifest_url: String::new(),
+            virus_auto_update: false,
+            virus_update_url: String::new(),
+            virus_update_hours: 24,
         }
     }
 }

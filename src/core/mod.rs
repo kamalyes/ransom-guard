@@ -19,6 +19,7 @@ pub mod respond;
 pub mod selfprotect;
 pub mod store;
 pub mod trial;
+pub mod update;
 pub mod util;
 pub mod virusdb;
 pub mod watch;

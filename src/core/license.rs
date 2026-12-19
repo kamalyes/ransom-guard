@@ -351,6 +351,28 @@ pub fn verify_code_for_machine(code: &str, machine: &str) -> Result<LicenseInfo,
     Ok(info)
 }
 
+/// 用私钥对任意文本签名，返回 (payload_b64, sig_b64)；用于升级清单等离线分发
+pub fn sign_text(private_key_b64: &str, payload: &str) -> Result<(String, String), String> {
+    let pkcs8 = b64url_decode(private_key_b64)?;
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| "授权私钥格式非法".to_string())?;
+    let sig = kp.sign(payload.as_bytes());
+    Ok((
+        b64url_encode(payload.as_bytes()),
+        b64url_encode(sig.as_ref()),
+    ))
+}
+
+/// 校验文本签名（内置公钥），成功返回原文
+pub fn verify_signed_text(payload_b64: &str, sig_b64: &str) -> Result<Vec<u8>, String> {
+    let payload_bytes = b64url_decode(payload_b64)?;
+    let sig_bytes = b64url_decode(sig_b64)?;
+    let pubkey = public_key_bytes()?;
+    UnparsedPublicKey::new(&ED25519, pubkey)
+        .verify(&payload_bytes, &sig_bytes)
+        .map_err(|_| "签名校验失败（可能被篡改或非本产品签发）".to_string())?;
+    Ok(payload_bytes)
+}
+
 /// 验证当前机器的授权码
 pub fn verify_code(code: &str) -> Result<LicenseInfo, String> {
     verify_code_for_machine(code, &current_machine_code())

@@ -9,7 +9,7 @@ use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
     collect, detect, esf, hunt, intel, intel_scan, license, memscan, patch, selfprotect, trial,
-    watch,
+    update, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -409,6 +409,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(code) = run_license_cli(&args) {
         std::process::exit(code);
+    }
+
+    // --check-update [--json]：查询 GitHub Releases / 签名升级清单后退出（只读）
+    if args.iter().any(|a| a == "--check-update") {
+        let (settings, _) = ransom_guard::config::load_settings_with_warnings();
+        let (licensed, serial) = match license::verify_code(&settings.license_code) {
+            Ok(info) if !info.is_uninstall() => (true, Some(info.serial)),
+            _ => (false, None),
+        };
+        let manifest = flag_value(&args, "--manifest")
+            .filter(|v| !v.starts_with("--"))
+            .unwrap_or_else(|| settings.update_manifest_url.clone());
+        let channel = flag_value(&args, "--channel")
+            .filter(|v| !v.starts_with("--"))
+            .unwrap_or_else(|| settings.update_channel.clone());
+        let ctx = update::CheckContext {
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            machine: license::current_machine_code(),
+            license_serial: serial,
+            licensed,
+            channel,
+            manifest_url: manifest,
+        };
+        match update::check_with_context(&ctx) {
+            Ok(update::CheckResult::Available(info)) => {
+                if args.iter().any(|a| a == "--json") {
+                    let value = serde_json::json!({
+                        "status": "available",
+                        "current": info.current,
+                        "latest": info.latest,
+                        "required": info.required,
+                        "published_at": info.published_at,
+                        "page_url": info.page_url,
+                        "asset": info.asset.as_ref().map(|a| serde_json::json!({
+                            "name": a.name,
+                            "url": a.url,
+                            "size": a.size,
+                        })),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+                } else {
+                    println!(
+                        "update_available current={} latest={} required={} published={}",
+                        info.current, info.latest, info.required, info.published_at
+                    );
+                    if let Some(a) = &info.asset {
+                        println!("asset: {}（{} 字节）\n{}", a.name, a.size, a.url);
+                    }
+                    println!("page: {}", info.page_url);
+                }
+                return Ok(());
+            }
+            Ok(update::CheckResult::UpToDate { latest }) => {
+                println!("up_to_date current={} latest={latest}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Ok(update::CheckResult::Blocked { reason }) => {
+                println!("update_blocked reason={reason}");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("检查更新失败: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let rules_status = detect::registry::status();
@@ -1050,6 +1115,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 thread::sleep(Duration::from_secs(30));
+            }
+        });
+    }
+
+    // 病毒库自动更新：按配置间隔拉取在线库（支持 RGUP1 签名包）并合并落盘
+    if !demo {
+        let s2 = shared.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(20));
+            let mut last: Option<std::time::Instant> = None;
+            loop {
+                let (enabled, urls, hours) = {
+                    let s = s2.lock().unwrap();
+                    let urls: Vec<String> = s
+                        .settings
+                        .virus_update_url
+                        .split(',')
+                        .map(|u| u.trim().to_string())
+                        .filter(|u| !u.is_empty())
+                        .collect();
+                    (
+                        s.settings.virus_auto_update && !urls.is_empty(),
+                        urls,
+                        s.settings.virus_update_hours.clamp(1, 168),
+                    )
+                };
+                if !enabled {
+                    last = None;
+                } else {
+                    let due = last
+                        .map(|t| t.elapsed() >= Duration::from_secs(hours * 3600))
+                        .unwrap_or(true);
+                    if due {
+                        last = Some(std::time::Instant::now());
+                        match virusdb::fetch_urls(&urls) {
+                            Ok((incoming, ok)) => {
+                                let mut s = s2.lock().unwrap();
+                                let added = s.virus.merge(incoming);
+                                s.virus.version =
+                                    format!("online-{}", ransom_guard::core::util::time::now_str());
+                                s.virus.updated_at = ransom_guard::core::util::time::now_str();
+                                s.virus.source = format!("自动更新 {}", ok.join(", "));
+                                let db = s.virus.clone();
+                                let _ = virusdb::save(&db);
+                                s.log(format!(
+                                    "病毒库自动更新完成：新增 {added} 条，来源 {} 个",
+                                    ok.len()
+                                ));
+                            }
+                            Err(e) => {
+                                if let Ok(mut s) = s2.lock() {
+                                    s.log(format!("病毒库自动更新失败: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_secs(60));
             }
         });
     }
