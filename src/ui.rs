@@ -2954,11 +2954,19 @@ impl RansomGuardApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-            virus_metric(ui, "哈希特征", d.virus.hash_total().to_string(), c_blue());
-            virus_metric(ui, "检测规则", d.virus.rules.len().to_string(), c_accent());
-            virus_metric(ui, "勒索后缀", d.virus.ransom_exts.len().to_string(), c_yellow());
+            // 窄窗口退化为两列，避免四张固定宽度指标卡换行参差不齐
+            let metric_cols = if ui.available_width() >= 560.0 { 4.0 } else { 2.0 };
+            // 卡片有 14px 左右内边距，计算内容宽时必须扣除，否则第 4 张会溢出被裁
+            let spacing_total = 10.0 * (metric_cols - 1.0);
+            let metric_w = ((ui.available_width() - 28.0 * metric_cols - spacing_total)
+                / metric_cols)
+                .clamp(96.0, 220.0);
+            virus_metric(ui, metric_w, "哈希特征", d.virus.hash_total().to_string(), c_blue());
+            virus_metric(ui, metric_w, "检测规则", d.virus.rules.len().to_string(), c_accent());
+            virus_metric(ui, metric_w, "勒索后缀", d.virus.ransom_exts.len().to_string(), c_yellow());
             virus_metric(
                 ui,
+                metric_w,
                 "命中记录",
                 d.virus_hits.len().to_string(),
                 if d.virus_hits.is_empty() { c_muted() } else { c_red() },
@@ -2975,11 +2983,12 @@ impl RansomGuardApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 ui.label(RichText::new("在线地址").size(11.5).color(c_muted()));
+                let input_w = (ui.available_width() - 100.0).clamp(150.0, 320.0);
                 text_input(
                     ui,
                     &mut self.virus_url_input,
                     "https://…（CSV / JSON / YAML，多个用逗号分隔）",
-                    320.0,
+                    input_w,
                 );
                 if virus_action_btn(ui, "立即更新", true, d.virus_scanning).clicked() {
                     do_update = true;
@@ -2989,11 +2998,12 @@ impl RansomGuardApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 ui.label(RichText::new("本地文件").size(11.5).color(c_muted()));
+                let input_w = (ui.available_width() - 240.0).clamp(140.0, 320.0);
                 text_input(
                     ui,
                     &mut self.virus_import_input,
                     "/path/to/virusdb.csv 或 .json / .yaml",
-                    320.0,
+                    input_w,
                 );
                 if virus_action_btn(ui, "导入", false, false).clicked() {
                     do_import = true;
@@ -3011,11 +3021,12 @@ impl RansomGuardApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                 ui.label(RichText::new("全量库").size(11.5).color(c_muted()));
+                let input_w = (ui.available_width() - 200.0).clamp(140.0, 320.0);
                 text_input(
                     ui,
                     &mut self.virus_key_input,
                     "MalwareBazaar 免费 Auth-Key（拉取全量 SHA-256）",
-                    320.0,
+                    input_w,
                 );
                 if virus_action_btn(ui, "拉取全量", false, d.virus_scanning).clicked() {
                     do_full = true;
@@ -3187,11 +3198,12 @@ impl RansomGuardApp {
                     }
                 }
                 ui.add_space(10.0);
+                let search_w = (ui.available_width() - 120.0).clamp(130.0, 220.0);
                 text_input(
                     ui,
                     &mut self.virus_search,
                     "搜索家族 / 哈希 / 规则 / 进程",
-                    220.0,
+                    search_w,
                 );
             });
             ui.add_space(8.0);
@@ -3348,7 +3360,9 @@ impl RansomGuardApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 ui.label(RichText::new("PID").size(11.5).color(c_muted()));
-                let edit = text_input(ui, &mut self.behavior_pid_input, "输入 PID，例如 67172", 160.0);
+                let pid_w = (ui.available_width() - 300.0).clamp(110.0, 160.0);
+                let edit =
+                    text_input(ui, &mut self.behavior_pid_input, "输入 PID，例如 67172", pid_w);
                 let entered =
                     edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let parsed = self.behavior_pid_input.trim().parse::<u32>().ok();
@@ -7259,14 +7273,28 @@ impl RansomGuardApp {
                             );
                         });
                         ui.add_space(16.0);
+                        // 窄窗口只保留状态词，避免顶栏与主题/大屏/退出按钮相互挤压
+                        let narrow_top = ui.ctx().screen_rect().width() < 1120.0;
                         let (status_txt, status_col) = if d.risk >= 60 {
-                            ("紧急 · 发现高危威胁", c_red())
+                            (
+                                if narrow_top { "紧急" } else { "紧急 · 发现高危威胁" },
+                                c_red(),
+                            )
                         } else if d.risk >= 25 {
-                            ("危险 · 请尽快核查", c_accent())
+                            (
+                                if narrow_top { "危险" } else { "危险 · 请尽快核查" },
+                                c_accent(),
+                            )
                         } else if d.risk > 0 {
-                            ("注意 · 有待确认告警", c_yellow())
+                            (
+                                if narrow_top { "注意" } else { "注意 · 有待确认告警" },
+                                c_yellow(),
+                            )
                         } else {
-                            ("安全 · 实时防护中", c_green())
+                            (
+                                if narrow_top { "安全" } else { "安全 · 实时防护中" },
+                                c_green(),
+                            )
                         };
                         if chip_click(ui, status_txt, status_col) {
                             self.tab = if d.risk > 0 {
@@ -7282,7 +7310,12 @@ impl RansomGuardApp {
                             self.tab = Tab::Checks;
                         }
                         if d.unacked > 0 {
-                            if chip_click(ui, &format!("高危待处理 {}", d.unacked), c_red()) {
+                            let ack_txt = if narrow_top {
+                                format!("待处理 {}", d.unacked)
+                            } else {
+                                format!("高危待处理 {}", d.unacked)
+                            };
+                            if chip_click(ui, &ack_txt, c_red()) {
                                 self.tab = Tab::Alerts;
                             }
                         } else if chip_click(ui, "引擎在线", c_green()) {
@@ -11406,7 +11439,7 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 /// 病毒库指标卡
-fn virus_metric(ui: &mut egui::Ui, label: &str, value: String, color: Color32) {
+fn virus_metric(ui: &mut egui::Ui, width: f32, label: &str, value: String, color: Color32) {
     egui::Frame::none()
         .fill(c_card2())
         .rounding(Rounding::same(10.0))
@@ -11414,7 +11447,7 @@ fn virus_metric(ui: &mut egui::Ui, label: &str, value: String, color: Color32) {
         .inner_margin(egui::Margin::symmetric(14.0, 10.0))
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.set_min_width(126.0);
+                ui.set_min_width(width);
                 ui.label(RichText::new(label).size(10.8).color(c_muted()));
                 ui.add_space(2.0);
                 ui.label(RichText::new(value).size(18.0).strong().color(color));
