@@ -527,17 +527,19 @@ struct ShotScene {
     kind: ShotKind,
 }
 
-const DOC_SHOT_SCENES: [ShotScene; 13] = [
+const DOC_SHOT_SCENES: [ShotScene; 14] = [
+    // 顺序与左侧导航从上到下完全一致
     ShotScene { name: "01-overview", kind: ShotKind::Png },
     ShotScene { name: "02-flow", kind: ShotKind::Png },
     ShotScene { name: "03-alerts", kind: ShotKind::Png },
     ShotScene { name: "04-checks", kind: ShotKind::Png },
-    ShotScene { name: "05-settings", kind: ShotKind::Png },
-    ShotScene { name: "06-canaries", kind: ShotKind::Png },
-    ShotScene { name: "07-activity", kind: ShotKind::Png },
-    ShotScene { name: "08-intel", kind: ShotKind::Png },
+    ShotScene { name: "05-canaries", kind: ShotKind::Png },
+    ShotScene { name: "06-intel", kind: ShotKind::Png },
+    ShotScene { name: "07-virus", kind: ShotKind::Png },
+    ShotScene { name: "08-activity", kind: ShotKind::Png },
     ShotScene { name: "09-network", kind: ShotKind::Png },
     ShotScene { name: "10-response", kind: ShotKind::Png },
+    ShotScene { name: "11-settings", kind: ShotKind::Png },
     ShotScene {
         name: "demo-bigscreen",
         kind: ShotKind::Gif { frames: 30, interval_ms: 60 },
@@ -844,26 +846,27 @@ impl RansomGuardApp {
             1 => Tab::Flow,
             2 => Tab::Alerts,
             3 => Tab::Checks,
-            4 => Tab::Settings,
-            5 => Tab::Canaries,
-            6 => Tab::Process,
-            7 => Tab::Intel,
+            4 => Tab::Canaries,
+            5 => Tab::Intel,
+            6 => Tab::Virus,
+            7 => Tab::Process,
             8 => Tab::Network,
             9 => Tab::Response,
+            10 => Tab::Settings,
             _ => Tab::Overview,
         };
         // 活动监视页：选中本进程，展示详情面板与挂起 / 恢复入口
-        if idx == 6 {
+        if idx == 7 {
             let pid = std::process::id();
             self.proc_selected = Some(pid);
             self.proc_filter.clear();
             self.proc_only_abnormal = false;
         }
         match idx {
-            10 => {
+            11 => {
                 self.big_screen = true;
             }
-            11 => {
+            12 => {
                 self.lock_cleared_for = 0;
                 // 截图用：注入一条真实结构的勒索告警，展示「勒索现场」（仅截图模式触发）
                 let pid = std::process::id();
@@ -879,7 +882,7 @@ impl RansomGuardApp {
                     "doc-shot-ransom-scene".to_string(),
                 );
             }
-            12 => {
+            13 => {
                 // 彩蛋截图：关闭大屏红色预警分支，让暴走彩蛋遮罩可展示
                 self.settings_draft.shield_enabled = false;
                 self.big_screen = true;
