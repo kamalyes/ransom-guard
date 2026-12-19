@@ -41,6 +41,9 @@ enum UpdateState {
     Available(update::UpdateInfo),
     Blocked(String),
     Failed(String),
+    /// 应用内升级中：进度快照（下载 / 校验 / hook / 安装）
+    Installing(update::Progress),
+    UpgradeFailed(String),
 }
 
 /// 活动监视表排序字段
@@ -755,6 +758,8 @@ pub struct RansomGuardApp {
     trial_code: String,
     /// 在线升级检查状态（后台线程写、界面只读）
     update_state: Arc<Mutex<UpdateState>>,
+    /// 本次运行是否已自动拉起过升级，避免每帧重复触发
+    auto_upgrade_started: bool,
     /// 勒索现场当前展示的告警 ID 与进入时间（用于入场动画）
     ransom_shown_for: u64,
     ransom_since: Instant,
@@ -846,6 +851,7 @@ impl RansomGuardApp {
             trial_gate,
             trial_code: String::new(),
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
+            auto_upgrade_started: false,
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,
@@ -908,6 +914,34 @@ impl RansomGuardApp {
                     Ok(update::CheckResult::Blocked { reason }) => UpdateState::Blocked(reason),
                     Err(e) => UpdateState::Failed(e),
                 };
+            }
+        });
+    }
+
+    /// 应用内升级：后台线程跑「断点续传下载 → SHA256 校验 → 前 hook → 覆盖安装 → 后 hook」
+    fn spawn_upgrade(&self, info: update::UpdateInfo) {
+        let opts = {
+            let s = self.shared.lock().unwrap().settings.clone();
+            update::UpgradeOptions {
+                pre_hook: s.update_pre_hook,
+                post_hook: s.update_post_hook,
+            }
+        };
+        let state = self.update_state.clone();
+        if let Ok(mut g) = state.lock() {
+            *g = UpdateState::Installing(update::Progress::new(&info.current, &info.latest));
+        }
+        let progress_state = state.clone();
+        std::thread::spawn(move || {
+            let mut on_progress = move |p: update::Progress| {
+                if let Ok(mut g) = progress_state.lock() {
+                    *g = UpdateState::Installing(p);
+                }
+            };
+            if let Err(e) = update::upgrade(&info, &opts, &mut on_progress) {
+                if let Ok(mut g) = state.lock() {
+                    *g = UpdateState::UpgradeFailed(e);
+                }
             }
         });
     }
@@ -6513,6 +6547,9 @@ impl RansomGuardApp {
         ui.add_space(10.0);
         let mut check_update = false;
         let mut open_page: Option<String> = None;
+        let mut start_upgrade: Option<update::UpdateInfo> = None;
+        let mut restart_now = false;
+        let mut clean_download_cache = false;
         let update_state = self
             .update_state
             .lock()
@@ -6559,6 +6596,25 @@ impl RansomGuardApp {
                             .color(c_text()),
                         );
                     }
+                    if update::installable(info) {
+                        ui.label(
+                            RichText::new("已通过签名清单与 SHA256 校验，可应用内一键升级")
+                                .size(10.5)
+                                .color(c_green()),
+                        );
+                    } else if info.signed {
+                        ui.label(
+                            RichText::new("清单未提供本平台安装包校验值，请打开下载页手动安装")
+                                .size(10.5)
+                                .color(c_muted()),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("该更新来自公共 Release，缺少验签与校验值，仅支持下载页手动安装")
+                                .size(10.5)
+                                .color(c_muted()),
+                        );
+                    }
                     ui.label(
                         RichText::new(format!("发布时间：{}", info.published_at))
                             .size(10.5)
@@ -6577,6 +6633,19 @@ impl RansomGuardApp {
                         RichText::new(format!("检查失败：{e}"))
                             .size(11.0)
                             .color(c_yellow()),
+                    );
+                }
+                UpdateState::Installing(p) => draw_update_progress(ui, p),
+                UpdateState::UpgradeFailed(e) => {
+                    ui.label(
+                        RichText::new(format!("升级失败：{e}"))
+                            .size(11.0)
+                            .color(c_red()),
+                    );
+                    ui.label(
+                        RichText::new("损坏的缓存分片已自动清理，可再次点击「立即检查更新」重试")
+                            .size(10.5)
+                            .color(c_muted()),
                     );
                 }
             }
@@ -6614,6 +6683,37 @@ impl RansomGuardApp {
                         .hint_text("https://.../update.rgup（留空用 GitHub Releases）"),
                 );
             });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings_draft.update_auto_install, "自动安装已验签更新");
+                ui.label(
+                    RichText::new("下载断点续传，SHA256 通过后才安装")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("升级前 hook").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.update_pre_hook)
+                        .desired_width(320.0)
+                        .hint_text("/path/to/pre-upgrade.sh（留空跳过）"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("升级后 hook").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_draft.update_post_hook)
+                        .desired_width(320.0)
+                        .hint_text("/path/to/post-upgrade.sh（留空跳过）"),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "hook 只读取本地配置，注入 RG_STAGE / RG_FROM / RG_TO / RG_ASSET / RG_PLATFORM，签名清单无法下发",
+                )
+                .size(10.5)
+                .color(c_muted()),
+            );
             ui.add_space(8.0);
             ui.separator();
             ui.label(
@@ -6650,19 +6750,49 @@ impl RansomGuardApp {
                     check_update = true;
                 }
                 if let UpdateState::Available(info) = &update_state {
+                    if update::installable(info)
+                        && ui
+                            .button(RichText::new("立即升级").strong())
+                            .on_hover_text("断点续传下载并校验 SHA256，通过后调用系统安装")
+                            .clicked()
+                    {
+                        start_upgrade = Some(info.clone());
+                    }
                     if ui.button("打开下载页").clicked() {
                         open_page = Some(info.page_url.clone());
                     }
                 }
+                if matches!(&update_state, UpdateState::Installing(p) if p.done)
+                    && ui.button(RichText::new("立即重启").strong()).clicked()
+                {
+                    restart_now = true;
+                }
+                if ui.button("清理下载缓存").clicked() {
+                    clean_download_cache = true;
+                }
                 ui.label(
-                    RichText::new("升级需管理员权限覆盖安装，下载后按安装向导操作")
-                        .size(10.5)
-                        .color(c_muted()),
+                    RichText::new(if update::install_supported() {
+                        "应用内升级会请求管理员授权覆盖安装"
+                    } else {
+                        "当前平台仅支持下载页手动升级"
+                    })
+                    .size(10.5)
+                    .color(c_muted()),
                 );
             });
         });
         if check_update {
             self.spawn_update_check();
+        }
+        if let Some(info) = start_upgrade {
+            self.spawn_upgrade(info);
+        }
+        if restart_now {
+            update::relaunch();
+        }
+        if clean_download_cache {
+            let freed = update::clean_cache();
+            self.show_toast(format!("已清理下载缓存 {}", fmt_size(freed)), false);
         }
         if let Some(url) = open_page {
             match update::open_releases_page(&url) {
@@ -6699,6 +6829,21 @@ impl eframe::App for RansomGuardApp {
         }
         if self.doc_shots.is_some() {
             self.doc_shots_step(ctx);
+        }
+        // 自动安装：仅对本机开放的验签更新触发一次，避免每帧重复启动
+        if self.settings_draft.update_auto_install
+            && !self.auto_upgrade_started
+            && !self.settings_draft.demo
+        {
+            let pending = self.update_state.lock().ok().and_then(|g| match &*g {
+                UpdateState::Available(info) if update::installable(info) => Some(info.clone()),
+                _ => None,
+            });
+            if let Some(info) = pending {
+                self.auto_upgrade_started = true;
+                self.show_toast(format!("发现新版本 v{}，开始自动升级", info.latest), false);
+                self.spawn_upgrade(info);
+            }
         }
         let _ = self.draw_with_scroll_metrics(ctx);
     }
@@ -11320,9 +11465,74 @@ fn fmt_size(n: u64) -> String {
     }
 }
 
+/// 升级进度：版本跳转 + 阶段条 + 动画进度条 + 速度与剩余时间
+fn draw_update_progress(ui: &mut egui::Ui, p: &update::Progress) {
+    ui.label(
+        RichText::new(format!("v{} → v{}", p.from_version, p.to_version))
+            .size(12.0)
+            .strong()
+            .color(if p.done { c_green() } else { c_accent() }),
+    );
+    ui.horizontal(|ui| {
+        for (i, label) in ["下载", "校验", "安装", "完成"].iter().enumerate() {
+            let step = p.phase.step();
+            let color = if p.done || i < step {
+                c_green()
+            } else if i == step {
+                c_accent()
+            } else {
+                c_muted()
+            };
+            let dot = if p.done || i <= step { "●" } else { "○" };
+            ui.label(
+                RichText::new(format!("{dot} {label}"))
+                    .size(10.5)
+                    .color(color),
+            );
+            if i < 3 {
+                ui.label(RichText::new("—").size(10.0).color(c_muted()));
+            }
+        }
+    });
+    let text = if p.phase == update::Phase::Downloading {
+        let speed = if p.speed_bps > 0 {
+            format!("{}/s", fmt_size(p.speed_bps))
+        } else {
+            "等待数据".to_string()
+        };
+        let total = if p.total > 0 {
+            fmt_size(p.total)
+        } else {
+            "未知大小".to_string()
+        };
+        let eta = p.eta_secs();
+        if eta > 0 {
+            format!(
+                "{} / {} · {} · 剩余 {}s",
+                fmt_size(p.downloaded),
+                total,
+                speed,
+                eta
+            )
+        } else {
+            format!("{} / {} · {}", fmt_size(p.downloaded), total, speed)
+        }
+    } else {
+        p.phase.label().to_string()
+    };
+    let bar = egui::ProgressBar::new(p.fraction())
+        .animate(!p.done)
+        .text(RichText::new(text).size(11.0));
+    ui.add(bar.desired_width(f32::INFINITY));
+    ui.label(
+        RichText::new(&p.message)
+            .size(10.5)
+            .color(if p.done { c_green() } else { c_muted() }),
+    );
+}
+
 /// 进程内存展示：GB 级别单独换算，其余复用 fmt_size
-fn fmt_mem(n: u64) -> String {
-    if n >= 1024 * 1024 * 1024 {
+fn fmt_mem(n: u64) -> String {    if n >= 1024 * 1024 * 1024 {
         format!("{:.2} GB", n as f64 / (1024.0 * 1024.0 * 1024.0))
     } else {
         fmt_size(n)
@@ -13457,6 +13667,7 @@ mod layout_tests {
             trial_gate: false,
             trial_code: String::new(),
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
+            auto_upgrade_started: false,
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
             doc_shots: None,

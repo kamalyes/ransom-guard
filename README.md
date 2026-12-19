@@ -152,6 +152,7 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **首次启动引导** | 5 步自动切页的引导浮层（总览 / 蜜罐 / 告警 / 活动监视 / 设置），完成或跳过后写入配置不再弹出，可在设置页重新查看 |
 | **安全自检 / 漏洞预警** | Wazuh SCA 风格外置策略：5 分钟缓存采集 OS 补丁、SMBv1、RDP、WinRM、防火墙、Defender、IIS、监听端口、IOC 残留，macOS 检查 SIP / FileVault / Gatekeeper |
 | **自动打补丁** | 安全自检页支持「扫描可用更新」与「立即打补丁」；开启自动打补丁后按 1–168 小时周期在后台安装系统更新（macOS `softwareupdate --install --all --agree-to-license`，Windows Update COM 接口），需管理员 / root 权限；部分更新需重启生效，失败生成补丁管理告警并写入审计日志；CLI `--patch-scan [--json]` / `--patch-install [--json]` |
+| **在线升级与 hook** | 升级规则由 Ed25519 签名清单 `RGUP1.<载荷>.<签名>` 承载：通道（stable / beta）、最低版本、强制升级、灰度百分比、机器码 / 授权码编号定向发放、必须已激活授权、清单有效期；「防护设置 → 版本与在线升级」展示检查结果与阶段条，签名清单开放的更新可应用内一键升级：HTTPS Range 断点续传（分片与 URL / SHA256 绑定，换版本即丢弃）、边下边算 SHA256、校验通过才请求管理员权限覆盖安装，安装完成可一键重启；升级前 / 升级后 hook 只读取本地配置（必须为已存在的本地脚本绝对路径），注入 `RG_STAGE` / `RG_FROM` / `RG_TO` / `RG_ASSET` / `RG_PLATFORM` / `RG_INSTALLED`，失败或超时可直接在界面看到原因，损坏的缓存分片会自动清理，也可手动「清理下载缓存」；公共 GitHub Release 缺少验签与校验值时只跳转下载页，不参与自动安装 |
 | **启动与后台性能优化** | 窗口首帧优先绘制：首轮采集错峰延迟 1.5 秒、威胁情报自动同步延迟 12 秒、蜜罐部署延迟 800 毫秒并分片写入；全放行代码签名策略跳过逐进程 `codesign`；进程文件哈希改为后台慢速预热队列（每文件间隔 120ms，用户 / 临时路径优先），检测热路径只读缓存；macOS launchd plist 扫描 30 秒 TTL 缓存；本机 `--check` 单轮采集+检测由约 9.8 秒降至约 0.9 秒 |
 | **本地病毒库** | 哈希特征（SHA-256 → 家族 / 严重级别 / 标签）、文本规则（命令行 / 路径 / 进程名，`*` `?` 通配 + ATT&CK）、勒索后缀三类内容；内置近一年公开情报的 4300+ 真实样本哈希、12 条规则与 47 个后缀（编译期打包，离线可用）；「病毒库」页支持在线拉取（CSV / JSON / YAML 自动识别，多 URL 合并）、本地导入、从威胁情报同步哈希，以及填 MalwareBazaar 免费 Auth-Key 一键拉取全量库；「扫描进程」比对运行中进程的可执行文件哈希与文本规则，高危命中写入告警中心（按 `virus:<类型>:<目标>` 去重） |
 | **云端威胁情报** | 内置 MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io 五源订阅 + 自定义订阅，按间隔自动刷新；解析存储 IP / 域名 / URL / SHA-256，检测规则接入 IP（网络连接）与 SHA-256（进程可执行文件）匹配，命中生成严重告警并触发钉钉 / 企业微信通知；支持 VirusTotal / AbuseIPDB 在线信誉查询与 12 小时 TTL 缓存；「威胁情报」页面展示每个聚合源的逐子源成功 / 失败明细（ThreatFeeds.io 28 个免费源全部可查失败原因）、支持按类型与关键字搜索复制 IOC，并支持「排查本机是否中招」比对活跃连接、进程命令行、进程文件哈希、已有告警与蜜罐命中，输出结构化线索报告（CLI `--intel-check [--json]`） |
@@ -327,6 +328,7 @@ ransom-guard --verify-auth-code "RG1.xxx.xxx"
 | `--intel-check [--json]` | 本地中招排查：比对活跃连接、进程命令行、进程文件哈希、告警与蜜罐命中与本地威胁情报；打印摘要或完整报告 JSON |
 | `--patch-scan [--json]` | 扫描当前系统可用更新（macOS `softwareupdate --list` / Windows Update COM），输出可用更新数量与标题 |
 | `--patch-install [--json]` | 安装当前系统全部可用更新（需管理员 / root 权限），输出安装数量与是否需要重启 |
+| `--check-update [--json] [--manifest URL] [--channel stable\|beta]` | 只读检查新版本：配置了签名清单时按通道 / 最低版本 / 灰度 / 定向白名单 / 授权要求评估，未配置则查询 GitHub Releases 公共 API，输出可用版本、本平台安装包、SHA256 与下载地址 |
 | `--scan-memory [--pid N] [--json]` | 扫描进程内存与 `forensics/` 转储文件 |
 | `--esf-feed <路径>` / `--esf-response <路径>` | 接入外部 ESF JSONL 事件流并写回 AUTH `allow` / `deny` 决策；`--esf-feed` 也读取环境变量 `RANSOM_GUARD_ESF_FEED`，`--esf-response` 缺省为 `-`（stdout），也可指定追加写入文件 |
 | `--mode panel --control <URL> [--token T] [--check]` | 集群远程控制台（只访问 Control HTTP/API），查看 Agent / 告警 / 策略漂移 / Hunt / 命令 / 审计 |

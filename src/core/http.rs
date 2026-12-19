@@ -2,6 +2,7 @@
 //!
 //! 显式使用 rustls + ring 与内置根证书，保证情报订阅、在线信誉查询与机器人通知的 HTTPS 可用
 
+use std::io::Read;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -115,6 +116,52 @@ pub fn post_json_with_ca(
         .send_json(body)
         .map_err(|e| format!("请求失败: {e}"))?;
     read_resp(resp, max_bytes)
+}
+
+/// 流式 GET：先回调响应状态与 content-length，再按 64 KiB 分块回调，支持 Range 断点续传
+///
+/// 208/416 等非 200/206 状态不视为错误，由调用方判断；`on_chunk` 返回 false 时提前中止
+pub fn get_stream(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: u64,
+    on_start: impl FnOnce(u16, Option<u64>),
+    mut on_chunk: impl FnMut(&[u8]) -> bool,
+) -> Result<(), String> {
+    let agent = agent();
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let mut resp = req.call().map_err(|e| format!("请求失败: {e}"))?;
+    let status = resp.status().as_u16();
+    let declared = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    on_start(status, declared);
+    if status != 200 && status != 206 {
+        return Ok(());
+    }
+    let mut reader = resp
+        .body_mut()
+        .with_config()
+        .limit(max_bytes)
+        .reader();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !on_chunk(&buf[..n]) {
+                    break;
+                }
+            }
+            Err(e) => return Err(format!("下载中断: {e}")),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

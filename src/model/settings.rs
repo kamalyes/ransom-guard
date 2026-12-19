@@ -95,6 +95,12 @@ pub struct Settings {
     pub update_channel: String,
     /// 签名升级清单地址（RGUP1，留空则回退 GitHub Releases API）
     pub update_manifest_url: String,
+    /// 升级前 hook：本地脚本绝对路径（留空跳过），用于备份数据 / 停止业务
+    pub update_pre_hook: String,
+    /// 升级后 hook：本地脚本绝对路径（留空跳过），用于迁移配置 / 验证服务
+    pub update_post_hook: String,
+    /// 发现验签过的更新时自动下载并安装（断点续传 + SHA256 校验）
+    pub update_auto_install: bool,
     /// 病毒库自动更新开关
     pub virus_auto_update: bool,
     /// 病毒库在线地址（可多个，逗号分隔；支持 RGUP1 签名包）
@@ -153,6 +159,9 @@ impl Default for Settings {
             update_check_enabled: true,
             update_channel: "stable".to_string(),
             update_manifest_url: String::new(),
+            update_pre_hook: String::new(),
+            update_post_hook: String::new(),
+            update_auto_install: false,
             virus_auto_update: false,
             virus_update_url: String::new(),
             virus_update_hours: 24,

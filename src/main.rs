@@ -442,6 +442,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "required": info.required,
                         "published_at": info.published_at,
                         "page_url": info.page_url,
+                        "signed": info.signed,
+                        "sha256": info.sha256,
                         "asset": info.asset.as_ref().map(|a| serde_json::json!({
                             "name": a.name,
                             "url": a.url,
