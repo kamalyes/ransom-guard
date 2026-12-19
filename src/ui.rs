@@ -668,6 +668,7 @@ pub struct RansomGuardApp {
     virus_panel: VirusPanel,
     virus_url_input: String,
     virus_import_input: String,
+    virus_key_input: String,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -735,6 +736,7 @@ impl RansomGuardApp {
             virus_panel: VirusPanel::Hashes,
             virus_url_input: String::new(),
             virus_import_input: String::new(),
+            virus_key_input: String::new(),
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -2952,7 +2954,7 @@ impl RansomGuardApp {
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-            virus_metric(ui, "哈希特征", d.virus.hashes.len().to_string(), c_blue());
+            virus_metric(ui, "哈希特征", d.virus.hash_total().to_string(), c_blue());
             virus_metric(ui, "检测规则", d.virus.rules.len().to_string(), c_accent());
             virus_metric(ui, "勒索后缀", d.virus.ransom_exts.len().to_string(), c_yellow());
             virus_metric(
@@ -2968,6 +2970,7 @@ impl RansomGuardApp {
         let mut do_import = false;
         let mut do_sync = false;
         let mut do_scan = false;
+        let mut do_full = false;
         card(ui, "更新与导入", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -3003,6 +3006,29 @@ impl RansomGuardApp {
                 {
                     do_scan = true;
                 }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                ui.label(RichText::new("全量库").size(11.5).color(c_muted()));
+                text_input(
+                    ui,
+                    &mut self.virus_key_input,
+                    "MalwareBazaar 免费 Auth-Key（拉取全量 SHA-256）",
+                    320.0,
+                );
+                if virus_action_btn(ui, "拉取全量", false, d.virus_scanning).clicked() {
+                    do_full = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "当前全量 {} 条 · 约 {} MB",
+                        d.virus.bulk.len(),
+                        d.virus.bulk.len() * 8 / 1024 / 1024
+                    ))
+                    .size(11.0)
+                    .color(c_muted()),
+                );
             });
             ui.add_space(6.0);
             ui.label(
@@ -3083,6 +3109,31 @@ impl RansomGuardApp {
                 } else {
                     format!("情报同步完成：新增 {added} 条哈希")
                 };
+            });
+        }
+        if do_full {
+            let key = self.virus_key_input.clone();
+            self.shared.lock().unwrap().virus_message =
+                "正在拉取全量库（可能数十万条，需要几分钟）…".into();
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                match crate::core::virusdb::fetch_full(&key) {
+                    Ok(n) => {
+                        let bulk = crate::core::virusdb::load_bulk();
+                        let mut g = shared.lock().unwrap();
+                        g.virus.bulk = bulk;
+                        g.virus.version = format!("full-{}", crate::core::util::time::now_str());
+                        g.virus.updated_at = crate::core::util::time::now_str();
+                        g.virus.source = "MalwareBazaar 全量库".into();
+                        g.virus_message = format!(
+                            "全量库更新完成：{n} 条哈希（常驻内存约 {} MB）",
+                            n * 8 / 1024 / 1024
+                        );
+                    }
+                    Err(e) => {
+                        shared.lock().unwrap().virus_message = format!("全量库更新失败：{e}");
+                    }
+                }
             });
         }
         if do_scan {
@@ -11837,6 +11888,7 @@ mod layout_tests {
             virus_panel: VirusPanel::Hashes,
             virus_url_input: String::new(),
             virus_import_input: String::new(),
+            virus_key_input: String::new(),
             doc_shots: None,
         }
     }

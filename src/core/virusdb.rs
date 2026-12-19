@@ -25,13 +25,91 @@ pub const MAX_HITS: usize = 300;
 /// 读取病毒库：文件损坏或为空时回落到内置种子
 pub fn load() -> VirusDb {
     let path = virusdb_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return VirusDb::seed();
+    let builtin = VirusDb::seed();
+    let mut db = match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<VirusDb>(&text) {
+            Ok(db) if !db.is_empty() => {
+                // 旧版本的小种子库（或结构已过期）自动升级为内置离线库
+                let outdated = db.version.starts_with("seed")
+                    || (db.source.contains("内置种子") && db.hashes.len() < builtin.hashes.len());
+                if outdated {
+                    let _ = save(&builtin);
+                    builtin
+                } else {
+                    db
+                }
+            }
+            _ => builtin,
+        },
+        Err(_) => builtin,
     };
-    match serde_json::from_str::<VirusDb>(&text) {
-        Ok(db) if !db.is_empty() => db,
-        _ => VirusDb::seed(),
+    db.bulk = load_bulk();
+    db
+}
+
+/// 全量库二进制路径（每 8 字节一条 SHA-256 前缀，升序）
+fn bulk_path() -> std::path::PathBuf {
+    crate::config::paths::config_dir().join("virusdb-bulk.bin")
+}
+
+pub fn load_bulk() -> Vec<u64> {
+    let Ok(bytes) = std::fs::read(bulk_path()) else {
+        return Vec::new();
+    };
+    bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        .collect()
+}
+
+pub fn save_bulk(keys: &[u64]) -> Result<(), String> {
+    let path = bulk_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
     }
+    let mut buf = Vec::with_capacity(keys.len() * 8);
+    for k in keys {
+        buf.extend_from_slice(&k.to_be_bytes());
+    }
+    std::fs::write(&path, buf).map_err(|e| format!("写入全量库失败: {e}"))
+}
+
+/// 解析全量哈希文本：每行一个 SHA-256，也兼容 `sha256,...` 的 CSV 行
+pub fn parse_bulk(text: &str) -> Vec<u64> {
+    let mut keys: Vec<u64> = text
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let first = line.split(',').next().unwrap_or("").trim();
+            crate::model::virus_db::hash_prefix(first)
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// 从 MalwareBazaar 拉取全量 SHA-256（需要免费 Auth-Key），返回条数
+pub fn fetch_full(auth_key: &str) -> Result<usize, String> {
+    let key = auth_key.trim();
+    if key.is_empty() {
+        return Err("请先填写 MalwareBazaar Auth-Key".into());
+    }
+    let url = "https://bazaar.abuse.ch/export/txt/sha256/full/";
+    let resp = crate::core::http::get(url, &[("Auth-Key", key)], 128 * 1024 * 1024)
+        .map_err(|e| format!("下载失败: {e}"))?;
+    if resp.status != 200 {
+        return Err(format!("下载失败：HTTP {}（Auth-Key 无效或已过期）", resp.status));
+    }
+    let keys = parse_bulk(&resp.text());
+    if keys.is_empty() {
+        return Err("响应中没有可解析的 SHA-256".into());
+    }
+    save_bulk(&keys)?;
+    Ok(keys.len())
 }
 
 pub fn save(db: &VirusDb) -> Result<(), String> {
@@ -345,6 +423,16 @@ mod tests {
     #[test]
     fn rejects_file_without_valid_hash() {
         assert!(parse_payload("family,severity\nLockBit,Critical").is_err());
+    }
+
+    #[test]
+    fn parses_bulk_hash_lines() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let text = format!("# header\n{a}\n{b},LockBit,Critical\n");
+        let keys = parse_bulk(&text);
+        assert_eq!(keys.len(), 2);
+        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "应按前缀升序");
     }
 
     #[test]

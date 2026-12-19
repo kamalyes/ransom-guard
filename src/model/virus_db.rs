@@ -55,6 +55,9 @@ pub struct VirusDb {
     pub rules: Vec<VirusRule>,
     /// 勒索后缀（含点，如 .locked）
     pub ransom_exts: Vec<String>,
+    /// 全量库哈希前缀（SHA-256 前 8 字节，升序）；不写入 JSON，单独以二进制文件持久化
+    #[serde(skip)]
+    pub bulk: Vec<u64>,
 }
 
 impl VirusDb {
@@ -66,13 +69,36 @@ impl VirusDb {
         self.hashes.len() + self.rules.len()
     }
 
-    /// 哈希比对（大小写不敏感）
-    pub fn check_hash(&self, sha: &str) -> Option<&VirusHashEntry> {
+    /// 哈希总量（带元数据的哈希 + 全量库）
+    pub fn hash_total(&self) -> usize {
+        self.hashes.len() + self.bulk.len()
+    }
+
+    /// 全量库命中判断（按 SHA-256 前 8 字节二分查找）
+    pub fn bulk_contains(&self, sha: &str) -> bool {
+        match hash_prefix(sha) {
+            Some(k) => self.bulk.binary_search(&k).is_ok(),
+            None => false,
+        }
+    }
+
+    /// 哈希比对（大小写不敏感）：先查带元数据的哈希，再查全量库
+    pub fn check_hash(&self, sha: &str) -> Option<VirusHashEntry> {
         let key = sha.trim().to_ascii_lowercase();
         if key.is_empty() {
             return None;
         }
-        self.hashes.get(&key)
+        if let Some(entry) = self.hashes.get(&key) {
+            return Some(entry.clone());
+        }
+        if self.bulk_contains(&key) {
+            return Some(VirusHashEntry {
+                family: "全量库".into(),
+                severity: "High".into(),
+                tags: vec!["malwarebazaar".into()],
+            });
+        }
+        None
     }
 
     /// 家族分布（按条目数降序，截断到 limit）
@@ -136,8 +162,19 @@ impl VirusDb {
         added
     }
 
-    /// 内置种子库：保证首次启动页面有内容，也提供可直接命中的自检样本哈希
+    /// 内置离线库：编译期打包的近 12 个月公开恶意哈希与检测规则
     pub fn seed() -> Self {
+        const BUILTIN: &str = include_str!("../../assets/virusdb/seed.json");
+        if let Ok(db) = serde_json::from_str::<VirusDb>(BUILTIN) {
+            if !db.is_empty() {
+                return db;
+            }
+        }
+        Self::minimal_seed()
+    }
+
+    /// 极简回退种子：内置 JSON 解析失败时仍保证页面与自检可用
+    fn minimal_seed() -> Self {
         let mut hashes = BTreeMap::new();
         // EICAR 反病毒测试文件（业界公开测试样本，不是真实恶意软件）
         hashes.insert(
@@ -203,8 +240,18 @@ impl VirusDb {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+            bulk: Vec::new(),
         }
     }
+}
+
+/// 取 SHA-256 前 8 字节作为全量库索引键
+pub fn hash_prefix(sha: &str) -> Option<u64> {
+    let s = sha.trim();
+    if s.len() < 16 || !s[..16].chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(&s[..16], 16).ok()
 }
 
 /// 通配匹配：支持 * 与 ?，大小写不敏感
@@ -266,6 +313,15 @@ mod tests {
         assert!(!wildcard_ci("/var/a.sh", "/tmp/*.sh"));
         assert!(wildcard_ci("abc", "a?c"));
         assert!(!wildcard_ci("abc", "a?d"));
+    }
+
+    #[test]
+    fn builtin_seed_contains_real_hashes() {
+        let db = VirusDb::seed();
+        assert!(db.hashes.len() > 1000, "内置库应包含上千条真实哈希，实际 {}", db.hashes.len());
+        assert!(db.rules.len() >= 10, "内置规则应不少于 10 条");
+        assert!(db.ransom_exts.len() >= 40, "勒索后缀应不少于 40 个");
+        assert!(db.version.starts_with("builtin-"));
     }
 
     #[test]
