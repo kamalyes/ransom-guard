@@ -20,6 +20,7 @@ pub mod settings;
 pub mod severity;
 pub mod shared;
 pub mod snapshot;
+pub mod virus_db;
 
 pub use activity::ProcActivity;
 pub use alert::Alert;
@@ -38,4 +39,5 @@ pub use service::ServiceInfo;
 pub use settings::Settings;
 pub use severity::Severity;
 pub use shared::Shared;
+pub use virus_db::{VirusDb, VirusHashEntry, VirusHit, VirusRule};
 pub use snapshot::Snapshot;

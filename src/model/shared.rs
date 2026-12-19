@@ -112,6 +112,14 @@ pub struct Shared {
     pub behavior_running: bool,
     /// ESF 最近事件环形缓冲，供「进程行为」时间线按 PID 过滤
     pub esf_events: VecDeque<ProcEvent>,
+    /// 本地病毒库（哈希特征 + 文本规则 + 勒索后缀）
+    pub virus: crate::model::VirusDb,
+    /// 最近一次病毒库扫描的命中记录
+    pub virus_hits: Vec<crate::model::VirusHit>,
+    /// 病毒库扫描是否进行中
+    pub virus_scanning: bool,
+    /// 病毒库最近一次操作结果提示
+    pub virus_message: String,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -200,6 +208,10 @@ impl Shared {
             behavior: None,
             behavior_running: false,
             esf_events: VecDeque::new(),
+            virus: crate::core::virusdb::load(),
+            virus_hits: Vec::new(),
+            virus_scanning: false,
+            virus_message: String::new(),
             seen: HashSet::new(),
             next_id,
         };

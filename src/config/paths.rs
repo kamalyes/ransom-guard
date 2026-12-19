@@ -34,6 +34,11 @@ pub fn audit_path() -> PathBuf {
     config_dir().join(AUDIT_FILE_NAME)
 }
 
+/// 本地病毒库路径
+pub fn virusdb_path() -> PathBuf {
+    config_dir().join("virusdb.json")
+}
+
 /// 单实例锁路径
 pub fn lock_path() -> PathBuf {
     config_dir().join(LOCK_FILE_NAME)

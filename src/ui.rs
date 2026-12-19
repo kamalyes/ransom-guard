@@ -77,6 +77,24 @@ impl ProcView {
     }
 }
 
+/// 病毒库内容子面板
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirusPanel {
+    Hashes,
+    Rules,
+    Hits,
+}
+
+impl VirusPanel {
+    fn label(self) -> &'static str {
+        match self {
+            VirusPanel::Hashes => "哈希特征",
+            VirusPanel::Rules => "检测规则",
+            VirusPanel::Hits => "扫描命中",
+        }
+    }
+}
+
 /// 明细单元格类型
 #[derive(Clone, Copy)]
 enum ProcCell {
@@ -417,6 +435,7 @@ enum Tab {
     Checks,
     Canaries,
     Intel,
+    Virus,
     Process,
     Behavior,
     Network,
@@ -575,6 +594,11 @@ struct Data {
     /// 进程行为画像（按需采集）
     behavior: Option<ProcBehavior>,
     behavior_running: bool,
+    /// 本地病毒库与扫描状态
+    virus: VirusDb,
+    virus_hits: Vec<VirusHit>,
+    virus_scanning: bool,
+    virus_message: String,
 }
 
 pub struct RansomGuardApp {
@@ -639,6 +663,11 @@ pub struct RansomGuardApp {
     /// 进程行为：PID 输入框与当前展示的 PID
     behavior_pid_input: String,
     behavior_pid: Option<u32>,
+    /// 病毒库：搜索、子面板、在线地址与导入路径输入
+    virus_search: String,
+    virus_panel: VirusPanel,
+    virus_url_input: String,
+    virus_import_input: String,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -702,6 +731,10 @@ impl RansomGuardApp {
             intel_page: 0,
             behavior_pid_input: String::new(),
             behavior_pid: None,
+            virus_search: String::new(),
+            virus_panel: VirusPanel::Hashes,
+            virus_url_input: String::new(),
+            virus_import_input: String::new(),
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -962,6 +995,10 @@ impl RansomGuardApp {
             intel_scan_running: g.intel_scan_running,
             behavior: g.behavior.clone(),
             behavior_running: g.behavior_running,
+            virus: g.virus.clone(),
+            virus_hits: g.virus_hits.clone(),
+            virus_scanning: g.virus_scanning,
+            virus_message: g.virus_message.clone(),
         }
     }
 
@@ -2883,6 +2920,356 @@ impl RansomGuardApp {
                     self.proc_selected = None;
                 }
             }
+        }
+    }
+
+    /// 病毒库页：哈希特征 + 文本规则 + 勒索后缀，支持在线更新 / 本地导入 / 情报同步 / 进程扫描
+    fn tab_virus(&mut self, ui: &mut egui::Ui, d: &Data) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("病毒库").size(20.0).strong());
+            ui.label(
+                RichText::new(format!(
+                    "{} 条特征 · 版本 {}",
+                    d.virus.total(),
+                    if d.virus.version.is_empty() {
+                        "—"
+                    } else {
+                        d.virus.version.as_str()
+                    }
+                ))
+                .size(12.0)
+                .color(c_muted()),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "哈希特征比对进程可执行文件，文本规则匹配命令行 / 路径 / 进程名；支持在线更新、本地导入与情报同步",
+            )
+            .size(11.5)
+            .color(c_muted()),
+        );
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            virus_metric(ui, "哈希特征", d.virus.hashes.len().to_string(), c_blue());
+            virus_metric(ui, "检测规则", d.virus.rules.len().to_string(), c_accent());
+            virus_metric(ui, "勒索后缀", d.virus.ransom_exts.len().to_string(), c_yellow());
+            virus_metric(
+                ui,
+                "命中记录",
+                d.virus_hits.len().to_string(),
+                if d.virus_hits.is_empty() { c_muted() } else { c_red() },
+            );
+        });
+        ui.add_space(10.0);
+
+        let mut do_update = false;
+        let mut do_import = false;
+        let mut do_sync = false;
+        let mut do_scan = false;
+        card(ui, "更新与导入", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                ui.label(RichText::new("在线地址").size(11.5).color(c_muted()));
+                text_input(
+                    ui,
+                    &mut self.virus_url_input,
+                    "https://…（CSV / JSON / YAML，多个用逗号分隔）",
+                    320.0,
+                );
+                if virus_action_btn(ui, "立即更新", true, d.virus_scanning).clicked() {
+                    do_update = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                ui.label(RichText::new("本地文件").size(11.5).color(c_muted()));
+                text_input(
+                    ui,
+                    &mut self.virus_import_input,
+                    "/path/to/virusdb.csv 或 .json / .yaml",
+                    320.0,
+                );
+                if virus_action_btn(ui, "导入", false, false).clicked() {
+                    do_import = true;
+                }
+                if virus_action_btn(ui, "从情报同步", false, false).clicked() {
+                    do_sync = true;
+                }
+                if virus_action_btn(ui, if d.virus_scanning { "扫描中…" } else { "扫描进程" }, false, d.virus_scanning)
+                    .clicked()
+                {
+                    do_scan = true;
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if d.virus_message.is_empty() {
+                    format!(
+                        "来源 {} · 更新于 {}",
+                        if d.virus.source.is_empty() { "—" } else { d.virus.source.as_str() },
+                        if d.virus.updated_at.is_empty() { "—" } else { d.virus.updated_at.as_str() }
+                    )
+                } else {
+                    d.virus_message.clone()
+                })
+                .size(11.0)
+                .color(c_muted()),
+            );
+        });
+
+        if do_update {
+            let urls: Vec<String> = self
+                .virus_url_input
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if urls.is_empty() {
+                self.shared.lock().unwrap().virus_message = "请先填写至少一个在线地址".into();
+            } else {
+                self.shared.lock().unwrap().virus_message = "正在下载并合并病毒库…".into();
+                let shared = self.shared.clone();
+                std::thread::spawn(move || {
+                    let result = crate::core::virusdb::fetch_urls(&urls);
+                    let mut g = shared.lock().unwrap();
+                    match result {
+                        Ok((incoming, ok)) => {
+                            let added = g.virus.merge(incoming);
+                            g.virus.version = format!("online-{}", crate::core::util::time::now_str());
+                            g.virus.updated_at = crate::core::util::time::now_str();
+                            g.virus.source = format!("在线 {}", ok.join(", "));
+                            let db = g.virus.clone();
+                            let _ = crate::core::virusdb::save(&db);
+                            g.virus_message =
+                                format!("在线更新完成：新增 {added} 条，来源 {} 个", ok.len());
+                        }
+                        Err(e) => g.virus_message = format!("在线更新失败：{e}"),
+                    }
+                });
+            }
+        }
+        if do_import {
+            let path = self.virus_import_input.clone();
+            self.shared.lock().unwrap().virus_message = "正在导入本地病毒库…".into();
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                let result = crate::core::virusdb::import_path(&path);
+                let mut g = shared.lock().unwrap();
+                match result {
+                    Ok(incoming) => {
+                        let added = g.virus.merge(incoming);
+                        g.virus.version = format!("import-{}", crate::core::util::time::now_str());
+                        g.virus.updated_at = crate::core::util::time::now_str();
+                        g.virus.source = format!("本地导入 {path}");
+                        let db = g.virus.clone();
+                        let _ = crate::core::virusdb::save(&db);
+                        g.virus_message = format!("导入完成：新增 {added} 条");
+                    }
+                    Err(e) => g.virus_message = format!("导入失败：{e}"),
+                }
+            });
+        }
+        if do_sync {
+            self.shared.lock().unwrap().virus_message = "正在从威胁情报同步哈希…".into();
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                let added = crate::core::virusdb::sync_from_intel(&shared);
+                let mut g = shared.lock().unwrap();
+                g.virus_message = if added == 0 {
+                    "情报同步完成：没有新增哈希".to_string()
+                } else {
+                    format!("情报同步完成：新增 {added} 条哈希")
+                };
+            });
+        }
+        if do_scan {
+            self.shared.lock().unwrap().virus_scanning = true;
+            self.shared.lock().unwrap().virus_message = "正在扫描运行中进程…".into();
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                let (_, msg) = crate::core::virusdb::scan(&shared);
+                let mut g = shared.lock().unwrap();
+                g.virus_scanning = false;
+                g.virus_message = msg;
+            });
+        }
+
+        ui.add_space(8.0);
+        card(ui, "家族分布", |ui| {
+            let stats = d.virus.family_stats(8);
+            if stats.is_empty() {
+                ui.label(
+                    RichText::new("库里还没有带家族标注的哈希特征")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+            } else {
+                let max = stats.iter().map(|s| s.1).max().unwrap_or(1) as f32;
+                for (name, count) in stats {
+                    network_bar_row(
+                        ui,
+                        &format!("{name} · {count}"),
+                        format!("{count}"),
+                        count as f32 / max,
+                        c_blue(),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        card(ui, "库内容", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for panel in [VirusPanel::Hashes, VirusPanel::Rules, VirusPanel::Hits] {
+                    let count = match panel {
+                        VirusPanel::Hashes => d.virus.hashes.len(),
+                        VirusPanel::Rules => d.virus.rules.len(),
+                        VirusPanel::Hits => d.virus_hits.len(),
+                    };
+                    let label = format!("{} {count}", panel.label());
+                    if proc_view_tab(ui, self.virus_panel == panel, &label) {
+                        self.virus_panel = panel;
+                    }
+                }
+                ui.add_space(10.0);
+                text_input(
+                    ui,
+                    &mut self.virus_search,
+                    "搜索家族 / 哈希 / 规则 / 进程",
+                    220.0,
+                );
+            });
+            ui.add_space(8.0);
+            let q = self.virus_search.trim().to_ascii_lowercase();
+            let empty_hint = match self.virus_panel {
+                VirusPanel::Hashes => "没有匹配的哈希特征，试试导入或在线更新",
+                VirusPanel::Rules => "没有匹配的检测规则",
+                VirusPanel::Hits => "还没有扫描命中，点击「扫描进程」开始比对",
+            };
+            let mut shown = 0usize;
+            egui::ScrollArea::vertical()
+                .id_source("virus_list")
+                .max_height(320.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match self.virus_panel {
+                        VirusPanel::Hashes => {
+                            for (sha, entry) in &d.virus.hashes {
+                                if !q.is_empty()
+                                    && !sha.contains(&q)
+                                    && !entry.family.to_ascii_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                if shown >= 300 {
+                                    break;
+                                }
+                                shown += 1;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new(truncate(sha, 20))
+                                            .size(11.0)
+                                            .color(c_muted()),
+                                    )
+                                    .on_hover_text(sha);
+                                    chip(
+                                        ui,
+                                        if entry.family.is_empty() {
+                                            "未标注家族"
+                                        } else {
+                                            &entry.family
+                                        },
+                                        severity_text_color(&entry.severity),
+                                    );
+                                    for tag in &entry.tags {
+                                        chip(ui, tag, c_muted());
+                                    }
+                                });
+                            }
+                        }
+                        VirusPanel::Rules => {
+                            for rule in &d.virus.rules {
+                                if !q.is_empty()
+                                    && !rule.name.to_ascii_lowercase().contains(&q)
+                                    && !rule.id.to_ascii_lowercase().contains(&q)
+                                    && !rule.pattern.to_ascii_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                if shown >= 300 {
+                                    break;
+                                }
+                                shown += 1;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    chip(ui, &rule.id, severity_text_color(&rule.severity));
+                                    ui.label(RichText::new(&rule.name).size(11.5).color(c_text()));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            rule.target, rule.pattern
+                                        ))
+                                        .size(11.0)
+                                        .color(c_muted()),
+                                    );
+                                    for tag in &rule.attack {
+                                        chip(ui, tag, c_accent());
+                                    }
+                                });
+                            }
+                        }
+                        VirusPanel::Hits => {
+                            for hit in &d.virus_hits {
+                                if !q.is_empty()
+                                    && !hit.name.to_ascii_lowercase().contains(&q)
+                                    && !hit.process.to_ascii_lowercase().contains(&q)
+                                    && !hit.target.to_ascii_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                if shown >= 300 {
+                                    break;
+                                }
+                                shown += 1;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    chip(
+                                        ui,
+                                        if hit.kind == "hash" { "哈希" } else { "规则" },
+                                        severity_text_color(&hit.severity),
+                                    );
+                                    ui.label(RichText::new(&hit.process).size(11.5).color(c_text()));
+                                    ui.label(
+                                        RichText::new(&hit.detail).size(11.0).color(c_muted()),
+                                    );
+                                    for tag in &hit.attack {
+                                        chip(ui, tag, c_accent());
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if shown == 0 {
+                        ui.label(RichText::new(empty_hint).size(11.5).color(c_muted()));
+                    }
+                });
+        });
+
+        if !d.virus.ransom_exts.is_empty() {
+            ui.add_space(8.0);
+            card(ui, "勒索后缀", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for ext in &d.virus.ransom_exts {
+                        chip(ui, ext, c_yellow());
+                    }
+                });
+            });
         }
     }
 
@@ -6748,6 +7135,14 @@ impl RansomGuardApp {
                 nav_item(
                     ui,
                     &mut self.tab,
+                    Tab::Virus,
+                    "病毒库",
+                    format!("{}", d.virus.total()),
+                    "本地哈希特征、文本检测规则与勒索后缀：支持在线更新、本地导入与进程扫描",
+                );
+                nav_item(
+                    ui,
+                    &mut self.tab,
                     Tab::Behavior,
                     "进程行为",
                     String::new(),
@@ -6970,6 +7365,7 @@ impl RansomGuardApp {
                                     Tab::Canaries => self.tab_canaries(ui, &d),
                                     Tab::Intel => self.tab_intel(ui, &d),
                                     Tab::Process => self.tab_process(ui, &d),
+                                    Tab::Virus => self.tab_virus(ui, &d),
                                     Tab::Behavior => self.tab_behavior(ui, &d),
                                     Tab::Network => self.tab_network(ui, &d),
                                     Tab::Response => self.tab_response(ui, &d),
@@ -10617,6 +11013,20 @@ fn draw_nav_icon(p: &egui::Painter, c: egui::Pos2, tab: Tab, col: Color32) {
             p.circle_stroke(c + egui::vec2(0.0, 0.0), 2.8, s);
             p.circle_filled(c, 1.2, col);
         }
+        Tab::Virus => {
+            // 病毒库：盾形 + 中心提示点
+            let pts = vec![
+                c + egui::vec2(0.0, -6.6),
+                c + egui::vec2(5.6, -3.6),
+                c + egui::vec2(4.2, 4.2),
+                c + egui::vec2(0.0, 6.9),
+                c + egui::vec2(-4.2, 4.2),
+                c + egui::vec2(-5.6, -3.6),
+            ];
+            p.add(egui::Shape::closed_line(pts, s));
+            p.line_segment([c + egui::vec2(0.0, -1.8), c + egui::vec2(0.0, 2.4)], s);
+            p.circle_filled(c + egui::vec2(0.0, -3.4), 1.1, col);
+        }
         Tab::Process => {
             for i in -1..=1 {
                 let y = i as f32 * 4.4;
@@ -10942,6 +11352,64 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
                 ui.label(RichText::new(text).size(10.8).strong().color(text_col));
             });
         });
+}
+
+/// 病毒库指标卡
+fn virus_metric(ui: &mut egui::Ui, label: &str, value: String, color: Color32) {
+    egui::Frame::none()
+        .fill(c_card2())
+        .rounding(Rounding::same(10.0))
+        .stroke(Stroke::new(1.0_f32, with_alpha(c_border(), 160)))
+        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(126.0);
+                ui.label(RichText::new(label).size(10.8).color(c_muted()));
+                ui.add_space(2.0);
+                ui.label(RichText::new(value).size(18.0).strong().color(color));
+            });
+        });
+}
+
+/// 病毒库操作按钮：主操作用强调色实心，其余为卡片色描边按钮
+fn virus_action_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    primary: bool,
+    busy: bool,
+) -> egui::Response {
+    let enabled = !busy;
+    let text_col = if !enabled {
+        c_muted()
+    } else if primary {
+        c_bg()
+    } else {
+        c_text()
+    };
+    let fill = if !enabled {
+        c_card2()
+    } else if primary {
+        c_accent()
+    } else {
+        c_card()
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(11.5).strong().color(text_col))
+            .fill(fill)
+            .rounding(Rounding::same(7.0))
+            .min_size(egui::vec2(0.0, 26.0)),
+    )
+}
+
+/// 严重级别文本 → 强调色
+fn severity_text_color(level: &str) -> Color32 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "critical" | "严重" => c_red(),
+        "high" | "高危" => c_yellow(),
+        "medium" | "中危" => c_accent(),
+        _ => c_muted(),
+    }
 }
 
 /// 进程行为页的「键：值」行，值支持自动换行，避免长路径 / 哈希撑破卡片
@@ -11365,8 +11833,31 @@ mod layout_tests {
             intel_page: 0,
             behavior_pid_input: String::new(),
             behavior_pid: None,
+            virus_search: String::new(),
+            virus_panel: VirusPanel::Hashes,
+            virus_url_input: String::new(),
+            virus_import_input: String::new(),
             doc_shots: None,
         }
+    }
+
+    #[test]
+    fn virus_tab_renders_with_seed_db() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut app = test_app();
+        app.tab = Tab::Virus;
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let _ = app.draw_with_scroll_metrics(ctx);
+            });
+        }
+        assert!(app.tab == Tab::Virus, "病毒库页签应保持选中");
     }
 
     #[test]
