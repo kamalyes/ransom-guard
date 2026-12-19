@@ -1018,15 +1018,23 @@ fn apple_escape(s: &str) -> String {
 }
 
 /// 解压安装包并请求管理员权限覆盖安装（macOS 走 install-macos.sh，Windows 走 install-windows.ps1）
+///
+/// 升级后 hook 内嵌在同一次提权命令里执行：安装脚本会结束旧进程，必须由提权 shell 继续接棒
 pub fn install_package(
     zip: &std::path::Path,
+    post_hook: &str,
+    env: &[(&str, String)],
     on_progress: &mut dyn FnMut(Progress),
     base: &Progress,
 ) -> Result<String, String> {
     use std::process::Command;
     let mut p = base.clone();
     p.phase = Phase::Installing;
-    p.message = "正在解压并请求管理员权限覆盖安装".into();
+    p.message = if post_hook.trim().is_empty() {
+        "正在解压并请求管理员权限覆盖安装".into()
+    } else {
+        "正在解压、请求管理员权限覆盖安装并执行升级后 hook".into()
+    };
     on_progress(p);
     #[cfg(target_os = "macos")]
     {
@@ -1045,7 +1053,18 @@ pub fn install_package(
         }
         let script = find_file(&dir, "install-macos.sh", 3)
             .ok_or("安装包内未找到 install-macos.sh，请打开下载页手动安装")?;
-        let cmdline = format!("bash {}", shell_quote(&script));
+        let mut cmdline = format!("bash {}", shell_quote(&script));
+        let hook = post_hook.trim();
+        if !hook.is_empty() {
+            let hook_cmd = hook_shell_invocation(std::path::Path::new(hook));
+            // hook 失败只留标记并保留 0 退出码：安装已生效，不应让用户误以为整体失败
+            cmdline = format!(
+                "{} && ( {} {} || echo 'RG_POST_HOOK_FAILED' 1>&2 )",
+                cmdline,
+                hook_env_prefix("post", env),
+                hook_cmd
+            );
+        }
         let script_src = format!(
             "do shell script \"{}\" with administrator privileges",
             apple_escape(&cmdline)
@@ -1054,11 +1073,12 @@ pub fn install_package(
             .args(["-e", &script_src])
             .output()
             .map_err(|e| format!("请求管理员权限失败: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        if stderr.contains("RG_POST_HOOK_FAILED") {
+            return Ok("已覆盖安装到 /Applications，但升级后 hook 执行失败".into());
+        }
         if !out.status.success() {
-            return Err(format!(
-                "安装失败：{}",
-                tail(&String::from_utf8_lossy(&out.stderr), 300)
-            ));
+            return Err(format!("安装失败：{}", tail(&stderr, 300)));
         }
         Ok("已覆盖安装到 /Applications，后台守护将自动拉起".into())
     }
@@ -1082,27 +1102,72 @@ pub fn install_package(
         }
         let script = find_file(&dir, "install-windows.ps1", 3)
             .ok_or("安装包内未找到 install-windows.ps1，请打开下载页手动安装")?;
-        let run = format!(
-            "Start-Process -FilePath powershell -Verb RunAs -Wait -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}')",
+        let mut run = format!(
+            "$p = Start-Process -FilePath powershell -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}'); if ($p.ExitCode -ne 0) {{ exit $p.ExitCode }}",
             ps_quote(&script)
         );
+        let hook = post_hook.trim();
+        if !hook.is_empty() {
+            let mut env_set = String::new();
+            for (k, v) in env.iter().chain(std::iter::once(&("RG_STAGE", "post".to_string()))) {
+                env_set.push_str(&format!("$env:{k}='{}'; ", v.replace('\'', "''")));
+            }
+            run.push_str(&format!(
+                "; {env_set} & '{}'; if ($LASTEXITCODE -ne 0) {{ Write-Error 'RG_POST_HOOK_FAILED'; exit 0 }}",
+                hook.replace('\'', "''")
+            ));
+        }
         let out = Command::new("powershell")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &run])
             .output()
             .map_err(|e| format!("请求管理员权限失败: {e}"))?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if text.contains("RG_POST_HOOK_FAILED") {
+            return Ok("已覆盖安装到 Program Files\\RansomGuard，但升级后 hook 执行失败".into());
+        }
         if !out.status.success() {
-            return Err(format!(
-                "安装失败：{}",
-                tail(&String::from_utf8_lossy(&out.stderr), 300)
-            ));
+            return Err(format!("安装失败：{}", tail(&text, 300)));
         }
         Ok("已覆盖安装到 Program Files\\RansomGuard".into())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = zip;
+        let _ = post_hook;
+        let _ = env;
         Err("当前平台暂不支持应用内自动安装，请打开下载页手动安装".into())
     }
+}
+
+/// 提权 shell 里执行 hook 的命令行（.sh/.bash/.zsh 用解释器，其他直接执行）
+#[cfg(target_os = "macos")]
+fn hook_shell_invocation(path: &std::path::Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let quoted = shell_quote(path);
+    match ext.as_str() {
+        "sh" | "bash" => format!("bash {quoted}"),
+        "zsh" => format!("zsh {quoted}"),
+        _ => quoted,
+    }
+}
+
+/// 提权 shell 的环境变量前缀：RG_STAGE 与升级上下文
+#[cfg(target_os = "macos")]
+fn hook_env_prefix(stage: &str, env: &[(&str, String)]) -> String {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let mut out = format!("RG_STAGE={}", quote(stage));
+    for (k, v) in env {
+        out.push_str(&format!(" {k}={}", quote(v)));
+    }
+    out
 }
 
 /// 重启自身（安装完成后拉起新版本）
@@ -1160,29 +1225,14 @@ pub fn upgrade(
         run_hook("pre", &opts.pre_hook, &env, std::time::Duration::from_secs(300))?;
     }
 
-    let installed = install_package(&dest, on_progress, &base)?;
-
-    let mut note = String::new();
-    if !opts.post_hook.trim().is_empty() {
-        let mut p = base.clone();
-        p.phase = Phase::PostHook;
-        p.message = "执行升级后 hook（可用于迁移配置、验证服务）".into();
-        on_progress(p);
-        env.push(("RG_INSTALLED", "1".to_string()));
-        // 安装已生效，后置 hook 失败只提示不回滚
-        if let Err(e) = run_hook("post", &opts.post_hook, &env, std::time::Duration::from_secs(300)) {
-            note = e;
-        }
-    }
+    // 升级后 hook 交给提权命令收尾：安装脚本会结束旧进程，独立线程可能来不及执行
+    env.push(("RG_INSTALLED", "1".to_string()));
+    let installed = install_package(&dest, &opts.post_hook, &env, on_progress, &base)?;
 
     let mut p = base.clone();
     p.phase = Phase::Done;
     p.done = true;
-    p.message = if note.is_empty() {
-        format!("{installed}，重启后即用新版本")
-    } else {
-        format!("{installed}；升级后 hook 提示：{note}")
-    };
+    p.message = format!("{installed}，重启后即用新版本");
     on_progress(p);
     Ok(())
 }
