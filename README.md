@@ -64,6 +64,32 @@ ransom-guard --machine-code
 
 > 开发 / 巡检时可在 debug 构建设置 `RANSOM_GUARD_TRIAL_DAYS=1`（体验天数）或 `RANSOM_GUARD_TRIAL_EXPIRED=1`（强制按已到期处理）预览激活弹窗，发布构建会忽略这两个变量
 
+### Windows 包签名（自签证书）
+
+Windows 包内所有 `.exe` 均已做 Authenticode 签名，自签公钥证书随包提供：`ransom-guard-codesign.crt`
+
+自签证书不在公共信任链中，首次运行 SmartScreen 仍会提示「未知发布者」，信任后即显示发布者名称：
+
+- 图形界面：右键 `ransom-guard-codesign.crt` → 安装证书 → 本地计算机 → 放入「受信任的根证书颁发机构」
+- 管理员 PowerShell：`certutil -addstore Root ransom-guard-codesign.crt`
+
+```powershell
+# 校验签名状态与签名者
+Get-AuthenticodeSignature .\ransom-guard.exe | Format-List Status, SignerCertificate
+```
+
+重新生成证书并签名（私钥只留在本地 `pki/`，已被 .gitignore 忽略）：
+
+```bash
+openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \
+  -keyout pki/windows-codesign.key -out pki/windows-codesign.crt \
+  -subj "/C=CN/O=RansomGuard/CN=RansomGuard Self-Signed Code Signing" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=critical,codeSigning"
+bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证书签名
+```
+
 ## 界面预览（有图有真相）
 
 ![RansomGuard 界面巡览](docs/images/demo-tour.gif)

@@ -101,11 +101,42 @@ stage_windows() {
   for b in "${CLUSTER_BINS[@]}"; do
     cp "$bin_dir/$b.exe" "$out/"
   done
+  sign_windows_exes "$out"
   cp "$ROOT/scripts/install-windows.ps1" "$ROOT/scripts/install-windows.cmd" \
      "$ROOT/scripts/uninstall-windows.ps1" "$ROOT/README.md" "$out/"
   cp -R "$ROOT/rules" "$out/rules"
   rm -f "$zip"
   (cd "$ROOT/dist" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$zip")
+}
+
+# Windows Authenticode 自签证书签名：证书与私钥默认放在 pki/（.gitignore 已忽略），
+# 可用 RANSOM_GUARD_WINDOWS_CERT / RANSOM_GUARD_WINDOWS_KEY 指定其它路径
+sign_windows_exes() {
+  local out="$1"
+  local cert="${RANSOM_GUARD_WINDOWS_CERT:-$ROOT/pki/windows-codesign.crt}"
+  local key="${RANSOM_GUARD_WINDOWS_KEY:-$ROOT/pki/windows-codesign.key}"
+  if ! command -v osslsigncode >/dev/null 2>&1; then
+    echo "警告: 未安装 osslsigncode，跳过 Windows 代码签名（brew install osslsigncode）"
+    return 0
+  fi
+  if [[ ! -f "$cert" || ! -f "$key" ]]; then
+    echo "警告: 未找到自签代码签名证书 $cert，跳过 Windows 代码签名"
+    return 0
+  fi
+  local exe
+  for exe in "$out"/*.exe; do
+    osslsigncode sign -certs "$cert" -key "$key" \
+      -n "Ransom Guard" -i "https://github.com/kamalyes/ransom-guard" \
+      -h sha256 -in "$exe" -out "$exe.signed" >/dev/null 2>&1 || {
+        echo "警告: 签名失败 $(basename "$exe")"
+        rm -f "$exe.signed"
+        continue
+      }
+    mv "$exe.signed" "$exe"
+  done
+  # 附上公钥证书，方便用户把自签根证书加入「受信任的根证书颁发机构」
+  cp "$cert" "$out/ransom-guard-codesign.crt"
+  echo "==> Windows 可执行文件已用自签证书签名"
 }
 
 mkdir -p dist
