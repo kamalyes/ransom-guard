@@ -557,6 +557,8 @@ impl Progress {
 pub struct UpgradeOptions {
     pub pre_hook: String,
     pub post_hook: String,
+    /// 安装完成后自动拉起界面（安装脚本会结束当前进程，由独立子进程延时打开）
+    pub launch_ui_after: bool,
 }
 
 /// 下载缓存目录：安装包与断点分片都在这里，可随时安全清理
@@ -1018,12 +1020,53 @@ fn apple_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// 安装脚本会结束当前进程，界面交给独立子进程延时拉起，避免升级后桌面空窗
+fn spawn_delayed_launcher(delay_secs: u64) {
+    let Some(target) = crate::platform::autostart::installed_gui() else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let app = if target.extension().and_then(|e| e.to_str()) == Some("app") {
+            target
+        } else {
+            target.parent().map(|p| p.to_path_buf()).unwrap_or(target)
+        };
+        let cmd = format!("sleep {delay_secs}; open {}", shell_quote(&app));
+        let _ = std::process::Command::new("sh")
+            .args(["-c", &cmd])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ps = format!(
+            "Start-Sleep -Seconds {delay_secs}; Start-Process -FilePath '{}'",
+            target.display().to_string().replace('\'', "''")
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = delay_secs;
+        let _ = target;
+    }
+}
+
 /// 解压安装包并请求管理员权限覆盖安装（macOS 走 install-macos.sh，Windows 走 install-windows.ps1）
 ///
 /// 升级后 hook 内嵌在同一次提权命令里执行：安装脚本会结束旧进程，必须由提权 shell 继续接棒
 pub fn install_package(
     zip: &std::path::Path,
     post_hook: &str,
+    launch_ui_after: bool,
     env: &[(&str, String)],
     on_progress: &mut dyn FnMut(Progress),
     base: &Progress,
@@ -1037,6 +1080,10 @@ pub fn install_package(
         "正在解压、请求管理员权限覆盖安装并执行升级后 hook".into()
     };
     on_progress(p);
+    if launch_ui_after {
+        // 必须在提权安装前启动：安装脚本随时会结束当前进程
+        spawn_delayed_launcher(25);
+    }
     #[cfg(target_os = "macos")]
     {
         let dir = std::env::temp_dir().join(format!("ransom-guard-install-{}", std::process::id()));
@@ -1228,7 +1275,14 @@ pub fn upgrade(
 
     // 升级后 hook 交给提权命令收尾：安装脚本会结束旧进程，独立线程可能来不及执行
     env.push(("RG_INSTALLED", "1".to_string()));
-    let installed = install_package(&dest, &opts.post_hook, &env, on_progress, &base)?;
+    let installed = install_package(
+        &dest,
+        &opts.post_hook,
+        opts.launch_ui_after,
+        &env,
+        on_progress,
+        &base,
+    )?;
 
     let mut p = base.clone();
     p.phase = Phase::Done;

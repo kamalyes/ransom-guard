@@ -889,6 +889,12 @@ impl RansomGuardApp {
         {
             app.spawn_update_check();
         }
+        // 登录自启界面按配置对齐：后台守护由安装脚本注册的 LaunchDaemon / 计划任务负责
+        if !app.settings_draft.demo && std::env::var_os("RANSOM_GUARD_DOC_SHOTS").is_none() {
+            if let Err(e) = platform::autostart::apply(app.settings_draft.launch_ui_at_login) {
+                app.show_toast(e, true);
+            }
+        }
         app
     }
 
@@ -936,6 +942,8 @@ impl RansomGuardApp {
         let opts = update::UpgradeOptions {
             pre_hook: self.settings_draft.update_pre_hook.clone(),
             post_hook: self.settings_draft.update_post_hook.clone(),
+            launch_ui_after: self.settings_draft.launch_ui_at_login
+                || self.settings_draft.update_auto_relaunch,
         };
         let state = self.update_state.clone();
         if let Ok(mut g) = state.lock() {
@@ -6500,6 +6508,10 @@ impl RansomGuardApp {
                         theme::set_kind(theme::ThemeKind::from_id(&clean.theme));
                         apply_theme(ui.ctx());
                         self.shared.lock().unwrap().settings = clean.clone();
+                        // 登录自启界面随设置即时生效（后台守护不受影响）
+                        if let Err(e) = platform::autostart::apply(clean.launch_ui_at_login) {
+                            self.show_toast(e, true);
+                        }
                         // 授权 / 体验期状态按新配置重新判定：激活后立即恢复自动处置，清除授权则回到只读模式
                         if !clean.demo {
                             let _ = trial::refresh(&clean);
@@ -6725,6 +6737,17 @@ impl RansomGuardApp {
                 );
                 ui.label(
                     RichText::new("依赖通知总开关，两项同开即全程无人值守")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.settings_draft.launch_ui_at_login,
+                    "登录后自动打开界面",
+                );
+                ui.label(
+                    RichText::new("后台守护始终开机自启，此处控制桌面界面是否随登录启动")
                         .size(10.5)
                         .color(c_muted()),
                 );

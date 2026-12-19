@@ -105,6 +105,8 @@ pub struct Settings {
     pub update_auto_relaunch: bool,
     /// 发现新版本 / 开始自动升级 / 升级完成时推送钉钉 / 企业微信（复用通知通道）
     pub update_notify: bool,
+    /// 登录后自动打开界面（后台守护由安装脚本注册，始终开机自启）
+    pub launch_ui_at_login: bool,
     /// 病毒库自动更新开关
     pub virus_auto_update: bool,
     /// 病毒库在线地址（可多个，逗号分隔；支持 RGUP1 签名包）
@@ -168,6 +170,7 @@ impl Default for Settings {
             update_auto_install: false,
             update_auto_relaunch: false,
             update_notify: true,
+            launch_ui_at_login: true,
             virus_auto_update: false,
             virus_update_url: String::new(),
             virus_update_hours: 24,

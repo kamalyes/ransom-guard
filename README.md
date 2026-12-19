@@ -283,6 +283,8 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --bins
 - **Windows**：运行 `ransom-guard-setup.exe` → 选择安装位置与开机自启 → 开始安装；安装到 `C:\Program Files\RansomGuard`，注册 SYSTEM 计划任务 `RansomGuard`（`--watchdog --daemon`，失败重启）并创建开始菜单快捷方式
 - **macOS**：双击 `Ransom Guard Installer.app` → 按向导安装到 `/Applications/Ransom Guard.app`；注册 `/Library/LaunchDaemons/com.kamalyes.ransom-guard.plist`（`KeepAlive=true`，`--watchdog --daemon`）
 
+> 后台守护的开机自启由安装脚本注册，升级覆盖安装会重新写入并立即拉起，所以升级后依旧开机即自启；桌面界面另由「登录后自动打开界面」控制（默认开启，macOS 写 `~/Library/LaunchAgents/com.kamalyes.ransom-guard.gui.plist`，Windows 写 `HKCU\...\Run`），应用内升级结束后也会延时自动拉起界面
+
 也可直接使用 `scripts/` 下的命令行脚本（`install-windows.ps1` / `install-windows.cmd` / `install-macos.sh` 及对应卸载脚本；卸载默认保留配置与取证数据，`-PurgeData` / `--purge` 可一并清理）
 
 ### 自我防护与卸载授权
