@@ -690,6 +690,9 @@ struct Data {
     /// 内存取证提取到的疑似密钥与最近一次提取提示
     key_findings: Vec<KeyFinding>,
     key_message: String,
+    /// 用密钥试解成功（通过明文结构校验）的密文文件与提示
+    recoveries: Vec<RecoveryResult>,
+    recovery_message: String,
     /// ESF 原生 helper 连接与运行状态
     esf_native_status: String,
 }
@@ -1299,6 +1302,8 @@ impl RansomGuardApp {
             vault_message: g.vault_message.clone(),
             key_findings: g.key_findings.clone(),
             key_message: g.key_message.clone(),
+            recoveries: g.recoveries.clone(),
+            recovery_message: g.recovery_message.clone(),
             esf_native_status: g.esf_native_status.clone(),
         }
     }
@@ -5997,9 +6002,14 @@ impl RansomGuardApp {
     fn key_card(&mut self, ui: &mut egui::Ui, d: &Data) {
         let findings = d.key_findings.clone();
         let message = d.key_message.clone();
+        let recoveries = d.recoveries.clone();
+        let recovery_message = d.recovery_message.clone();
         let mut rescan = false;
         let mut open_dir = false;
         let mut export = false;
+        let mut retry = false;
+        let mut open_recovered = false;
+        let mut decrypt_full: Option<RecoveryResult> = None;
         let mut copy: Option<String> = None;
         let mut jump_pid: Option<u32> = None;
         card(ui, "内存取证与密钥提取", |ui| {
@@ -6117,8 +6127,98 @@ impl RansomGuardApp {
                 }
             });
             ui.add_space(6.0);
+            // 真实解密验证：只有通过明文结构校验才会出现在这里
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(format!("试解成功 {}", recoveries.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(if recoveries.is_empty() { c_muted() } else { c_accent() }),
+                );
+                ui.label(
+                    RichText::new("用提取到的密钥真实解密候选密文，命中 ZIP/PDF/SQLite 等明文头才计入")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "算法与模式为验证结果而非猜测：AES 各模式 / ChaCha20 / RC4 / 重复密钥 XOR，支持「头 16 字节存 IV」布局，多轮加密按层展开（快速 3 层，深度试解至 7 层，预算不足会标注未穷尽）",
+                )
+                .size(10.5)
+                .color(with_alpha(c_muted(), 205)),
+            );
+            if !recovery_message.is_empty() {
+                ui.label(RichText::new(&recovery_message).size(11.0).color(c_accent()));
+            }
+            if recoveries.is_empty() {
+                ui.label(
+                    RichText::new("暂无恢复结果：需先提取到密钥，且存在高熵可疑密文")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for r in recoveries.iter().take(4) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &format!("{}%", r.confidence), c_accent());
+                        ui.label(RichText::new(&r.file).size(10.5).color(c_text()));
+                        ui.label(RichText::new(r.chain()).size(10.5).color(c_yellow()));
+                        ui.label(
+                            RichText::new(&r.format)
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 210)),
+                        );
+                        if ui
+                            .small_button("整文件解密")
+                            .on_hover_text("按验证出的层链解密整个文件到 forensics/recovered")
+                            .clicked()
+                        {
+                            decrypt_full = Some(r.clone());
+                        }
+                        if !r.out_path.is_empty()
+                            && ui
+                                .small_button("明文预览")
+                                .on_hover_text("打开已验证的明文头部预览")
+                                .clicked()
+                        {
+                            let _ = crate::platform::reveal_path(&r.out_path);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(&r.note)
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 185)),
+                    );
+                }
+                if recoveries.len() > 4 {
+                    ui.label(
+                        RichText::new(format!(
+                            "仅显示最近 4 / {} 条，完整结果见 recovery.json",
+                            recoveries.len()
+                        ))
+                        .size(10.5)
+                        .color(c_muted()),
+                    );
+                }
+            });
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .button("用已提取密钥试解")
+                    .on_hover_text("对监控目录与蜜罐目录下的高熵密文逐一验证解密")
+                    .clicked()
+                {
+                    retry = true;
+                }
+                if ui.button("打开恢复目录").clicked() {
+                    open_recovered = true;
+                }
                 if ui
                     .button("重新扫描取证转储")
                     .on_hover_text("扫描数据目录下全部 .dmp/.raw，重启后也能追溯历史案件")
@@ -6157,6 +6257,38 @@ impl RansomGuardApp {
             let dir = crate::config::config_dir().join("forensics");
             let _ = std::fs::create_dir_all(&dir);
             crate::platform::reveal_path(&dir.display().to_string());
+        }
+        if open_recovered {
+            let dir = crate::config::config_dir().join("forensics").join("recovered");
+            let _ = std::fs::create_dir_all(&dir);
+            crate::platform::reveal_path(&dir.display().to_string());
+        }
+        if retry {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                let _ = crate::core::cryptorecover::rescan(&shared);
+            });
+            self.show_toast("已开始用现有密钥试解可疑密文", false);
+        }
+        if let Some(r) = decrypt_full {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                match crate::core::cryptorecover::decrypt_default(&r) {
+                    Ok(path) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.recovery_message = format!("已整文件解密 {} → {}", r.file, path);
+                            s.log(format!("整文件解密完成: {} → {}", r.file, path));
+                        }
+                        let _ = crate::platform::reveal_path(&path);
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.recovery_message = format!("整文件解密失败: {e}");
+                        }
+                    }
+                }
+            });
+            self.show_toast("已开始整文件解密", false);
         }
         if export {
             match export_key_report(&findings) {

@@ -48,6 +48,16 @@ macOS EDR 架构方案与能力迁移的外部参考来源，按用途分类；�
 | TheHive | [GitHub](https://github.com/TheHive-Project/TheHive) · [文档](https://docs.strangebee.com/thehive/) | 安全事件案件管理 |
 | DFIR-IRIS | [GitHub](https://github.com/dfir-iris/iris-web) · [文档](https://docs.dfir-iris.org/) | 事件响应与案件协作 |
 | OpenCTI | [GitHub](https://github.com/OpenCTI-Platform/opencti) · [文档](https://docs.opencti.io/) | 威胁情报与 IOC 关系视图 |
+| aeskeyfind | [GitHub](https://github.com/makomk/aeskeyfind) | 用 AES 密钥扩展结构反推内存中的原始密钥（逐字节校验） |
+| CryKeX | [GitHub](https://github.com/kholia/crykex) | 跨平台 AES / RSA 密钥搜索与算法判定 |
+| rsakeyfind | [GitHub](https://github.com/makomk/rsakeyfind) | 按 ASN.1 DER 结构定位内存中的 RSA 私钥 |
+| bulk_extractor | [GitHub](https://github.com/simsong/bulk_extractor) | 面向磁盘镜像的结构特征扫描与特征提取 |
+| PhotoRec | [GitHub](https://github.com/cgsecurity/testdisk) | 基于文件魔数表的格式识别（密文被错误重命名时的兜底） |
+| Volatility 3 | [GitHub](https://github.com/volatilityfoundation/volatility3) · [文档](https://volatility3.readthedocs.io) | 内存镜像离线分析（进程、句柄、缓存） |
+| WinPmem | [GitHub](https://github.com/Velocidex/WinPmem) | Windows 物理内存采集 |
+| AVML | [GitHub](https://github.com/microsoft/avml) | Linux 物理内存采集（便携、无依赖） |
+| Kaspersky 勒索解密器 | [No Ransom](https://www.nomoreransom.org) · [Kaspersky 工具](https://www.kaspersky.com/downloads/ransomware-decryption-tools) | 先定位算法与 IV 布局，再用明文头验证解密是否成功 |
+| Cisco Talos 勒索分析 | [Talos 博客](https://blog.talosintelligence.com/) | 家族级加密流程拆解与解密器验证方法 |
 
 ## 3 规则与威胁情报
 
@@ -96,6 +106,9 @@ macOS EDR 架构方案与能力迁移的外部参考来源，按用途分类；�
 | EndpointSecurity 事件流与 AUTH 拦截 | `core/esf.rs`、`core/respond/file_guard.rs`、`platform/mac/esf.rs`、`main.rs --esf-feed` / `--esf-response` | 原生 ESF 需 Apple 特批 entitlement，启动检测并记录状态；通过外部 JSONL 事件流接入 `exec` / `mmap` / `rename` / `write` / `unlink` 与 `auth_*`（含 `auth_exec`），复用签名策略、命令行规则与蜜罐/后缀/熵值检测；AUTH 文件事件按诱饵/勒索后缀策略、`auth_exec` 按代码签名策略返回 allow / deny，由外部客户端内核态强制执行 |
 | 云端威胁情报 | `core/intel.rs`、`main.rs --sync-intel`、`model/settings.rs` | IOC 订阅（HTTP(S) / `file://` / 本地文件，JSON / 纯文本）持久化 `intel.json`；VirusTotal / AbuseIPDB 在线信誉查询与 12 小时 TTL 缓存；接入网络 IP 与进程哈希检测 |
 | 内存扫描 | `core/memscan.rs`、`core/forensics.rs`、`main.rs --scan-memory` | Windows `ReadProcessMemory` / macOS `mach_vm_read_overwrite` 实时进程内存扫描 + `forensics/` 转储流式扫描；匹配黑名单/情报 IP（ASCII / UTF-16LE）与勒索标记字符串 |
+| aeskeyfind / CryKeX / rsakeyfind 密钥反推 | `core/keyscan.rs`、`model/keys.rs` | AES-128/192/256 密钥扩展逐字节反推、ChaCha/Salsa sigma 常量、ASN.1 DER 与 PEM 私钥结构、SM4 FK 常量；结果写 `keys.json` 并在响应记录页打码展示 |
+| 解密器验证方法（Talos / Kaspersky） | `core/cryptorecover.rs`、`model/recover.rs` | 用提取到的密钥真实解密候选密文，先按魔数再校验结构字段（ZIP 方法 / 文件名、PDF 版本行 + 对象 + 字典、PNG IHDR、SQLite 页大小、OLE2 扇区位移）拒绝假链；AES 各模式 + ChaCha20 + RC4 + 重复密钥 XOR，支持「头 16 字节存 IV」布局与迭代加深的多层链式恢复（默认 3 层、深度 7 层） |
+| PhotoRec 魔数表 | `core/cryptorecover.rs` | 明文格式识别表（含 TAR 257 偏移、MP4 4 偏移），命中才输出恢复结果，避免把随机字节当明文 |
 
 ## 7 工具链与依赖
 

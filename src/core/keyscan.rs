@@ -362,7 +362,8 @@ fn find(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// 字节串转小写十六进制（供密钥展示与其他取证模块复用）
+pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push_str(&format!("{b:02x}"));

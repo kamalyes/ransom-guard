@@ -30,6 +30,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 flate2 = "1"
 ring = "0.17"
 sha2 = "0.10"
+# 密钥试解：AES 分组算法（ECB/CBC/CTR/CFB/OFB 由本仓库按 FIPS-197 组装）
+aes = "0.8"
 base64 = "0.22"
 tower = { version = "0.4", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }

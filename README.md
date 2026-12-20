@@ -176,6 +176,7 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **进程内存扫描** | Windows `ReadProcessMemory` / macOS `mach_vm_read_overwrite` 双编码（ASCII + UTF-16LE）扫描，取证转储同样适用 |
 | **自动取证** | 严重告警与「勒索 / 注入 / 凭据」类可疑高危行为在自动处置**之前**落盘快照：Windows `MiniDumpWriteDump` 完整进程内存，macOS `sample` 调用栈，生成带 SHA-256 的 `case.json` 案件清单 |
 | **内存密钥提取** | 转储后自动扫描加密密钥并推算算法：按 aeskeyfind / CryKeX 思路用 AES 11/13/15 轮密钥扩展逐字节反推原始密钥、识别 ChaCha20 / Salsa20 sigma 常量、按 ASN.1 DER / PEM 结构定位 RSA 私钥、用 SM4 FK 常量判断国密实现；结果写入 `keys.json`，响应记录页默认打码展示、可显示 / 复制 / 导出 JSON，支持重启后「重新扫描取证转储」追溯历史案件，进程行为页可对指定 PID 一键「内存取证」 |
+| **密钥试解与多轮解密验证** | 拿到密钥后自动对监控目录 / 蜜罐目录下的高熵密文做**真实解密验证**，不靠后缀猜算法：AES-128/192/256 × ECB/CBC/CTR/CFB/OFB（含 BE/LE 计数器与「头 16 字节存 IV」布局）、ChaCha20（8/12 字节 nonce、计数器 0/1）、RC4（含 drop）与重复密钥 XOR；命中明文魔数后继续校验结构字段（ZIP 方法 / 文件名长度与可打印名、PDF 版本行 + 对象 + 字典、PNG IHDR 宽高、SQLite 页大小、OLE2 扇区位移等），只解对首个分组的假链会被拒绝；多轮加密迭代加深：默认 3 层，未命中时对少量候选展开到 5–7 层（1 把密钥可穷尽 7 层，2 把约 5 层，组合超预算会显式标注「未穷尽」），结果写 `recovery.json`，界面可看链路（如 `AES-256-CBC → AES-256-CTR → AES-256-ECB`）、打开明文预览与一键整文件解密 |
 | **蜜罐溯源定位** | 攻击画像与时间线记录攻击进程 PID、命令行、操作类型、命中时间与诱饵分类，命中行支持「定位」直接跳转活动监视选中该进程，继续挂起 / 结束 / 取证 |
 | **外发通知** | 高危 / 严重告警（含威胁情报命中）异步推送钉钉 / 企业微信 Markdown 机器人，可选推送情报同步新增摘要，设置页支持模板本地预览与测试消息 |
 | **自动处置** | 仅严重告警：结束进程（Windows `taskkill /F /T`、macOS `kill -9`）与封禁出站 IP（`netsh advfirewall` / `route -blackhole`），Decision + Bouncer TTL 到期自动解除 |
@@ -601,6 +602,7 @@ RansomGuard 是**用户态行为检测与快速止血工具**：
 
 - **内核态强制拦截依赖签名能力**：macOS 需 Apple 特批的 EndpointSecurity entitlement 并以 root 运行 helper；Windows 提供 minifilter 驱动骨架，但需自行用 WDK 构建并完成 Microsoft 驱动签名后才能加载，未加载时通过 `--esf-feed` / `--esf-response` 接入外部已签名驱动或 EDR
 - **内存扫描受权限限制**：Windows 需管理员读取其他进程；macOS 非 root / 未授权进程 `task_for_pid` 会失败，可依赖 `forensics/` 转储扫描兜底
+- **密钥试解有明确边界**：只对「内存里真实取到、且能通过明文结构校验」的密钥输出结果——认证加密（AES-GCM 等）不校验 tag，自定义无结构流密码与白盒算法无法静态识别，密钥用完即清零或被 RSA/ECIES 封装时无法恢复；多轮加密默认展开 3 层、深度试解到 7 层，候选/组合超过预算时会标注「未穷尽」，不会伪造「已解密」
 - **活动监视指标受平台/权限限制**：macOS 通过 `proc_pid_rusage` / `proc_pidinfo` 采集本用户进程的 CPU、内存、线程、磁盘读写与能耗，通过 `nettop` 采集网络收发，无公开的非特权按进程 GPU 接口（显示 `—`），其他用户进程可能因权限不足缺少指标；Windows 通过性能计数器获取 CPU / 磁盘读写 / GPU（best effort），网络收发与能耗无低开销按进程接口（显示 `—`）；首次采样无历史基线时速率显示 `—`，异常占用需连续 2 个采集周期命中才告警
 - **在线情报需自行配置**：启用在线查询会将可疑外联 IP / 危险进程哈希发送到 VirusTotal / AbuseIPDB，敏感环境请使用本地 IOC 源或关闭 `intel_enabled`
 - **不替代商业杀毒 / EDR**：建议与系统自带防护、备份与补丁管理配合使用
@@ -621,6 +623,8 @@ src/
 │   ├── respond/            # 自动处置、Decision TTL、ESF 文件拦截
 │   ├── correlate.rs        # 事件关联流水线
 │   ├── forensics.rs        # 自动内存取证
+│   ├── keyscan.rs          # 内存密钥提取与算法反推
+│   ├── cryptorecover.rs    # 密钥试解、多轮解密与明文结构验证
 │   ├── notify.rs           # 钉钉 / 企微通知
 │   ├── esf.rs / intel.rs / virusdb.rs / memscan.rs / hunt.rs / audit/
 │   └── util/

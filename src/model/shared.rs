@@ -130,6 +130,10 @@ pub struct Shared {
     pub key_findings: Vec<KeyFinding>,
     /// 最近一次密钥提取结果提示
     pub key_message: String,
+    /// 用密钥试解成功的密文文件（按时间倒序）
+    pub recoveries: Vec<crate::model::RecoveryResult>,
+    /// 最近一次试解结果提示
+    pub recovery_message: String,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -227,6 +231,8 @@ impl Shared {
             vault_message: String::new(),
             key_findings: Vec::new(),
             key_message: String::new(),
+            recoveries: Vec::new(),
+            recovery_message: String::new(),
             seen: HashSet::new(),
             next_id,
         };
@@ -390,6 +396,23 @@ impl Shared {
         }
         if self.key_findings.len() > 64 {
             self.key_findings.truncate(64);
+        }
+    }
+
+    /// 追加密钥试解结果（最新在前，按密文路径 + 解密链去重，最多保留 32 条）
+    pub fn push_recoveries(&mut self, mut items: Vec<crate::model::RecoveryResult>) {
+        items.reverse();
+        for r in items {
+            let dup = self
+                .recoveries
+                .iter()
+                .any(|x| x.path == r.path && x.chain() == r.chain());
+            if !dup {
+                self.recoveries.insert(0, r);
+            }
+        }
+        if self.recoveries.len() > 32 {
+            self.recoveries.truncate(32);
         }
     }
 }

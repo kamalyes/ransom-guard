@@ -170,6 +170,8 @@ fn extract_keys(shared: &Arc<Mutex<Shared>>, dir: &Path, dumps: &[PathBuf]) {
             format!("keyscan:{}", dir.display()),
         );
     }
+    // 密钥到手后立即做一次「真实解密验证」：只有命中明文结构才认为恢复成功
+    crate::core::cryptorecover::recover_from_state(shared, dir, &findings);
 }
 
 /// 按需对单个进程做内存转储并提取密钥（供「进程行为」页一键取证）
@@ -196,6 +198,8 @@ pub fn capture_pid_now(shared: &Arc<Mutex<Shared>>, pid: u32, exe: &str) -> Resu
         s.key_message = msg.clone();
         s.log(format!("{msg}: {}", dir.display()));
     }
+    // 手工取证同样尝试真实解密验证，命中明文结构才视为恢复成功
+    crate::core::cryptorecover::recover_from_state(shared, &dir, &findings);
     Ok(dir.display().to_string())
 }
 
