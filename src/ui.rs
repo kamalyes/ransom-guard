@@ -737,6 +737,8 @@ pub struct RansomGuardApp {
     proc_hist: ProcHistory,
     /// 活动监视进程列表独立滚动区域指标（供布局测试验证）
     proc_scroll_metrics: Option<(egui::Id, egui::Vec2, egui::Rect, f32)>,
+    /// 左侧导航超出视口的高度（>0 表示矮窗口下菜单需要滚动，供布局测试验证）
+    nav_overflow: f32,
     /// 活动监视底部趋势图实际高度（上一帧测量，用于给进程列表预留滚动高度）
     proc_chart_h: f32,
     /// 需要滚动定位到可视区域的进程 PID（来自「定位进程」快捷操作）
@@ -886,6 +888,7 @@ impl RansomGuardApp {
             proc_selected: None,
             proc_hist: ProcHistory::default(),
             proc_scroll_metrics: None,
+            nav_overflow: 0.0,
             proc_chart_h: 0.0,
             proc_scroll_to: None,
             expanded_chain: None,
@@ -11086,6 +11089,11 @@ impl RansomGuardApp {
                     .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
+                // 窗口高度不足时侧栏菜单要能滚动，否则底部菜单项会被裁掉且无法触达
+                let nav = egui::ScrollArea::vertical()
+                    .id_source("nav_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     brand(ui);
@@ -11442,6 +11450,9 @@ impl RansomGuardApp {
                         });
                     });
                 });
+                    });
+                self.nav_overflow =
+                    (nav.content_size.y - nav.inner_rect.height()).max(0.0);
             });
 
         // 活动监视页：底部趋势图用独立面板固定在窗口下沿，列表只占剩余高度，
@@ -16791,6 +16802,7 @@ mod layout_tests {
             proc_selected: None,
             proc_hist: ProcHistory::default(),
             proc_scroll_metrics: None,
+            nav_overflow: 0.0,
             proc_chart_h: 0.0,
             proc_scroll_to: None,
             expanded_chain: None,
@@ -17052,6 +17064,39 @@ mod layout_tests {
         assert!(bottom[0] >= 236.0, "底部卡片高度过小: {:?}", bottom);
     }
 
+    /// 矮窗口下左侧导航必须可滚动：否则「防护设置」等底部菜单项被裁掉且无法触达
+    #[test]
+    fn nav_menu_scrolls_on_short_windows() {
+        for (h, expect_overflow) in [(420.0_f32, true), (1100.0_f32, false)] {
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, h));
+            let mut app = test_app();
+            let raw = || egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let _ = ctx.run(raw(), |ctx| {
+                    let _ = app.draw_with_scroll_metrics(ctx);
+                });
+            }
+            if expect_overflow {
+                assert!(
+                    app.nav_overflow > 20.0,
+                    "{h}px 高窗口下侧栏应出现可滚动溢出，实际 overflow={}",
+                    app.nav_overflow
+                );
+            } else {
+                assert!(
+                    app.nav_overflow <= 0.1,
+                    "{h}px 高窗口下侧栏内容本应完整可见，实际 overflow={}",
+                    app.nav_overflow
+                );
+            }
+        }
+    }
+
     /// 模拟 Windows 常见小窗口 / 高 DPI 逻辑分辨率，验证每个页面内容高度测量正确且可滚动到底部
     #[test]
     fn scroll_area_reveals_all_content_on_small_windows() {
@@ -17066,7 +17111,12 @@ mod layout_tests {
             (Tab::Response, "响应记录"),
             (Tab::Settings, "设置"),
         ];
-        for (w, h) in [(800.0_f32, 500.0_f32), (1024.0, 600.0), (1280.0, 720.0)] {
+        for (w, h) in [
+            (800.0_f32, 500.0_f32),
+            (1024.0, 600.0),
+            (1280.0, 720.0),
+            (1000.0, 380.0),
+        ] {
             let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w, h));
             for (tab, name) in tabs {
                 let ctx = egui::Context::default();
