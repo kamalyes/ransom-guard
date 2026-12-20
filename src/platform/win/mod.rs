@@ -89,3 +89,98 @@ pub fn minifilter_status() -> String {
         Err(_) => "服务已启动；fltmc 不可用，无法确认过滤器是否挂载".into(),
     }
 }
+
+/// 停止并禁用 Windows 服务，阻断中毒后的开机自启动
+pub fn disable_persistence(service: &crate::model::ServiceInfo) -> Result<String, String> {
+    use std::process::Command;
+
+    if service.name.trim().is_empty() {
+        return Err("服务名为空，拒绝处置".into());
+    }
+    let _ = Command::new("sc").args(["stop", &service.name]).output();
+    let output = Command::new("sc")
+        .args(["config", &service.name, "start=", "disabled"])
+        .output()
+        .map_err(|e| format!("执行 sc 失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "禁用服务 {} 失败（需管理员权限）{}",
+            service.name,
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!("：{stderr}")
+            }
+        ));
+    }
+    Ok(format!("已停止并禁用服务 {}", service.name))
+}
+
+fn is_drive_root(path: &str) -> bool {
+    let t = path.trim().replace('/', "\\");
+    let b = t.as_bytes();
+    b.len() == 3 && b[1] == b':' && b[2] == b'\\'
+}
+
+/// 盘根拆分为顶层目录，跳过 Windows / 回收站 / 恢复分区等系统目录，降低全盘监控开销
+pub fn watch_targets(dirs: &[String]) -> Vec<(String, bool)> {
+    use std::path::Path;
+
+    const SKIP: &[&str] = &[
+        "windows",
+        "$recycle.bin",
+        "system volume information",
+        "recovery",
+        "$winreagent",
+        "config.msi",
+        "perflogs",
+        "documents and settings",
+    ];
+    let mut out = Vec::new();
+    for d in dirs {
+        if !is_drive_root(d) {
+            out.push((d.clone(), true));
+            continue;
+        }
+        // 盘根文件（少量）非递归监听，数据目录逐个递归监听
+        out.push((d.clone(), false));
+        if let Ok(entries) = std::fs::read_dir(Path::new(d.trim())) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if SKIP.contains(&name.as_str()) {
+                    continue;
+                }
+                out.push((path.to_string_lossy().to_string(), true));
+            }
+        }
+    }
+    out
+}
+
+/// 盘根无法写诱饵时补充用户目录；这些目录位于已监控的盘根之下，事件仍会被捕获
+pub fn canary_dirs(dirs: &[String]) -> Vec<String> {
+    use std::path::PathBuf;
+
+    let mut out = dirs.to_vec();
+    if !dirs.iter().any(|d| is_drive_root(d)) {
+        return out;
+    }
+    let Some(profile) = std::env::var_os("USERPROFILE") else {
+        return out;
+    };
+    for name in ["Desktop", "Documents", "Downloads", "Pictures"] {
+        let path = PathBuf::from(&profile).join(name);
+        if path.is_dir() {
+            let text = path.to_string_lossy().to_string();
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&text)) {
+                out.push(text);
+            }
+        }
+    }
+    out
+}

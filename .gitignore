@@ -32,3 +32,6 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+
+# 文档截图动画中间帧
+/docs/images/frames/

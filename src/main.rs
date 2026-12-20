@@ -8,8 +8,8 @@ use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
-    collect, detect, esf, esf_native, hunt, intel, intel_scan, license, memscan, patch, sandbox,
-    selfprotect, trial, update, vault, virusdb, watch,
+    collect, detect, esf, esf_native, hunt, intel, intel_scan, license, memscan, patch, remediate,
+    sandbox, selfprotect, trial, update, vault, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -536,6 +536,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sandbox_mode = args.iter().any(|a| a == "--sandbox");
     let esf_status_mode = args.iter().any(|a| a == "--esf-status");
     let esf_native_mode = args.iter().any(|a| a == "--esf-native");
+    let remediate_mode = args.iter().any(|a| a == "--remediate");
     let read_only_cli = cli_check
         || collect_mode
         || hunt_mode
@@ -691,6 +692,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.iter().any(|a| a == "--json"),
             secs,
         ));
+    }
+
+    // --remediate [--dry-run] [--json]：结束危险进程、隔离文件、停用自启动并回滚保险箱
+    if remediate_mode {
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        let plan = remediate::plan(&shared);
+        let steps = remediate::execute(&shared, dry_run);
+        if args.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dry_run": dry_run,
+                    "plan": plan,
+                    "steps": steps,
+                })
+            );
+        } else {
+            println!(
+                "处置计划: 进程 {} / 文件 {} / 持久化 {} / 保险箱副本 {}{}",
+                plan.processes.len(),
+                plan.files.len(),
+                plan.persistence.len(),
+                plan.vault_files,
+                if plan.note.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", plan.note)
+                }
+            );
+            for step in &steps {
+                println!(
+                    "[{}] {}: {}",
+                    if step.ok { "成功" } else { "失败" },
+                    step.title,
+                    step.detail
+                );
+            }
+        }
+        std::process::exit(if steps.iter().all(|s| s.ok) { 0 } else { 1 });
     }
 
     // 自我防护：安装路径下对程序包/自启配置施加不可变保护并周期恢复

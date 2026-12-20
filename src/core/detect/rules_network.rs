@@ -50,6 +50,10 @@ pub(super) fn detect_network(
             );
             mark(s, c.owning_process, "外联 C2 黑名单");
         } else if let Some(reason) = intel_hit {
+            // 情报源常把共享 CDN / 云服务 IP 标为恶意，浏览器与系统更新外联先跳过，避免大面积误报
+            if crate::core::watch::benign::is_benign_network_process(&pname) {
+                continue;
+            }
             push_alert_with_attack(
                 s,
                 actions,
@@ -77,7 +81,12 @@ pub(super) fn detect_network(
                 .and_then(|p| p.executable_path.clone())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if exe.contains("\\temp\\") || exe.contains("\\appdata\\") || exe.contains("syshealth") {
+            if exe.contains("\\temp\\")
+                || exe.starts_with("/tmp/")
+                || exe.starts_with("/private/tmp/")
+                || exe.starts_with("/var/tmp/")
+                || exe.contains("syshealth")
+            {
                 push_alert_with_attack(
                     s,
                     actions,

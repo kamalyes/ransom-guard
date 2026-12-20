@@ -77,6 +77,8 @@ pub fn evaluate(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
     {
         let mut s = shared.lock().unwrap();
         s.scan_count += 1;
+        // 首次采集只建立基线：不对既有临时目录进程 / 服务 / 外联做启发式告警，避免启动即误报
+        let first_pass = s.scan_count == 1;
         s.procs = snap.procs.clone();
         s.activities = snap.act.clone();
         s.conns = snap.con.clone();
@@ -93,11 +95,17 @@ pub fn evaluate(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
 
         s.collect_warning = snap.warnings.join("；");
 
-        rules_process::detect_processes(&mut s, &mut actions, snap, &by_pid);
+        if !first_pass {
+            rules_process::detect_processes(&mut s, &mut actions, snap, &by_pid);
+        } else if !snap.procs.is_empty() {
+            s.log(format!("首次采集：已建立 {} 个进程基线", snap.procs.len()));
+        }
         rules_activity::detect_activity(&mut s, &mut actions, snap, &by_pid, &settings);
         rules_persistence::detect_events(&mut s, &mut actions, snap);
-        rules_persistence::detect_services(&mut s, &mut actions, snap);
-        rules_network::detect_network(&mut s, &mut actions, snap, &by_pid, &settings);
+        if !first_pass {
+            rules_persistence::detect_services(&mut s, &mut actions, snap);
+            rules_network::detect_network(&mut s, &mut actions, snap, &by_pid, &settings);
+        }
         rules_signature::evaluate(&mut s, snap, &mut actions);
         super::posture::evaluate(&mut s, snap);
         s.flow_chains = super::super::correlate::build_chains(snap, &s.alerts);

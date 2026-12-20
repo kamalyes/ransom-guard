@@ -23,6 +23,47 @@ pub fn is_remove_event(kind: &EventKind) -> bool {
     matches!(kind, EventKind::Remove(_))
 }
 
+/// 全盘监控时忽略系统目录、回收站、缓存与构建产物，避免系统更新 / 编译 / 浏览器缓存造成事件风暴
+pub fn is_ignored_path(path: &Path) -> bool {
+    let mut p = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if !p.starts_with('/') {
+        p.insert(0, '/');
+    }
+    const CONTAINS: &[&str] = &[
+        "/windows/",
+        "/$recycle.bin/",
+        "/system volume information/",
+        "/programdata/microsoft/windows/",
+        "/programdata/microsoft/edgeupdate/",
+        "/program files/windowsapps/",
+        "/appdata/local/temp/",
+        "/appdata/local/packages/",
+        "/appdata/local/microsoft/windows/",
+        "/appdata/local/microsoft/edge/user data/",
+        "/appdata/local/google/chrome/user data/",
+        "/appdata/roaming/microsoft/windows/",
+        "/library/caches/",
+        "/library/containers/",
+        "/deriveddata/",
+        "/node_modules/",
+        "/.git/",
+        "/target/debug/",
+        "/target/release/",
+        "/__pycache__/",
+        "/.venv/",
+    ];
+    if CONTAINS.iter().any(|s| p.contains(s)) {
+        return true;
+    }
+    const FILES: &[&str] = &[
+        "/pagefile.sys",
+        "/swapfile.sys",
+        "/hiberfil.sys",
+        "/dumpstack.log",
+    ];
+    FILES.iter().any(|f| p.ends_with(f))
+}
+
 /// 排除本程序自身数据目录（配置 / 审计日志 / 告警导出）中的事件
 pub fn filter_own_paths(paths: Vec<PathBuf>, own_dir_lower: &str) -> Vec<PathBuf> {
     paths
@@ -100,6 +141,20 @@ mod tests {
         assert!(is_remove_event(&remove));
         assert!(!is_rename_event(&modify));
         assert!(!is_noise(&modify));
+    }
+
+    #[test]
+    fn system_and_cache_paths_are_ignored() {
+        assert!(is_ignored_path(Path::new(r"C:\Windows\System32\drivers\etc\hosts")));
+        assert!(is_ignored_path(Path::new(
+            r"C:\Users\a\AppData\Local\Temp\drop.tmp"
+        )));
+        assert!(is_ignored_path(Path::new(
+            r"D:\work\project\target\debug\app.exe"
+        )));
+        assert!(is_ignored_path(Path::new("/Users/a/Library/Caches/com.apple.Safari/x")));
+        assert!(!is_ignored_path(Path::new(r"D:\finance\2026-Q4.xlsx")));
+        assert!(!is_ignored_path(Path::new("/Users/a/Documents/report.docx")));
     }
 
     #[test]

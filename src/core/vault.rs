@@ -84,7 +84,9 @@ pub const PRESETS: [VaultPreset; 4] = [
 ];
 
 fn norm(path: &str) -> String {
-    let p = path.trim().trim_end_matches(['/', '\\']);
+    // Windows 配置里常混用 / 与 \，统一成 / 并忽略大小写后再比较，避免保险箱目录匹配失败
+    let p = path.trim().replace('\\', "/");
+    let p = p.trim_end_matches('/');
     if cfg!(target_os = "windows") {
         p.to_ascii_lowercase()
     } else {
@@ -108,7 +110,7 @@ pub fn is_vault_path(settings: &Settings, path: &Path) -> bool {
         if d.is_empty() {
             return false;
         }
-        p == d || p.starts_with(&format!("{d}/")) || p.starts_with(&format!("{d}\\"))
+        p == d || p.starts_with(&format!("{d}/"))
     })
 }
 
@@ -434,6 +436,42 @@ pub fn forget(path: &Path) {
     let root = shadow_root();
     let _ = std::fs::remove_file(root.join(format!("{key}.bak")));
     let _ = std::fs::remove_file(root.join(format!("{key}.path")));
+}
+
+/// 列出所有已记录可信副本的原始路径
+pub fn shadow_targets() -> Vec<PathBuf> {
+    let root = shadow_root();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("path") {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let target = text.trim();
+            if !target.is_empty() {
+                out.push(PathBuf::from(target));
+            }
+        }
+    }
+    out
+}
+
+/// 回滚全部可信副本，返回 (成功数, 失败数)
+pub fn restore_all() -> (usize, usize) {
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for target in shadow_targets() {
+        if restore(&target) {
+            ok += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    (ok, failed)
 }
 
 /// 基线扫描：为受保护目录内现有文件建立可信副本（程序启动与手动触发时执行）

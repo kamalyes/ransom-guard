@@ -5,7 +5,7 @@
 //! 2. 勒索后缀命中 + 10 秒内批量改名/写入突发
 //! 3. macOS LaunchAgents / LaunchDaemons 持久化配置变更
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,8 +29,8 @@ use super::canary::{
     ensure_canaries, guess_process_for_watcher, is_canary_path, list_canaries, verify_canary,
 };
 use super::filters::{
-    filter_own_paths, is_noise, is_remove_event, is_rename_event, normalize_extensions,
-    suspicious_extension, ten_min_bucket,
+    filter_own_paths, is_ignored_path, is_noise, is_remove_event, is_rename_event,
+    normalize_extensions, suspicious_extension, ten_min_bucket,
 };
 use super::persistence::is_persistence_path;
 
@@ -49,8 +49,9 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
     thread::spawn(move || {
         // 启动错峰：先让界面与采集线程稳定运行，再在后台布防 / 校验蜜罐
         thread::sleep(Duration::from_millis(800));
-        let canary_count = ensure_canaries(&dirs);
-        let canary_infos = list_canaries(&dirs);
+        let canary_dirs = platform::canary_dirs(&dirs);
+        let canary_count = ensure_canaries(&canary_dirs);
+        let canary_infos = list_canaries(&canary_dirs);
         {
             let mut s = shared.lock().unwrap();
             s.canary_count = canary_count;
@@ -71,9 +72,14 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
         };
 
         let mut watched = 0usize;
-        for d in &dirs {
-            let p = Path::new(d);
-            if p.exists() && watcher.watch(p, RecursiveMode::Recursive).is_ok() {
+        for (d, recursive) in platform::watch_targets(&dirs) {
+            let p = Path::new(&d);
+            let mode = if recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            if p.exists() && watcher.watch(p, mode).is_ok() {
                 watched += 1;
             }
         }
@@ -140,6 +146,10 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                     // 排除本程序自身数据目录（配置 / 审计日志 / 告警导出），避免自我扰动误报
                     let own_dir = config_dir().to_string_lossy().to_ascii_lowercase();
                     let paths = filter_own_paths(ev.paths, &own_dir);
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .filter(|p| !is_ignored_path(p))
+                        .collect();
                     if paths.is_empty() {
                         continue;
                     }
@@ -193,6 +203,9 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                     let suspicious_entropy = suspicious_hit
                         .as_ref()
                         .and_then(|(p, _)| sample_file_entropy(Path::new(p), ENTROPY_SAMPLE_BYTES));
+                    // 突发 / 重命名场景需要额外证据才判定为严重，避免解压、同步、构建等正常批量操作误报
+                    let ext_hit = suspicious_hit.is_some();
+                    let canary_seen = canary_hit.is_some();
 
                     {
                         let mut s = shared.lock().unwrap();
@@ -265,6 +278,7 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                                 let pid_desc = pid
                                     .map(|pid| format!("{name} (PID {pid})"))
                                     .unwrap_or_else(|| name.clone());
+                                let unattributed = pid.is_none();
                                 let mut action = String::new();
                                 if suspended {
                                     action.push_str(suspend_label);
@@ -276,9 +290,17 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                                     action.push_str("已回滚保险箱副本");
                                 }
                                 let id = s.raise_tagged(
-                                    Severity::Critical,
+                                    if unattributed {
+                                        Severity::Medium
+                                    } else {
+                                        Severity::Critical
+                                    },
                                     "保险箱",
-                                    "保险箱目录出现未授权写入",
+                                    if unattributed {
+                                        "保险箱目录出现未授权写入（未归因进程，已回滚）"
+                                    } else {
+                                        "保险箱目录出现未授权写入"
+                                    },
                                     &format!(
                                         "路径: {} | 进程: {} | 仅白名单进程可写入业务目录{}",
                                         truncate(&ps, 200),
@@ -367,10 +389,30 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                             let pid_desc = attacker_pid
                                 .map(|pid| format!("{} (PID {pid})", attacker))
                                 .unwrap_or_else(|| attacker.clone());
+                            // 备份 / 同步 / 压缩 / 构建工具会正常触碰诱饵，降级避免误报为勒索
+                            let benign_tool = crate::core::watch::benign::is_benign_bulk_process(
+                                &attacker,
+                                &attacker_detail,
+                            );
+                            let (sev, title) = if benign_tool {
+                                if exists {
+                                    (
+                                        Severity::Medium,
+                                        "诱饵文件被备份/同步工具改动（已记录）",
+                                    )
+                                } else {
+                                    (
+                                        Severity::High,
+                                        "诱饵文件被备份/同步工具删除（建议确认）",
+                                    )
+                                }
+                            } else {
+                                (Severity::Critical, "诱饵文件被篡改（高度疑似勒索加密）")
+                            };
                             s.raise_tagged(
-                                Severity::Critical,
+                                sev,
                                 "文件",
-                                "诱饵文件被篡改（高度疑似勒索加密）",
+                                title,
                                 &format!(
                                     "蜜罐文件: {} | 状态: {} | 进程: {} | 操作: {}{}",
                                     truncate(&p, 220),
@@ -399,10 +441,35 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                                     format!(" | 熵值 {:.2}/8.0{}", e, high)
                                 })
                                 .unwrap_or_default();
+                            // 低熵且非改名事件（例如正常 .enc / .crypt 数据文件）降级，避免仅凭后缀误报
+                            let high_entropy = suspicious_entropy
+                                .map(|e| e >= ENTROPY_THRESHOLD)
+                                .unwrap_or(false);
+                            // .crypt 是 Cryptomator 等加密工具的常见扩展名；加密 / 备份工具写入也降级
+                            let crypt_ext = p.1.eq_ignore_ascii_case(".crypt");
+                            let ext_benign = guess_process_for_watcher(&s.procs, &s.danger_pids, &p.0)
+                                .map(|(_, name, detail)| {
+                                    crate::core::watch::benign::is_benign_bulk_process(
+                                        &name, &detail,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            let severe =
+                                (high_entropy || is_rename) && !ext_benign && !crypt_ext;
                             s.raise_tagged(
-                                Severity::Critical,
+                                if severe {
+                                    Severity::Critical
+                                } else {
+                                    Severity::Medium
+                                },
                                 "文件",
-                                "检测到勒索加密后缀文件",
+                                if severe {
+                                    "检测到勒索加密后缀文件"
+                                } else if ext_benign {
+                                    "加密/备份工具写入后缀文件（已降级）"
+                                } else {
+                                    "发现疑似勒索后缀文件（低熵或加密工具扩展名，已降级）"
+                                },
                                 &format!("文件: {}{}", truncate(&p.0, 220), ent),
                                 None,
                                 None,
@@ -417,7 +484,8 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                             let (sev, title) = if detail.suspicious() {
                                 (Severity::Critical, "launchd 持久化新增可疑启动项")
                             } else {
-                                (Severity::High, "launchd 持久化配置变更")
+                                // 正常应用安装 / 更新也会改 plist，非可疑内容只记录为 Medium，避免通知刷屏
+                                (Severity::Medium, "launchd 持久化配置变更（已记录）")
                             };
                             s.raise_tagged(
                                 sev,
@@ -435,7 +503,7 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                             );
                             refresh_risk(&mut s);
                         }
-                        // 场景引擎溢出告警
+                        // 场景引擎溢出告警：只有命中加密后缀 / 诱饵 / 危险进程，或规模远超阈值时才判定严重
                         for o in overflows {
                             let secs = o.blackhole_secs.max(1) as i64;
                             let bucket_id = chrono::Local::now().timestamp() / secs;
@@ -443,10 +511,22 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                                 "scenario:{}:{}:{}",
                                 o.scenario_id, o.group, bucket_id
                             );
+                            let corroborated = ext_hit
+                                || canary_seen
+                                || !s.danger_pids.is_empty()
+                                || o.distinct >= threshold.saturating_mul(3);
+                            let (sev, title) = if corroborated {
+                                (o.severity, o.title.to_string())
+                            } else {
+                                (
+                                    Severity::Medium,
+                                    format!("{}（未命中加密特征，已降级）", o.title),
+                                )
+                            };
                             s.raise_tagged(
-                                o.severity,
+                                sev,
                                 "文件",
-                                o.title,
+                                &title,
                                 &format!(
                                     "范围: {} | 10 秒内累计 {} 个不同文件事件（共 {} 次）",
                                     truncate(&o.group, 180),

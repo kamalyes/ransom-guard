@@ -7,7 +7,6 @@ pub const DEFAULT_WATCH_EXTS: &[&str] = &[
     ".sorry2",
     ".locked",
     ".encrypted",
-    ".crypt",
     ".enc",
     ".lockbit",
     ".phobos",

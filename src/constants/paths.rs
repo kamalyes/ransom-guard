@@ -9,11 +9,30 @@ pub const LOCK_FILE_NAME: &str = "ransom-guard.lock";
 /// 外置规则目录名
 pub const RULES_DIR_NAME: &str = "rules";
 
-/// 平台默认监控目录：Windows 监控系统盘，macOS 监控用户文档/桌面/下载
+/// 平台默认监控目录：Windows 监控所有本地固定磁盘（系统目录与缓存由过滤器忽略），macOS 监控用户目录
 pub fn default_watch_dirs() -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
-        vec![r"C:\".into(), r"D:\".into()]
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+
+        const DRIVE_FIXED: u32 = 3;
+        let mut dirs = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let root = format!("{letter}:\\");
+            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            if unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_FIXED {
+                dirs.push(root);
+            }
+        }
+        if dirs.is_empty() {
+            dirs.push(r"C:\".into());
+        }
+        dirs
     }
     #[cfg(target_os = "macos")]
     {

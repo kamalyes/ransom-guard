@@ -16,6 +16,7 @@ pub mod license;
 pub mod memscan;
 pub mod notify;
 pub mod patch;
+pub mod remediate;
 pub mod plugin;
 pub mod respond;
 pub mod sandbox;

@@ -25,6 +25,46 @@ pub(super) fn detect_processes(
             || exe.starts_with("/tmp/")
             || exe.starts_with("/private/tmp/")
             || exe.starts_with("/var/tmp/");
+        // 安装 / 更新器会正常从 Temp 运行、创建服务与启动项，仅降级不直接判定恶意
+        let parent_name = by_pid
+            .get(&p.parent_process_id)
+            .map(|x| x.name.to_ascii_lowercase())
+            .unwrap_or_default();
+        let installer = crate::core::watch::benign::is_installer_process(&name, &cmd_l)
+            || crate::core::watch::benign::is_installer_process(&parent_name, "");
+        // 向上收集父链，用于识别终端 / IDE 启动的开发构建产物与 IIS 执行链
+        let mut ancestors: Vec<String> = Vec::new();
+        let mut cur = p.parent_process_id;
+        for _ in 0..6 {
+            if cur == 0 || cur == p.process_id {
+                break;
+            }
+            match by_pid.get(&cur) {
+                Some(pp) => {
+                    ancestors.push(pp.name.to_ascii_lowercase());
+                    cur = pp.parent_process_id;
+                }
+                None => break,
+            }
+        }
+        let from_dev_shell = ancestors.iter().any(|n| {
+            matches!(
+                n.as_str(),
+                "terminal"
+                    | "iterm"
+                    | "iterm2"
+                    | "code"
+                    | "xcode"
+                    | "idea"
+                    | "pycharm"
+                    | "goland"
+                    | "clion"
+                    | "alacritty"
+                    | "kitty"
+                    | "warp"
+                    | "tmux"
+            )
+        });
 
         // 0) 威胁情报恶意哈希：命中订阅 IOC 或在线信誉缓存中的恶意哈希
         let intel_hit = if s.settings.intel_enabled && !s.intel.sha256.is_empty() {
@@ -100,7 +140,7 @@ pub(super) fn detect_processes(
         }
 
         // 2) 临时目录/伪装目录可执行文件
-        if exe.ends_with(".exe") && exe.contains("\\windows\\temp\\") {
+        if exe.ends_with(".exe") && exe.contains("\\windows\\temp\\") && !installer {
             push_alert(
                 s,
                 actions,
@@ -114,7 +154,7 @@ pub(super) fn detect_processes(
             );
             mark(s, p.process_id, "Temp 目录可执行");
         }
-        if exe.ends_with(".exe") && exe.contains("\\appdata\\local\\temp\\") {
+        if exe.ends_with(".exe") && exe.contains("\\appdata\\local\\temp\\") && !installer {
             push_alert(
                 s,
                 actions,
@@ -150,7 +190,7 @@ pub(super) fn detect_processes(
             || exe.starts_with("/var/tmp/")
             || exe.starts_with("/users/shared/");
         let mac_caches = exe.contains("/library/caches/") && !exe.contains(".app/contents/macos/");
-        if !exe.is_empty() && (mac_tmp || mac_caches) {
+        if !exe.is_empty() && (mac_tmp || mac_caches) && !installer && !from_dev_shell {
             push_alert(
                 s,
                 actions,
@@ -167,20 +207,6 @@ pub(super) fn detect_processes(
 
         // 3) IIS 应用池 → MSBuild 异常执行链（WebShell 特征）
         if name == "msbuild.exe" {
-            let mut ancestors: Vec<String> = Vec::new();
-            let mut cur = p.parent_process_id;
-            for _ in 0..6 {
-                if cur == 0 || cur == p.process_id {
-                    break;
-                }
-                match by_pid.get(&cur) {
-                    Some(pp) => {
-                        ancestors.push(pp.name.to_ascii_lowercase());
-                        cur = pp.parent_process_id;
-                    }
-                    None => break,
-                }
-            }
             let from_iis = ancestors.iter().any(|n| n == "w3wp.exe");
             let bad_cmd =
                 exe.contains("\\temp\\") || cmd_l.contains("syshealth") || cmd_l.contains("programdata");
@@ -211,6 +237,6 @@ pub(super) fn detect_processes(
         }
 
         // 4) 命令行特征规则与组合条件
-        rules_command::detect_command_rules(s, actions, p, &name, &cmd, &cmd_l);
+        rules_command::detect_command_rules(s, actions, p, &name, &cmd, &cmd_l, installer);
     }
 }

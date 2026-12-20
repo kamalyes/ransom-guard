@@ -141,3 +141,18 @@ pub fn esf_status() -> String {
 pub fn minifilter_status() -> String {
     imp::minifilter_status()
 }
+
+/// 禁用 / 移除持久化项：Windows 服务停止并置为 disabled，macOS launchd 项 bootout 并重命名 plist
+pub fn disable_persistence(service: &crate::model::ServiceInfo) -> Result<String, String> {
+    imp::disable_persistence(service)
+}
+
+/// 展开监控目标：Windows 盘根拆分为各顶层目录，跳过 Windows / 回收站等系统目录
+pub fn watch_targets(dirs: &[String]) -> Vec<(String, bool)> {
+    imp::watch_targets(dirs)
+}
+
+/// 蜜罐部署目录：Windows 盘根追加用户目录，避免无权限写盘根导致诱饵部署失败
+pub fn canary_dirs(dirs: &[String]) -> Vec<String> {
+    imp::canary_dirs(dirs)
+}

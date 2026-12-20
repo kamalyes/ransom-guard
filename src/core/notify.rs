@@ -96,12 +96,39 @@ pub fn send_wecom(webhook: &str, alert: &Alert) -> Result<String, String> {
     }
 }
 
+/// 同类通知节流：同一分类 + 标题 120 秒内只推送一次，避免批量事件刷屏
+fn throttled(alert: &Alert) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const WINDOW: Duration = Duration::from_secs(120);
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = format!("{}:{}", alert.category, alert.title);
+    let now = Instant::now();
+    let mut guard = map.lock().unwrap();
+    match guard.get(&key) {
+        Some(last) if now.duration_since(*last) < WINDOW => true,
+        _ => {
+            guard.insert(key, now);
+            if guard.len() > 256 {
+                guard.retain(|_, t| now.duration_since(*t) < WINDOW);
+            }
+            false
+        }
+    }
+}
+
 /// 新告警产生时按配置异步推送（仅高危/严重，演示模式不发送）
 pub fn maybe_notify(settings: &Settings, alert: &Alert) {
     if !settings.notify_enabled || settings.demo {
         return;
     }
     if alert.severity.weight() < Severity::High.weight() {
+        return;
+    }
+    if throttled(alert) {
         return;
     }
     let ding = settings.dingtalk_webhook.trim().to_string();

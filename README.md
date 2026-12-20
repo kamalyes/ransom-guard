@@ -22,6 +22,7 @@
 - **规则全外置**：命令特征、安全自检策略、macOS 代码签名策略均以 YAML 维护在 `rules/`，改规则不用重新编译
 - **不只是告警**：严重威胁自动内存取证 → 挂起 / 结束进程 → 封禁出站 IP，并通过钉钉 / 企业微信机器人实时通知
 - **先冻结再判断**：可对可疑进程一键 `SIGSTOP` 冻结，立即阻断加密与外联并保留内存现场，随时 `SIGCONT` 恢复；自动处置支持「优先挂起」策略，比直接结束更保守、可回溯
+- **Windows 全盘防护**：默认监控所有本地固定磁盘，盘根自动拆分为顶层数据目录并跳过 Windows / 回收站 / 恢复分区 / 浏览器缓存与构建产物，既覆盖全盘又避免事件风暴；设置页提供「全盘监控」一键填入；服务、7045 事件与 GPU 采样 15 秒低频缓存，2 秒采集循环不被重查询拖慢；通过 `NtSuspendProcess` 支持真实挂起 / 恢复；保险箱与监控路径统一分隔符与大小写
 - **可解释的攻击链**：内置事件关联流水线，把「进程落地 → 持久化 → 外联 → 加密」串成可视化事件流向
 - **真正能看的安全大屏**：深色石板风界面、全屏实时大屏、未处理严重告警全屏红色预警锁定，还有一只会暴走的小守卫
 - **双平台完整交付**：图形化安装向导、开机自启后台守护、看门狗自愈、Windows / macOS 开箱即用
@@ -152,7 +153,7 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **行为场景引擎** | CrowdSec 风格 leaky bucket：全局 10 秒突发、目录级批量重命名 / 删除，distinct 去重 + blackhole 冷却，降低单文件反复写入误报 |
 | **事件流向关联** | 按同 PID（2 小时）、父子 / 同进程树（1 小时）、同源 IP（30 分钟）、文件事件（60 秒）自动成链，贝塞尔箭头 + 流动光点展示攻击路径；每条链路提供快捷操作：展开详情（全部节点 / PID / 路径）、定位进程（跳转活动监视并选中 PID）、结束进程、取消共享（移除匹配网络共享点 / 停止 SMB 文件共享服务）、打开位置（Finder / 资源管理器定位） |
 | **持久化监控** | Windows 7045 新服务事件、服务可疑路径、`schtasks /create`；macOS LaunchAgents / LaunchDaemons plist 深度分析（`Label` / 启动目标 / 参数 / `RunAtLoad` / 代码签名），启动目标落在临时目录、共享目录、缓存目录或本身是脚本时升级为严重告警；目录变更实时监听 |
-| **勒索现场（真实应急界面）** | 检测到严重勒索告警（T1486 / 蜜罐 / 批量改名）时自动进入全屏现场：真实进程与镜像、真实 ATT&CK、真实外联 IP、真实文件路径证据、实时事件速率与生效封禁数；`FROZEN · SIGSTOP` 标记直接读内核挂起状态，按钮可当场挂起 / 恢复 / 结束进程、封禁 C2、解除现场 |
+| **勒索现场（真实应急界面）** | 检测到严重勒索告警（T1486 / 蜜罐 / 批量改名）时自动进入全屏现场：真实进程与镜像、真实 ATT&CK、真实外联 IP、真实文件路径证据、实时事件速率与生效封禁数；告警未携带 PID 时按文本 PID、最近文件命中与危险进程列表自动归因，并展示进程名 / 镜像路径 / 归因来源；`FROZEN · SIGSTOP` 标记直接读内核挂起状态，按钮可当场挂起 / 恢复 / 结束进程、封禁 C2、进入应急处置、二次确认「隔离并清除」或解除现场 |
 | **进程挂起与恢复** | 选中进程一键 `SIGSTOP` 冻结（可逆止损，保留内存现场），`SIGCONT` 恢复；挂起状态直接读内核 `PROC_PIDTBSDINFO`，不依赖本地缓存；执行前校验进程镜像防 PID 复用；自动处置支持「优先挂起」并与「自动结束」互斥 |
 | **保险箱与业务托管** | 保险箱把金蝶云 / Redis / 数据库等业务目录变成「只允许白名单进程写入」：白名单内进程正常读写，其它进程一写入即产生严重告警（ATT&CK T1565）；未授权写入会先冻结攻击进程（优先挂起，自动结束后备）再从保险箱可信副本回滚文件，即使加密已经发生也能还原；接入 ESF AUTH 后由内核直接拒绝；「保险箱」页支持多目录、进程白名单、金蝶云星空 / Redis / MySQL / PostgreSQL 模板一键添加，托管业务由本程序拉起 / 停止并在异常退出后 5 秒退避自动重启，运行状态实时回显；未授权的公开版只展示入口与配置，不执行拦截与托管 |
 | **插件授权分级** | 免费基础版包含完整实时监控、行为检测、蜜罐诱饵、自动处置、取证与审计；保险箱（vault）、业务托管（business）、集群管控（cluster）、无人值守升级（unattended）按 Ed25519 授权码模块解锁，`--gen-license --modules vault,business` 签发，企业版默认包含全部模块；设置页展示每个插件「已授权 / 需激活码」，未授权模块可见可配但不生效 |
@@ -165,6 +166,8 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **本地病毒库** | 哈希特征（SHA-256 → 家族 / 严重级别 / 标签）、文本规则（命令行 / 路径 / 进程名，`*` `?` 通配 + ATT&CK）、勒索后缀三类内容；内置近一年公开情报的 4300+ 真实样本哈希、12 条规则与 47 个后缀（编译期打包，离线可用）；「病毒库」页支持在线拉取（CSV / JSON / YAML 自动识别，多 URL 合并）、本地导入、从威胁情报同步哈希，以及填 MalwareBazaar 免费 Auth-Key 一键拉取全量库；「扫描进程」比对运行中进程的可执行文件哈希与文本规则，高危命中写入告警中心（按 `virus:<类型>:<目标>` 去重） |
 | **云端威胁情报** | 内置 MalwareBazaar / ThreatFox / URLhaus / TweetFeed / ThreatFeeds.io 五源订阅 + 自定义订阅，按间隔自动刷新；解析存储 IP / 域名 / URL / SHA-256，检测规则接入 IP（网络连接）与 SHA-256（进程可执行文件）匹配，命中生成严重告警并触发钉钉 / 企业微信通知；支持 VirusTotal / AbuseIPDB 在线信誉查询与 12 小时 TTL 缓存；「威胁情报」页面展示每个聚合源的逐子源成功 / 失败明细（ThreatFeeds.io 28 个免费源全部可查失败原因）、支持按类型与关键字搜索复制 IOC，并支持「排查本机是否中招」比对活跃连接、进程命令行、进程文件哈希、已有告警与蜜罐命中，输出结构化线索报告（CLI `--intel-check [--json]`） |
 | **macOS 代码签名策略** | Santa 风格规则（`binary` / `certificate` / `team_id` / `signing_id` / `cdhash` / `identifier`），支持白名单默认拒绝、通配符与规则级 `paths` / `exclude_paths` 路径作用域；优先级 `binary` > `certificate` > `team_id` > `signing_id` > `cdhash` > `identifier` |
+| **告警降噪** | 批量改名 / 删除需命中加密后缀、高熵、诱饵或危险进程才升级为严重；低熵 `.enc`、备份同步 / 压缩 / 构建 / 加密工具触碰诱饵、安装器从 Temp 运行与创建服务 / 启动项、7045 服务安装与非可疑 plist 变更均自动降级；首次采集只建立基线；浏览器 / 系统更新 / 云同步外联不因情报 IP 误报；Finder / Explorer 与终端 / IDE 启动的临时构建产物降级；`xattr`、`do shell script`、编码 PowerShell、`curl\|sh` 与安装器计划任务降级；保险箱未归因写入不再挂起进程；同类通知 120 秒节流；未启用 ESF / minifilter 时缺失 helper 或驱动只显示灰色状态，不产生告警 |
+| **应急处置（中毒后清除）** | 「响应记录」页一键处置：结束危险进程 → 隔离恶意可执行文件（复制到隔离区并记录 SHA-256 / 原始路径，可恢复或永久删除）→ 停用 launchd / Windows 服务自启动 → 回滚保险箱可信副本；执行前可预演，关键系统进程与系统目录自动跳过，演示模式 / 防护暂停 / 只读模式拒绝执行；CLI `--remediate [--dry-run] [--json]` |
 | **ESF 事件流与 AUTH 决策** | `--esf-feed` 接入外部已授权 ESF 客户端 JSONL 事件流（`exec` 含事件签名 / `mmap` / `close(modified)` / `mount` / `unmount` / `fork` / `exit` / `rename` / `write` / `unlink` / `auth_*`）；`--esf-response` 返回 `allow` / `deny` 文件操作与 `auth_exec` 执行拦截决策；fork/exit 维护进程链并在告警中展示，设置页展示 ESF 事件流统计 |
 | **ESF 内核拦截（macOS）** | 随包分发的 `RansomGuardESF`（Swift + EndpointSecurity）订阅 `AUTH_OPEN` 写模式 / `AUTH_CREATE` / `AUTH_TRUNCATE` / `AUTH_RENAME` / `AUTH_UNLINK`，按保险箱目录、进程白名单、诱饵特征与勒索后缀在**内核态直接返回 deny**；helper 读取数据目录 `esf_policy.json`，以 NDJSON 回传连接状态与拦截事件（告警分类「保险箱」，ATT&CK T1486），「防护设置」页展示 helper 路径 / entitlement / 运行状态并支持一键启停；helper 需 Apple 特批 entitlement 且以 root 运行，缺失时保留轮询监控兜底；CLI `--esf-native [--json] [--seconds N]` 前台探活与事件流诊断，`--esf-status [--json]` 输出平台 / helper / entitlement / 运行状态 |
 | **Windows minifilter（骨架）** | `drivers/windows/RansomGuardMinifilter` 提供 WDK 驱动骨架：`IRP_MJ_CREATE` 写/删除与 `IRP_MJ_SET_INFORMATION` 改名/删除/截断预处理，按注册表策略（保险箱目录 / 进程白名单 / 诱饵前缀 / 勒索后缀）返回 `STATUS_ACCESS_DENIED`，并通过通信端口上报拦截事件；`install-minifilter.ps1` 从 `config.json` 下发策略并 `fltmc load`，`uninstall-minifilter.ps1` 卸载；驱动需自行用 WDK 构建并完成 Microsoft 驱动签名，未安装时由轮询监控兜底 |
@@ -346,6 +349,7 @@ ransom-guard --verify-auth-code "RG1.xxx.xxx"
 | `--scan-memory [--pid N] [--json]` | 扫描进程内存与 `forensics/` 转储文件 |
 | `--esf-feed <路径>` / `--esf-response <路径>` | 接入外部 ESF JSONL 事件流并写回 AUTH `allow` / `deny` 决策；`--esf-feed` 也读取环境变量 `RANSOM_GUARD_ESF_FEED`，`--esf-response` 缺省为 `-`（stdout），也可指定追加写入文件 |
 | `--esf-native [--json] [--seconds N]` / `--esf-status [--json]` | 原生 ESF helper 前台诊断（写策略 → 探活 → 流式输出拦截事件）与只读状态（平台 / helper / entitlement / 策略路径 / 运行状态；Windows 同时输出 minifilter 服务与加载状态） |
+| `--remediate [--dry-run] [--json]` | 中毒后应急处置：结束危险进程、隔离可执行文件、停用持久化项并回滚保险箱副本；`--dry-run` 只输出步骤，需先退出正在运行的界面实例 |
 | `--mode panel --control <URL> [--token T] [--check]` | 集群远程控制台（只访问 Control HTTP/API），查看 Agent / 告警 / 策略漂移 / Hunt / 命令 / 审计 |
 | `--db <DSN>`（master）/ `--outbox <路径>`（agent） | 集群角色参数：Master PostgreSQL DSN 与 Agent SQLite outbox 路径，详见「分布式集群（P8b / P8c）」 |
 | `--tls-cert/--tls-key/--tls-ca/--tls-revoked`（master）、`--master-tls-*`/`--listen-tls-*`/`--auth-config`（control）、`--tls-*`（agent）、`--control-ca`（panel） | P8c 集群安全参数：内部 mTLS、Control HTTPS、RBAC/OIDC 配置与 Panel CA 证书 |

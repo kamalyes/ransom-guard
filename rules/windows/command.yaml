@@ -58,11 +58,11 @@ command_rules:
     attack: ["T1489"]
   - pattern: "-encodedcommand"
     title: "PowerShell 编码命令执行"
-    severity: high
+    severity: medium
     attack: ["T1059.001"]
   - pattern: "powershell -enc"
     title: "PowerShell 编码命令执行"
-    severity: high
+    severity: medium
     attack: ["T1059.001"]
   - pattern: "certutil -urlcache"
     title: "certutil 下载载荷"

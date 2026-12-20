@@ -25,13 +25,14 @@ pub(super) fn detect_events(s: &mut Shared, actions: &mut Vec<Action>, snap: &Sn
                 continue;
             }
         }
-        let sev = if low.contains("syshealth")
+        let (sev, title) = if low.contains("syshealth")
             || low.contains("chrome-helper")
             || low.contains("\\windows\\temp\\")
         {
-            Severity::Critical
+            (Severity::Critical, "可疑服务安装（7045 事件）")
         } else {
-            Severity::High
+            // 正常安装器也会写入 AppData / Temp，非 Windows\Temp 先记录为 Medium 避免通知噪声
+            (Severity::Medium, "服务安装事件（7045，已记录）")
         };
         let h = simple_hash(&e.message);
         push_alert(
@@ -39,7 +40,7 @@ pub(super) fn detect_events(s: &mut Shared, actions: &mut Vec<Action>, snap: &Sn
             actions,
             sev,
             "持久化",
-            "可疑服务安装（7045 事件）",
+            title,
             &format!("{} | {}", e.time, truncate(&msg, 240)),
             None,
             None,
@@ -71,7 +72,7 @@ pub(super) fn detect_services(s: &mut Shared, actions: &mut Vec<Action>, snap: &
             {
                 Severity::Critical
             } else {
-                Severity::High
+                Severity::Medium
             };
             push_alert(
                 s,

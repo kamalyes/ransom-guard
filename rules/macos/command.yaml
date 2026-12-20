@@ -34,11 +34,11 @@ command_rules:
     attack: ["T1562.001"]
   - pattern: "xattr -d com.apple.quarantine"
     title: "移除应用隔离属性"
-    severity: high
+    severity: medium
     attack: ["T1553.001"]
   - pattern: "tmutil disable"
     title: "关闭时间机器备份"
-    severity: high
+    severity: medium
     attack: ["T1490"]
   - pattern: "diskutil erasevolume"
     title: "擦除磁盘卷"
@@ -50,5 +50,5 @@ command_rules:
     attack: ["T1562.001"]
   - pattern: "do shell script"
     title: "osascript 执行 Shell 脚本"
-    severity: high
+    severity: medium
     attack: ["T1059.002"]

@@ -17,6 +17,7 @@ pub(super) fn detect_command_rules(
     name: &str,
     cmd: &str,
     cmd_l: &str,
+    installer: bool,
 ) {
     // 1) 命令行特征规则（外置 YAML 规则）
     for rule in registry::command_rules() {
@@ -60,10 +61,20 @@ pub(super) fn detect_command_rules(
         push_alert(
             s,
             actions,
-            Severity::High,
+            if installer {
+                Severity::Medium
+            } else {
+                Severity::High
+            },
             "持久化",
             "创建新系统服务",
-            &format!("PID {} {} | {}", p.process_id, name, truncate(cmd, 220)),
+            &format!(
+                "PID {} {} | {}{}",
+                p.process_id,
+                name,
+                if installer { "安装器行为 | " } else { "" },
+                truncate(cmd, 220)
+            ),
             Some(p.process_id),
             None,
             format!("sccreate:{}", p.process_id),
@@ -74,10 +85,20 @@ pub(super) fn detect_command_rules(
         push_alert(
             s,
             actions,
-            Severity::High,
+            if installer {
+                Severity::Medium
+            } else {
+                Severity::High
+            },
             "持久化",
             "写入开机启动项注册表",
-            &format!("PID {} {} | {}", p.process_id, name, truncate(cmd, 220)),
+            &format!(
+                "PID {} {} | {}{}",
+                p.process_id,
+                name,
+                if installer { "安装器行为 | " } else { "" },
+                truncate(cmd, 220)
+            ),
             Some(p.process_id),
             None,
             format!("runkey:{}", p.process_id),
@@ -88,10 +109,20 @@ pub(super) fn detect_command_rules(
         push_alert(
             s,
             actions,
-            Severity::High,
+            if installer {
+                Severity::Medium
+            } else {
+                Severity::High
+            },
             "账户",
             "创建本地账户",
-            &format!("PID {} {} | {}", p.process_id, name, truncate(cmd, 220)),
+            &format!(
+                "PID {} {} | {}{}",
+                p.process_id,
+                name,
+                if installer { "安装器行为 | " } else { "" },
+                truncate(cmd, 220)
+            ),
             Some(p.process_id),
             None,
             format!("netuser:{}", p.process_id),
@@ -102,10 +133,20 @@ pub(super) fn detect_command_rules(
         push_alert(
             s,
             actions,
-            Severity::High,
+            if installer {
+                Severity::Medium
+            } else {
+                Severity::High
+            },
             "服务",
             "停止 IIS 服务",
-            &format!("PID {} {} | {}", p.process_id, name, truncate(cmd, 220)),
+            &format!(
+                "PID {} {} | {}{}",
+                p.process_id,
+                name,
+                if installer { "安装器行为 | " } else { "" },
+                truncate(cmd, 220)
+            ),
             Some(p.process_id),
             None,
             format!("iisreset:{}", p.process_id),
@@ -115,12 +156,22 @@ pub(super) fn detect_command_rules(
     if (cmd_l.contains("curl ") || cmd_l.contains("wget "))
         && (cmd_l.contains("sh ./") || cmd_l.contains("| sh") || cmd_l.contains("/tmp/"))
     {
+        // 脚本安装 / 开发环境初始化很常见；命中伪装特征时仍保持严重
+        let disguised = cmd_l.contains("syshealth") || cmd_l.contains("base64");
         push_alert(
             s,
             actions,
-            Severity::Critical,
+            if disguised {
+                Severity::Critical
+            } else {
+                Severity::Medium
+            },
             "命令行",
-            "Linux Shell 下载并执行载荷",
+            if disguised {
+                "Linux Shell 下载并执行载荷"
+            } else {
+                "Shell 下载并执行（脚本安装，已降级）"
+            },
             &format!("PID {} {} | {}", p.process_id, name, truncate(cmd, 220)),
             Some(p.process_id),
             None,
@@ -138,10 +189,20 @@ pub(super) fn detect_command_rules(
         push_alert(
             s,
             actions,
-            Severity::High,
+            if installer {
+                Severity::Medium
+            } else {
+                Severity::High
+            },
             "持久化",
             "创建可疑计划任务",
-            &format!("PID {} {} | {}", p.process_id, name, truncate(cmd, 220)),
+            &format!(
+                "PID {} {} | {}{}",
+                p.process_id,
+                name,
+                if installer { "安装器行为 | " } else { "" },
+                truncate(cmd, 220)
+            ),
             Some(p.process_id),
             None,
             format!("schtasks:{}", p.process_id),
@@ -157,10 +218,20 @@ pub(super) fn detect_command_rules(
         push_alert(
             s,
             actions,
-            Severity::High,
+            if installer {
+                Severity::Medium
+            } else {
+                Severity::High
+            },
             "持久化",
             "launchd 加载可疑持久化项",
-            &format!("PID {} {} | {}", p.process_id, name, truncate(cmd, 220)),
+            &format!(
+                "PID {} {} | {}{}",
+                p.process_id,
+                name,
+                if installer { "安装器行为 | " } else { "" },
+                truncate(cmd, 220)
+            ),
             Some(p.process_id),
             None,
             format!("launchctl:{}", p.process_id),

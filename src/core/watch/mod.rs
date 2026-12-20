@@ -1,5 +1,6 @@
 //! 文件系统实时监控 / Real-time filesystem monitoring
 
+pub mod benign;
 pub mod burst;
 pub mod canary;
 pub mod filters;

@@ -103,3 +103,15 @@ pub fn esf_status() -> String {
 pub fn minifilter_status() -> String {
     "当前平台不支持内核级文件拦截".into()
 }
+
+pub fn disable_persistence(_service: &crate::model::ServiceInfo) -> Result<String, String> {
+    Err("当前平台不支持持久化项处置".into())
+}
+
+pub fn watch_targets(dirs: &[String]) -> Vec<(String, bool)> {
+    dirs.iter().map(|d| (d.clone(), true)).collect()
+}
+
+pub fn canary_dirs(dirs: &[String]) -> Vec<String> {
+    dirs.to_vec()
+}

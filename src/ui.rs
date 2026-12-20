@@ -15,6 +15,7 @@ use crate::core::intel;
 use crate::core::license;
 use crate::core::memscan;
 use crate::core::notify;
+use crate::core::remediate::{self, QuarantineItem, RemediationPlan, RemediationStep};
 use crate::core::respond::bouncer;
 use crate::core::selfprotect;
 use crate::core::trial;
@@ -723,6 +724,12 @@ pub struct RansomGuardApp {
     exts_text: String,
     confirm: Option<ConfirmAction>,
     toast: Option<Toast>,
+    /// 应急处置：计划、最近执行结果与隔离区列表
+    remediation_plan: Option<RemediationPlan>,
+    remediation_reports: Vec<RemediationStep>,
+    quarantine_items: Vec<QuarantineItem>,
+    quarantine_loaded: bool,
+    remediation_confirm: bool,
     /// 全屏敌情锁定已确认过的严重告警最大 ID，出现更新的严重告警会再次锁定
     lock_cleared_for: u64,
     /// 是否处于实时大屏模式（隐藏侧栏与顶栏，全窗口态势展示）
@@ -788,6 +795,8 @@ pub struct RansomGuardApp {
     /// 勒索现场当前展示的告警 ID 与进入时间（用于入场动画）
     ransom_shown_for: u64,
     ransom_since: Instant,
+    /// 勒索现场「隔离并清除」二次确认
+    ransom_clear_armed: bool,
     /// 可选：文档截图自动化状态
     doc_shots: Option<DocShots>,
 }
@@ -850,6 +859,11 @@ impl RansomGuardApp {
             exts_text,
             confirm: None,
             toast: None,
+            remediation_plan: None,
+            remediation_reports: Vec::new(),
+            quarantine_items: Vec::new(),
+            quarantine_loaded: false,
+            remediation_confirm: false,
             lock_cleared_for: max_existing_alert_id,
             big_screen: false,
             big_pet_egg_until: None,
@@ -892,6 +906,7 @@ impl RansomGuardApp {
             last_update_info: None,
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
+            ransom_clear_armed: false,
             doc_shots: None,
         };
         if let Some(dir) = std::env::var_os("RANSOM_GUARD_DOC_SHOTS") {
@@ -1440,6 +1455,8 @@ impl RansomGuardApp {
     }
 
     fn tab_overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, d: &Data) {
+        overview_hero(ui, d);
+        ui.add_space(10.0);
         if d.unacked > 0 {
             let t = ctx.input(|i| i.time) as f32;
             let pulse = ((t * 5.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -1774,9 +1791,11 @@ impl RansomGuardApp {
         }) {
             self.tab = Tab::Settings;
         }
+        overview_stats(ui, d);
     }
 
     fn tab_alerts(&mut self, ui: &mut egui::Ui, d: &Data, actions: &mut Vec<UiAction>) {
+        eyebrow(ui, "THREAT CENTER · ALERT TRIAGE", with_alpha(c_accent(), 210));
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("告警中心").size(20.0).strong());
             ui.label(
@@ -1851,6 +1870,11 @@ impl RansomGuardApp {
     }
 
     fn tab_intel(&mut self, ui: &mut egui::Ui, d: &Data) {
+        eyebrow(
+            ui,
+            "THREAT INTELLIGENCE · IOC FEEDS",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal(|ui| {
             ui.label(RichText::new("威胁情报").size(20.0).strong());
             ui.add_space(8.0);
@@ -2562,6 +2586,14 @@ impl RansomGuardApp {
             (avail_now * 0.24).clamp(120.0, 220.0)
         };
         let mut export_clicked = false;
+        // 活动监视页固定占用窗口高度，矮窗口下省略眉标，保证趋势图与列表都能完整显示
+        if ui.available_height() >= 560.0 {
+            eyebrow(
+                ui,
+                "ACTIVITY MONITOR · PROCESS TELEMETRY",
+                with_alpha(c_accent(), 210),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             ui.label(RichText::new("活动监视").size(20.0).strong());
@@ -3180,6 +3212,7 @@ impl RansomGuardApp {
                             },
                         );
                         let name_resp = name_cell.inner;
+                        let mut row_hovered = pid_cell.response.hovered() || name_cell.response.hovered();
                         row_rect = row_rect.union(name_cell.response.rect);
                         if is_selected && scroll_target == Some(p.process_id) {
                             name_resp.scroll_to_me(Some(egui::Align::Center));
@@ -3202,6 +3235,7 @@ impl RansomGuardApp {
                                         .on_hover_text(col.tip)
                                 },
                             );
+                            row_hovered |= cell.response.hovered();
                             row_rect = row_rect.union(cell.response.rect);
                         }
                         let risk_cell = ui.allocate_ui_with_layout(
@@ -3223,6 +3257,7 @@ impl RansomGuardApp {
                                 }
                             },
                         );
+                        row_hovered |= risk_cell.response.hovered();
                         row_rect = row_rect.union(risk_cell.response.rect);
                         ui.end_row();
                         if is_selected {
@@ -3247,6 +3282,24 @@ impl RansomGuardApp {
                             );
                             ui.painter()
                                 .rect_filled(bar, Rounding::same(2.0), c_accent());
+                        } else if row_hovered {
+                            // 悬停行：淡强调底色 + 左侧细竖条，明确「整行可点击查看详情」
+                            let rect = row_rect.expand2(egui::vec2(10.0, 4.0));
+                            ui.painter().set(
+                                row_bg,
+                                egui::Shape::rect_filled(
+                                    rect,
+                                    Rounding::same(7.0),
+                                    with_alpha(c_accent(), 18),
+                                ),
+                            );
+                            let bar = egui::Rect::from_min_size(
+                                rect.min + egui::vec2(1.0, 4.0),
+                                egui::vec2(2.0, (rect.height() - 8.0).max(4.0)),
+                            );
+                            ui.painter()
+                                .rect_filled(bar, Rounding::same(1.5), with_alpha(c_accent(), 140));
+                            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
                         }
                         count += 1;
                         shown_count += 1;
@@ -3301,6 +3354,11 @@ impl RansomGuardApp {
 
     /// 病毒库页：哈希特征 + 文本规则 + 勒索后缀，支持在线更新 / 本地导入 / 情报同步 / 进程扫描
     fn tab_virus(&mut self, ui: &mut egui::Ui, d: &Data) {
+        eyebrow(
+            ui,
+            "SIGNATURE VAULT · DETECTION RULES",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("病毒库").size(20.0).strong());
             ui.label(
@@ -3712,6 +3770,11 @@ impl RansomGuardApp {
 
     /// 进程行为页：选择 PID 后按需采集一次深度画像（血缘 / 网络 / 句柄 / 签名 / 启动项 / 告警 / ESF 时间线）
     fn tab_behavior(&mut self, ui: &mut egui::Ui, d: &Data) {
+        eyebrow(
+            ui,
+            "PROCESS FORENSICS · BEHAVIOR TIMELINE",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("进程行为").size(20.0).strong());
             ui.label(
@@ -4159,6 +4222,7 @@ impl RansomGuardApp {
                 .collect()
         };
 
+        eyebrow(ui, "VAULT · WRITE CONTROL", with_alpha(c_accent(), 210));
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("保险箱").size(20.0).strong());
             ui.label(
@@ -4233,7 +4297,7 @@ impl RansomGuardApp {
         let mut save = false;
         card(ui, "保险箱策略", |ui| {
             ui.add_enabled_ui(vault_ok, |ui| {
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.vault_enabled,
                     "启用保险箱（未授权时仅保存配置，不执行拦截）",
                 );
@@ -4434,7 +4498,7 @@ impl RansomGuardApp {
                 text_input(ui, &mut self.vault_new_cmd, "可执行文件路径", w * 1.6);
                 text_input(ui, &mut self.vault_new_args, "参数（空格分隔）", w * 1.4);
                 text_input(ui, &mut self.vault_new_dir, "工作目录（可空）", w);
-                ui.checkbox(&mut self.vault_new_auto, "自启");
+                checkbox(ui, &mut self.vault_new_auto, "自启");
                 if ui
                     .add(
                         egui::Button::new(RichText::new("添加").size(11.5).strong())
@@ -4578,6 +4642,7 @@ impl RansomGuardApp {
 
     fn tab_network(&mut self, ui: &mut egui::Ui, d: &Data) {
         let confirm = &mut self.confirm;
+        eyebrow(ui, "NETWORK SESSIONS · C2 HUNT", with_alpha(c_accent(), 210));
         ui.horizontal(|ui| {
             ui.label(RichText::new("网络连接").size(20.0).strong());
             ui.label(
@@ -4628,6 +4693,11 @@ impl RansomGuardApp {
     }
 
     fn tab_flow(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, d: &Data) {
+        eyebrow(
+            ui,
+            "KILL CHAIN · EVENT CORRELATION",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal(|ui| {
             ui.label(RichText::new("事件流向").size(20.0).strong());
             ui.add_space(8.0);
@@ -4953,6 +5023,11 @@ impl RansomGuardApp {
     }
 
     fn tab_checks(&mut self, ui: &mut egui::Ui, d: &Data) {
+        eyebrow(
+            ui,
+            "SECURITY BASELINE · SELF CHECK",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal(|ui| {
             ui.label(RichText::new("安全自检").size(20.0).strong());
             ui.add_space(8.0);
@@ -5277,6 +5352,11 @@ impl RansomGuardApp {
         };
         let armed = d.canaries.iter().filter(|c| c.state == "已布防").count();
         let abnormal = d.canaries.iter().filter(|c| c.is_alert()).count();
+        eyebrow(
+            ui,
+            "DECOY CANARIES · EARLY WARNING",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal(|ui| {
             ui.label(RichText::new("蜜罐诱饵").size(20.0).strong());
             ui.label(
@@ -5431,8 +5511,9 @@ impl RansomGuardApp {
                 let list = crate::core::collect::demo::demo_canaries(&dirs);
                 (list.len(), list)
             } else {
-                let count = crate::core::watch::canary::redeploy_canaries(&dirs);
-                let list = crate::core::watch::canary::list_canaries(&dirs);
+                let canary_dirs = platform::canary_dirs(&dirs);
+                let count = crate::core::watch::canary::redeploy_canaries(&canary_dirs);
+                let list = crate::core::watch::canary::list_canaries(&canary_dirs);
                 (count, list)
             };
             {
@@ -5822,6 +5903,11 @@ impl RansomGuardApp {
     }
 
     fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {
+        eyebrow(
+            ui,
+            "RESPONSE LEDGER · AUDIT TRAIL",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal(|ui| {
             ui.label(RichText::new("响应记录").size(20.0).strong());
             ui.label(
@@ -5836,6 +5922,286 @@ impl RansomGuardApp {
                     .color(c_muted()),
             );
         });
+        ui.add_space(8.0);
+        // 应急处置：中毒后结束进程、隔离文件、停用自启动并回滚可信副本
+        if self.remediation_plan.is_none() {
+            self.remediation_plan = Some(remediate::plan(&self.shared));
+        }
+        if !self.quarantine_loaded {
+            self.quarantine_items = remediate::list_quarantine();
+            self.quarantine_loaded = true;
+        }
+        let (p_count, f_count, s_count, v_count, native_allowed, plan_note, actionable) = {
+            let p = self.remediation_plan.as_ref().unwrap();
+            (
+                p.processes.len(),
+                p.files.len(),
+                p.persistence.len(),
+                p.vault_files,
+                p.allowed,
+                p.note.clone(),
+                p.actionable(),
+            )
+        };
+        let mut refresh_plan = false;
+        let mut run_dry = false;
+        let mut run_real = false;
+        let mut refresh_quarantine = false;
+        let mut restore_id: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+        card(ui, "应急处置（中毒后清除）", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let items = [
+                    ("危险进程", p_count, c_red()),
+                    ("可隔离文件", f_count, c_red()),
+                    ("可疑自启动", s_count, c_yellow()),
+                    ("待回滚副本", v_count, c_accent()),
+                ];
+                for (label, count, col) in items {
+                    ui.label(
+                        RichText::new(format!("{label} {count}"))
+                            .size(12.0)
+                            .strong()
+                            .color(if count > 0 { col } else { c_muted() }),
+                    );
+                    ui.add_space(6.0);
+                }
+                if native_allowed && actionable {
+                    chip(ui, "可处置", c_green());
+                } else {
+                    chip(ui, "待确认/无动作", c_muted());
+                }
+            });
+            ui.label(
+                RichText::new(plan_note)
+                    .size(11.5)
+                    .color(if native_allowed { c_muted() } else { c_red() }),
+            );
+            if let Some(p) = self.remediation_plan.as_ref() {
+                if !p.processes.is_empty() {
+                    let text = p
+                        .processes
+                        .iter()
+                        .take(4)
+                        .map(|x| format!("{} (PID {})", x.name, x.pid))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    ui.label(
+                        RichText::new(format!("进程: {text}"))
+                            .size(11.0)
+                            .color(c_text()),
+                    );
+                }
+                if !p.persistence.is_empty() {
+                    let text = p
+                        .persistence
+                        .iter()
+                        .take(5)
+                        .map(|x| x.name.clone())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    ui.label(
+                        RichText::new(format!("自启动: {text}"))
+                            .size(11.0)
+                            .color(c_text()),
+                    );
+                }
+                if !p.files.is_empty() {
+                    let text = p
+                        .files
+                        .iter()
+                        .take(3)
+                        .map(|x| {
+                            x.rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or(x.as_str())
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    ui.label(
+                        RichText::new(format!("隔离目标: {text}"))
+                            .size(11.0)
+                            .color(c_text()),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+            let mut can_run = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("刷新计划").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .clicked()
+                {
+                    refresh_plan = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("预演").size(11.5))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("只列出将执行的步骤，不产生真实动作")
+                    .clicked()
+                {
+                    run_dry = true;
+                }
+                checkbox(ui,
+                    &mut self.remediation_confirm,
+                    RichText::new("我确认结束进程并隔离文件").size(11.5),
+                );
+                can_run = self.remediation_confirm && native_allowed && actionable;
+                if ui
+                    .add_enabled(
+                        can_run,
+                        egui::Button::new(
+                            RichText::new("一键清除")
+                                .size(11.5)
+                                .color(if can_run { c_red() } else { c_muted() }),
+                        )
+                        .rounding(Rounding::same(6.0)),
+                    )
+                    .on_hover_text("结束危险进程、隔离可执行文件、停用自启动并回滚保险箱副本")
+                    .clicked()
+                    && can_run
+                {
+                    run_real = true;
+                }
+            });
+            if !self.remediation_reports.is_empty() {
+                ui.add_space(6.0);
+                for step in self.remediation_reports.iter().take(20) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}：{}",
+                            if step.ok { "✓" } else { "✕" },
+                            step.title,
+                            step.detail
+                        ))
+                        .size(11.0)
+                        .color(if step.ok { c_green() } else { c_red() }),
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("隔离区 {} 个文件", self.quarantine_items.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(c_text()),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("刷新").size(11.0))
+                            .rounding(Rounding::same(6.0)),
+                    )
+                    .clicked()
+                {
+                    refresh_quarantine = true;
+                }
+            });
+            if self.quarantine_items.is_empty() {
+                ui.label(
+                    RichText::new("隔离区为空；执行清除后恶意可执行文件会备份到这里，可随时恢复")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            } else {
+                for item in self.quarantine_items.iter().take(12) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(truncate(&item.original, 74))
+                                .size(11.0)
+                                .color(c_text()),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}{}",
+                                item.when,
+                                if item.removed { "已移除原文件" } else { "原文件仍在" },
+                                if item.reason.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", item.reason)
+                                }
+                            ))
+                            .size(10.5)
+                            .color(c_muted()),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("恢复").size(10.5))
+                                    .rounding(Rounding::same(5.0)),
+                            )
+                            .clicked()
+                        {
+                            restore_id = Some(item.id.clone());
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("删除").size(10.5).color(c_red()),
+                                )
+                                .rounding(Rounding::same(5.0)),
+                            )
+                            .clicked()
+                        {
+                            delete_id = Some(item.id.clone());
+                        }
+                    });
+                }
+            }
+            field_hint(
+                ui,
+                "处置会结束进程并尝试删除恶意可执行文件；无管理员权限时持久化项可能失败，可复制日志手动处理。隔离文件保留 SHA-256 与原始路径",
+            );
+        });
+        if refresh_plan {
+            self.remediation_plan = Some(remediate::plan(&self.shared));
+            self.remediation_reports.clear();
+            self.remediation_confirm = false;
+        }
+        if run_dry {
+            self.remediation_reports = remediate::execute(&self.shared, true);
+        }
+        if run_real {
+            self.remediation_reports = remediate::execute(&self.shared, false);
+            self.remediation_plan = Some(remediate::plan(&self.shared));
+            self.quarantine_items = remediate::list_quarantine();
+            self.quarantine_loaded = true;
+            self.remediation_confirm = false;
+            let ok = self.remediation_reports.iter().all(|s| s.ok);
+            self.show_toast(
+                if ok {
+                    "应急处置完成，已结束进程并隔离文件"
+                } else {
+                    "应急处置部分失败，请查看步骤详情"
+                },
+                !ok,
+            );
+        }
+        if refresh_quarantine {
+            self.quarantine_items = remediate::list_quarantine();
+            self.quarantine_loaded = true;
+        }
+        if let Some(id) = restore_id {
+            match remediate::restore_quarantine(&id) {
+                Ok(msg) => self.show_toast(msg, false),
+                Err(e) => self.show_toast(format!("恢复失败: {e}"), true),
+            }
+            self.quarantine_items = remediate::list_quarantine();
+        }
+        if let Some(id) = delete_id {
+            match remediate::delete_quarantine(&id) {
+                Ok(msg) => self.show_toast(msg, false),
+                Err(e) => self.show_toast(format!("删除失败: {e}"), true),
+            }
+            self.quarantine_items = remediate::list_quarantine();
+        }
         ui.add_space(8.0);
         let now = chrono::Local::now().timestamp();
         let active: Vec<&Decision> = d.decisions.iter().filter(|x| x.active).collect();
@@ -6029,6 +6395,11 @@ impl RansomGuardApp {
     }
 
     fn tab_settings(&mut self, ui: &mut egui::Ui) {
+        eyebrow(
+            ui,
+            "PROTECTION POLICY · SETTINGS",
+            with_alpha(c_accent(), 210),
+        );
         ui.horizontal(|ui| {
             ui.label(RichText::new("防护设置").size(20.0).strong());
             ui.add_space(8.0);
@@ -6040,28 +6411,28 @@ impl RansomGuardApp {
         });
         ui.add_space(10.0);
         card(ui, "核心防护", |ui| {
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.shield_enabled,
                 "启用实时防护（关闭后仅预警，不自动处置）",
             );
             let shield = self.settings_draft.shield_enabled;
             ui.add_enabled_ui(shield, |ui| {
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.auto_suspend,
                     "严重告警优先挂起进程（SIGSTOP 冻结加密与外联，可随时恢复）",
                 );
                 let suspend = self.settings_draft.auto_suspend;
                 ui.add_enabled_ui(!suspend, |ui| {
-                    ui.checkbox(
+                    checkbox(ui,
                         &mut self.settings_draft.auto_kill,
                         "严重告警自动结束进程（执行前校验进程镜像与系统关键进程）",
                     );
                 });
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.auto_block_ip,
                     "严重告警自动封禁 C2 出站 IP（需管理员 / root 权限）",
                 );
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.auto_forensics,
                     "严重告警自动采集现场与进程内存（在自动处置前转储，保存到数据目录 forensics/）",
                 );
@@ -6074,7 +6445,7 @@ impl RansomGuardApp {
                 .color(c_muted()),
             );
             ui.add_space(2.0);
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.demo,
                 "演示模式（仅展示模拟数据，不执行真实处置、不写审计）",
             );
@@ -6092,7 +6463,7 @@ impl RansomGuardApp {
         });
         ui.add_space(10.0);
         card(ui, "自动补丁", |ui| {
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.auto_patch_enabled,
                 "启用自动打补丁（检测到补丁滞后或周期到期时自动安装系统更新，需管理员 / root 权限）",
             );
@@ -6114,7 +6485,7 @@ impl RansomGuardApp {
         });
         ui.add_space(10.0);
         card(ui, "活动监视与异常占用检测", |ui| {
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.activity_monitor_enabled,
                 "启用活动监视与异常占用告警（按进程采集 CPU / 内存 / 线程 / 磁盘 / 网络 / 能耗 / GPU）",
             );
@@ -6246,12 +6617,12 @@ impl RansomGuardApp {
         ui.add_space(10.0);
         let mut notify_toast: Option<(String, bool)> = None;
         card(ui, "告警通知推送（钉钉 / 企业微信）", |ui| {
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.notify_enabled,
                 "启用高危/严重告警推送（新告警产生时异步发送，演示/体检模式不发送）",
             );
             ui.add_space(2.0);
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.notify_intel_sync,
                 "威胁情报同步发现新增 IOC 时推送摘要（情报命中仍会即时生成严重告警并推送）",
             );
@@ -6403,12 +6774,12 @@ impl RansomGuardApp {
         let mut open_trial_gate = false;
         card(ui, "自我防护与授权激活", |ui| {
             let mut want = self.settings_draft.self_protect;
-            if ui
-                .checkbox(
-                    &mut want,
-                    "启用自我防护（禁止其它应用删除 / 卸载 / 篡改程序与自启配置）",
-                )
-                .changed()
+            if checkbox(
+                ui,
+                &mut want,
+                "启用自我防护（禁止其它应用删除 / 卸载 / 篡改程序与自启配置）",
+            )
+            .changed()
             {
                 if want {
                     self.settings_draft.self_protect = true;
@@ -6612,7 +6983,7 @@ impl RansomGuardApp {
         let shared_handle = self.shared.clone();
         let mut intel_toast: Option<(String, bool)> = None;
         card(ui, "云端威胁情报、内存扫描与文件驱动拦截", |ui| {
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.intel_enabled,
                 "启用云端威胁情报（多源 IOC 匹配 + VirusTotal / AbuseIPDB 在线信誉查询）",
             );
@@ -6624,23 +6995,28 @@ impl RansomGuardApp {
             );
             ui.add_space(2.0);
             ui.columns(2, |cols| {
-                cols[0].checkbox(
+                checkbox(
+                    &mut cols[0],
                     &mut self.settings_draft.intel_source_malwarebazaar,
                     "MalwareBazaar（样本哈希）",
                 );
-                cols[0].checkbox(
+                checkbox(
+                    &mut cols[0],
                     &mut self.settings_draft.intel_source_threatfox,
                     "ThreatFox（C2 / 载荷 IOC）",
                 );
-                cols[0].checkbox(
+                checkbox(
+                    &mut cols[0],
                     &mut self.settings_draft.intel_source_urlhaus,
                     "URLhaus（恶意 URL）",
                 );
-                cols[1].checkbox(
+                checkbox(
+                    &mut cols[1],
                     &mut self.settings_draft.intel_source_tweetfeed,
                     "TweetFeed（X/Twitter 实时 IOC）",
                 );
-                cols[1].checkbox(
+                checkbox(
+                    &mut cols[1],
                     &mut self.settings_draft.intel_source_threatfeeds,
                     "ThreatFeeds.io（免费源聚合）",
                 );
@@ -6810,15 +7186,15 @@ impl RansomGuardApp {
                 }
             });
             ui.add_space(8.0);
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.memscan_enabled,
                 "启用内存扫描（危险进程实时内存扫描 + 取证转储自动扫描）",
             );
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.file_guard_enabled,
                 "启用 ESF AUTH 文件驱动拦截（诱饵与勒索后缀写入/改名/删除返回 deny）",
             );
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.exec_guard_enabled,
                 "启用 ESF AUTH_EXEC 执行拦截（按代码签名策略返回 allow / deny）",
             );
@@ -6861,6 +7237,11 @@ impl RansomGuardApp {
                         ("未检测（启动后自动检测）", c_muted())
                     } else if native_running.contains("生效") {
                         (native_running.as_str(), c_green())
+                    } else if native_running.contains("未安装") {
+                        // 未安装驱动属于可选能力，不标红避免误提示
+                        (native_running.as_str(), c_muted())
+                    } else if native_running.contains("未运行") {
+                        (native_running.as_str(), c_yellow())
                     } else {
                         (native_running.as_str(), c_red())
                     };
@@ -6874,9 +7255,10 @@ impl RansomGuardApp {
                     .clicked()
                 {
                     let status = platform::minifilter_status();
-                    self.shared.lock().unwrap().esf_native_status = status.clone();
                     let ok = status.contains("生效");
-                    native_toast = Some((status, !ok));
+                    let err = !ok && !status.contains("未安装");
+                    self.shared.lock().unwrap().esf_native_status = status.clone();
+                    native_toast = Some((status, err));
                 }
                 field_hint(
                     ui,
@@ -6884,7 +7266,7 @@ impl RansomGuardApp {
                 );
                 return;
             }
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.esf_native_enabled,
                 "启用原生 EndpointSecurity 客户端（内核直接拒绝未授权写入 / 创建 / 改名 / 删除）",
             );
@@ -6900,9 +7282,17 @@ impl RansomGuardApp {
                     }
                     None => {
                         ui.label(
-                            RichText::new("未找到 RansomGuardESF：运行 scripts/build-esf-macos.sh 或使用安装包")
-                                .size(11.5)
-                                .color(c_red()),
+                            RichText::new(if self.settings_draft.esf_native_enabled {
+                                "未找到 RansomGuardESF：运行 scripts/build-esf-macos.sh 或使用安装包"
+                            } else {
+                                "未内置 RansomGuardESF（可选；启用后需要 Apple 特批 entitlement）"
+                            })
+                            .size(11.5)
+                            .color(if self.settings_draft.esf_native_enabled {
+                                c_red()
+                            } else {
+                                c_muted()
+                            }),
                         );
                     }
                 }
@@ -6986,8 +7376,7 @@ impl RansomGuardApp {
             r"C:\ 或 D:\ 等目录"
         } else {
             "/Users/you/Documents 等目录"
-        };
-        if let Some(t) = settings_list_card(
+        };        if let Some(t) = settings_list_card(
             ui,
             "文件监控目录",
             "修改后需重启程序生效；支持粘贴逗号分隔的多个目录",
@@ -7000,6 +7389,32 @@ impl RansomGuardApp {
         ) {
             self.show_toast(format!("已复制：{}", truncate(&t, 52)), false);
         }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("全盘监控（所有本地磁盘）")
+                            .size(11.5)
+                            .color(c_accent()),
+                    )
+                    .rounding(Rounding::same(6.0)),
+                )
+                .on_hover_text("填入所有本地固定磁盘；Windows 系统目录、回收站与浏览器缓存会自动忽略，保存并重启后生效")
+                .clicked()
+            {
+                let dirs = crate::constants::paths::default_watch_dirs();
+                self.dirs_text = dirs.join(", ");
+                self.show_toast(
+                    format!("已填入 {} 个本地磁盘，保存设置并重启后生效", dirs.len()),
+                    false,
+                );
+            }
+            ui.label(
+                RichText::new("全盘模式会自动跳过系统目录与缓存，仍可能增加磁盘开销")
+                    .size(10.5)
+                    .color(c_muted()),
+            );
+        });
         ui.add_space(10.0);
         if let Some(t) = settings_list_card(
             ui,
@@ -7045,7 +7460,7 @@ impl RansomGuardApp {
         };
         let mut store_toast: Option<(String, bool)> = None;
         card(ui, "事件存储（SQLite）", |ui| {
-            ui.checkbox(
+            checkbox(ui,
                 &mut self.settings_draft.sqlite_enabled,
                 "启用 SQLite 事件存储（告警与自动处置结果写入 events.db，重启后恢复最近告警）",
             );
@@ -7325,7 +7740,7 @@ impl RansomGuardApp {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.update_check_enabled,
                     "启动时自动检查更新",
                 );
@@ -7358,7 +7773,7 @@ impl RansomGuardApp {
                 );
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.settings_draft.update_auto_install, "自动安装已验签更新");
+                checkbox(ui, &mut self.settings_draft.update_auto_install, "自动安装已验签更新");
                 ui.label(
                     RichText::new("下载断点续传，SHA256 通过后才安装")
                         .size(10.5)
@@ -7366,11 +7781,11 @@ impl RansomGuardApp {
                 );
             });
             ui.horizontal(|ui| {
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.update_auto_relaunch,
                     "安装完成后自动重启",
                 );
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.update_notify,
                     "发现更新时推送钉钉 / 企业微信",
                 );
@@ -7381,7 +7796,7 @@ impl RansomGuardApp {
                 );
             });
             ui.horizontal(|ui| {
-                ui.checkbox(
+                checkbox(ui,
                     &mut self.settings_draft.launch_ui_at_login,
                     "登录后自动打开界面",
                 );
@@ -7423,7 +7838,7 @@ impl RansomGuardApp {
                     .color(c_text()),
             );
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.settings_draft.virus_auto_update, "自动更新病毒库");
+                checkbox(ui, &mut self.settings_draft.virus_auto_update, "自动更新病毒库");
                 ui.label(RichText::new("间隔").size(11.0).color(c_muted()));
                 ui.add(
                     egui::DragValue::new(&mut self.settings_draft.virus_update_hours)
@@ -8469,19 +8884,57 @@ impl RansomGuardApp {
         if self.ransom_shown_for != alert.id {
             self.ransom_shown_for = alert.id;
             self.ransom_since = Instant::now();
+            self.ransom_clear_armed = false;
         }
         let screen = ctx.screen_rect();
         let t = ctx.input(|i| i.time) as f32;
         let elapsed = self.ransom_since.elapsed().as_secs_f32();
-        let pid = alert.pid;
-        let name = pid
-            .and_then(|p| {
-                d.procs
-                    .iter()
-                    .find(|x| x.process_id == p)
-                    .map(|x| x.name.clone())
-            })
-            .unwrap_or_else(|| "未知进程".into());
+        let danger_pids = { self.shared.lock().unwrap().danger_pids.clone() };
+        // 告警可能来自场景引擎 / 文件后缀，本身没有 PID：依次用文本 PID、文件名归因、危险进程列表补齐
+        let mut pid = alert.pid;
+        let mut attribution = "告警携带";
+        if pid.is_none() {
+            pid = parse_pid_from_text(&alert.detail);
+            if pid.is_some() {
+                attribution = "告警文本";
+            }
+        }
+        if pid.is_none() && !d.last_file_hit.is_empty() {
+            if let Some((p, _, _)) =
+                crate::core::watch::canary::guess_process_for_watcher(
+                    &d.procs,
+                    &danger_pids,
+                    &d.last_file_hit,
+                )
+            {
+                pid = Some(p);
+                attribution = "文件名归因";
+            }
+        }
+        if pid.is_none() {
+            if let Some(p) = danger_pids.iter().next().copied() {
+                pid = Some(p);
+                attribution = "危险进程列表";
+            }
+        }
+        let (name, exe) = if let Some(p) = pid {
+            match platform::process_identity(p) {
+                Some((n, e)) => (n, e),
+                None => {
+                    // 进程可能已退出：仍保留 PID 供操作，名称退回最近一次快照
+                    let name = d
+                        .procs
+                        .iter()
+                        .find(|x| x.process_id == p)
+                        .map(|x| x.name.clone())
+                        .unwrap_or_else(|| "未知进程".to_string());
+                    (name, String::new())
+                }
+            }
+        } else {
+            attribution = "未能归因";
+            ("未知进程".to_string(), String::new())
+        };
         let suspended = pid.and_then(platform::process_suspended).unwrap_or(false);
 
         // 真实证据：最近可疑命中 + 严重告警中提取到的文件路径
@@ -8516,6 +8969,8 @@ impl RansomGuardApp {
         let mut do_kill = false;
         let mut do_block = false;
         let mut go_alerts = false;
+        let mut go_response = false;
+        let mut do_remediate = false;
         let mut ack = false;
 
         egui::Area::new(egui::Id::new("ransom_scene"))
@@ -8565,7 +9020,7 @@ impl RansomGuardApp {
                         ),
                         egui::vec2(rect.width() * 0.17, rect.height() * 0.24),
                     ),
-                    26,
+                    Color32::from_rgba_unmultiplied(255, 45, 77, 34),
                 );
 
                 let k = (rect.width() / 1400.0).clamp(0.72, 1.15);
@@ -8608,15 +9063,23 @@ impl RansomGuardApp {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "{} · PID {} · {}",
+                                "{} · PID {} · {} · 归因 {}",
                                 alert.title,
                                 pid.map(|p| p.to_string())
                                     .unwrap_or_else(|| "—".into()),
-                                truncate(&alert.detail, 96)
+                                truncate(&alert.detail, 96),
+                                attribution
                             ))
                             .size(11.0 * k)
                             .color(MUTED),
                         );
+                        if !exe.is_empty() {
+                            ui.label(
+                                RichText::new(format!("进程镜像: {}", truncate(&exe, 110)))
+                                    .size(10.5 * k)
+                                    .color(Color32::from_rgb(200, 170, 178)),
+                            );
+                        }
                         ui.add_space(10.0 * k);
                         // 攻击链：真实进程 / 真实判定 / 真实 ATT&CK / 真实外联
                         let nodes: [(&str, String, bool); 4] = [
@@ -8901,7 +9364,68 @@ impl RansomGuardApp {
                                 });
                             }
                         });
-                        ui.add_space((ui.available_height() - 40.0 * k).max(8.0));
+                        ui.add_space((ui.available_height() - 110.0 * k).max(8.0));
+                        // 应急入口：不依赖是否归因到 PID，直接进入处置或执行全机清除
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = |ui: &mut egui::Ui,
+                                       label: &str,
+                                       fill: Color32,
+                                       txt: Color32|
+                             -> bool {
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(label).size(11.5 * k).strong().color(txt),
+                                    )
+                                    .fill(fill)
+                                    .rounding(Rounding::same(7.0))
+                                    .min_size(egui::vec2(0.0, 30.0 * k)),
+                                );
+                                if resp.hovered() {
+                                    ui.painter().rect_stroke(
+                                        resp.rect.expand(1.0),
+                                        Rounding::same(8.0),
+                                        Stroke::new(1.5_f32, Color32::from_white_alpha(45)),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        resp.rect,
+                                        Rounding::same(7.0),
+                                        Stroke::new(1.2_f32, Color32::from_white_alpha(130)),
+                                    );
+                                }
+                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                            };
+                            if btn(
+                                ui,
+                                "进入应急处置",
+                                Color32::from_rgba_unmultiplied(18, 22, 32, 235),
+                                TXT,
+                            ) {
+                                go_response = true;
+                            }
+                            if btn(
+                                ui,
+                                if self.ransom_clear_armed {
+                                    "再次点击 · 确认隔离并清除"
+                                } else {
+                                    "隔离并清除"
+                                },
+                                Color32::from_rgba_unmultiplied(60, 12, 22, 235),
+                                RED_SOFT,
+                            ) {
+                                do_remediate = true;
+                            }
+                            if pid.is_none() {
+                                ui.label(
+                                    RichText::new(
+                                        "未能自动归因进程，可用「隔离并清除」处理危险文件与自启动项",
+                                    )
+                                    .size(10.0 * k)
+                                    .color(MUTED),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0 * k);
                         // 真实处置按钮
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
@@ -8911,7 +9435,7 @@ impl RansomGuardApp {
                                        txt: Color32,
                                        enabled: bool|
                              -> bool {
-                                ui.add_enabled(
+                                let resp = ui.add_enabled(
                                     enabled,
                                     egui::Button::new(
                                         RichText::new(label).size(11.5 * k).strong().color(txt),
@@ -8919,7 +9443,24 @@ impl RansomGuardApp {
                                     .fill(fill)
                                     .rounding(Rounding::same(7.0))
                                     .min_size(egui::vec2(0.0, 30.0 * k)),
-                                )
+                                );
+                                if enabled && resp.hovered() {
+                                    ui.painter().rect_stroke(
+                                        resp.rect.expand(1.0),
+                                        Rounding::same(8.0),
+                                        Stroke::new(1.5_f32, Color32::from_white_alpha(45)),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        resp.rect,
+                                        Rounding::same(7.0),
+                                        Stroke::new(1.2_f32, Color32::from_white_alpha(140)),
+                                    );
+                                }
+                                resp.on_hover_cursor(if enabled {
+                                    egui::CursorIcon::PointingHand
+                                } else {
+                                    egui::CursorIcon::Default
+                                })
                                 .clicked()
                             };
                             if suspended {
@@ -8962,6 +9503,23 @@ impl RansomGuardApp {
                 );
             });
 
+        if go_response {
+            self.tab = Tab::Response;
+            self.lock_cleared_for = max_crit_id;
+        }
+        if do_remediate {
+            if !self.ransom_clear_armed {
+                self.ransom_clear_armed = true;
+            } else {
+                self.remediation_reports = remediate::execute(&self.shared, false);
+                self.remediation_plan = Some(remediate::plan(&self.shared));
+                self.remediation_confirm = false;
+                self.ransom_clear_armed = false;
+                self.tab = Tab::Response;
+                self.lock_cleared_for = max_crit_id;
+                actions.push(UiAction::Ack(alert.id));
+            }
+        }
         if do_suspend {
             if let Some(p) = pid {
                 self.apply_actions(vec![UiAction::Suspend(p)]);
@@ -9207,6 +9765,23 @@ impl RansomGuardApp {
                     .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
+                // 侧栏骷髅水印：先铺底再画导航；仅在风险 100% 时出现，避免日常界面过于阴森
+                let panel = ui.max_rect();
+                if panel.height() > 420.0
+                    && d.risk >= 100
+                    && theme::current_kind() == theme::ThemeKind::Abyss
+                {
+                    let size = (panel.width() * 0.44).clamp(60.0, 96.0);
+                    draw_skull(
+                        &ui.painter_at(panel),
+                        egui::Rect::from_center_size(
+                            // 从底边探出半个头，既像宣传图的边缘装饰，也不压住导航文字
+                            egui::pos2(panel.center().x, panel.bottom() - size * 0.34),
+                            egui::vec2(size, size * 1.12),
+                        ),
+                        with_alpha(c_accent(), 20),
+                    );
+                }
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     brand(ui);
@@ -9357,21 +9932,6 @@ impl RansomGuardApp {
                     String::new(),
                     "策略、监控目录与后缀配置",
                 );
-                // 侧栏底部骷髅水印：只在深渊红主题显示，作为氛围点缀而非干扰内容
-                let panel = ui.max_rect();
-                if panel.height() > 420.0
-                    && theme::current_kind() == theme::ThemeKind::Abyss
-                {
-                    let size = (panel.width() * 0.40).clamp(56.0, 92.0);
-                    draw_skull(
-                        &ui.painter_at(panel),
-                        egui::Rect::from_center_size(
-                            egui::pos2(panel.center().x, panel.bottom() - size * 0.78),
-                            egui::vec2(size, size * 1.16),
-                        ),
-                        18,
-                    );
-                }
             });
 
         // 顶部状态栏
@@ -9405,17 +9965,18 @@ impl RansomGuardApp {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add_space(18.0);
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
                             ui.label(
-                                RichText::new("勒索防护预警中心")
-                                    .size(17.0)
+                                RichText::new(tracked("RANSOMGUARD · ENDPOINT RANSOMWARE DEFENSE"))
+                                    .size(8.2)
                                     .strong()
-                                    .color(c_text()),
+                                    .color(with_alpha(c_accent(), 215)),
                             );
                             ui.label(
-                                RichText::new("RansomGuard  /  实时防护控制台")
-                                    .size(10.5)
-                                    .color(c_muted()),
+                                RichText::new("勒索防护预警中心")
+                                    .size(17.5)
+                                    .strong()
+                                    .color(c_text()),
                             );
                         });
                         ui.add_space(16.0);
@@ -10415,10 +10976,15 @@ fn install_style(ctx: &egui::Context) {
 /// 按当前主题重建 egui 视觉样式（切换主题时即时调用）
 fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
+    style.animation_time = 0.16;
     style.spacing.item_spacing = egui::vec2(12.0, 10.0);
     style.spacing.button_padding = egui::vec2(14.0, 8.0);
     style.spacing.interact_size = egui::vec2(40.0, 32.0);
     style.spacing.scroll = egui::style::ScrollStyle::solid();
+    style.spacing.scroll.bar_width = 8.0;
+    style.spacing.scroll.floating = true;
+    style.interaction.tooltip_delay = 0.35;
+    style.interaction.show_tooltips_only_when_still = true;
     let mut v = if theme::current_kind().is_light() {
         egui::Visuals::light()
     } else {
@@ -10433,6 +10999,18 @@ fn apply_theme(ctx: &egui::Context) {
     v.window_rounding = Rounding::same(12.0);
     v.menu_rounding = Rounding::same(10.0);
     v.window_stroke = Stroke::new(1.0_f32, c_border());
+    v.window_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 10.0),
+        blur: 28.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(120),
+    };
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 6.0),
+        blur: 20.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(110),
+    };
     v.selection.bg_fill = c_accent_dim();
     v.selection.stroke = Stroke::new(1.0_f32, c_accent());
     v.hyperlink_color = c_accent();
@@ -10444,20 +11022,28 @@ fn apply_theme(ctx: &egui::Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.rounding = Rounding::same(8.0);
+        // 5px 圆角：按钮保留圆润观感，同时让 14px 复选框不至于被画成圆形
+        w.rounding = Rounding::same(5.0);
     }
     v.widgets.noninteractive.bg_fill = c_card();
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c_border());
     v.widgets.noninteractive.rounding = Rounding::same(8.0);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.2_f32, c_text());
     v.widgets.inactive.bg_fill = c_card2();
     v.widgets.inactive.weak_bg_fill = c_card2();
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, c_border());
+    v.widgets.inactive.fg_stroke = Stroke::new(1.2_f32, mix(c_text(), c_muted(), 0.30));
+    v.widgets.inactive.expansion = 0.0;
     v.widgets.hovered.bg_fill = c_card_hover();
     v.widgets.hovered.weak_bg_fill = c_card_hover();
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, with_alpha(c_accent(), 120));
-    v.widgets.active.bg_fill = c_accent_dim();
-    v.widgets.active.weak_bg_fill = c_accent_dim();
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, with_alpha(c_accent(), 200));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, with_alpha(c_accent(), 190));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.4_f32, c_text());
+    v.widgets.hovered.expansion = 1.0;
+    v.widgets.active.bg_fill = mix(c_accent_dim(), c_accent(), 0.18);
+    v.widgets.active.weak_bg_fill = mix(c_accent_dim(), c_accent(), 0.18);
+    v.widgets.active.bg_stroke = Stroke::new(1.4_f32, with_alpha(c_accent(), 235));
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, c_text());
+    v.widgets.active.expansion = 0.5;
     style.visuals = v;
     ctx.set_style(style);
 }
@@ -11909,6 +12495,103 @@ fn risk_label(r: u8) -> &'static str {
     }
 }
 
+/// 底部统计条：大号数字 + 细说明，呼应宣传图底部的指标行
+fn overview_stats(ui: &mut egui::Ui, d: &Data) {
+    ui.add_space(12.0);
+    let (rule, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rule, Rounding::same(0.0), with_alpha(c_border(), 200));
+    ui.add_space(10.0);
+    let items = [
+        (
+            format!("{}", d.unacked),
+            "待处理告警",
+            if d.unacked > 0 { c_red() } else { c_text() },
+        ),
+        (format!("{}", d.canary_count), "蜜罐诱饵", c_text()),
+        (format!("{}", d.blacklist.len()), "C2 黑名单", c_text()),
+        (format!("{}", d.file_total), "累计文件事件", c_accent()),
+    ];
+    ui.columns(items.len(), |cols| {
+        for (i, (value, label, color)) in items.iter().enumerate() {
+            cols[i].with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(value).size(24.0).strong().color(*color));
+                ui.label(RichText::new(*label).size(10.5).color(c_muted()));
+            });
+        }
+    });
+}
+
+/// 总览页主视觉：眉标 + 大标题 + 处置链路 + 分隔线，对齐宣传图的信息层级
+fn overview_hero(ui: &mut egui::Ui, d: &Data) {
+    eyebrow(
+        ui,
+        if d.risk >= 60 {
+            "RANSOMWARE KILL CHAIN · INTERCEPTED"
+        } else {
+            "RANSOMWARE KILL CHAIN · MONITORING"
+        },
+        with_alpha(c_accent(), 215),
+    );
+    ui.add_space(7.0);
+    let (head, tail, col) = if d.risk >= 60 {
+        ("勒索行为进行中", "已就地冻结并留痕", c_red())
+    } else if d.risk >= 25 {
+        ("发现可疑行为", "请尽快核查告警", c_yellow())
+    } else {
+        ("实时防护中", "全域勒索拦截", c_accent())
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(head).size(26.0).strong().color(c_text()));
+        ui.label(RichText::new(tail).size(26.0).strong().color(col));
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+        for (i, step) in [
+            "蜜罐诱捕",
+            "行为判定",
+            "SIGSTOP 挂起",
+            "封禁 C2",
+            "取证留痕",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if i > 0 {
+                ui.label(
+                    RichText::new("→")
+                        .size(10.5)
+                        .color(with_alpha(c_muted(), 170)),
+                );
+            }
+            ui.label(RichText::new(*step).size(11.5).color(c_muted()));
+        }
+        ui.label(
+            RichText::new(format!("· 全程 1 秒内 · 未处理 {} 条", d.unacked))
+                .size(11.5)
+                .color(if d.unacked > 0 { c_red() } else { c_muted() }),
+        );
+    });
+    ui.add_space(9.0);
+    let (rule, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rule, Rounding::same(0.0), with_alpha(c_border(), 235));
+    // 左端一段强调色短线，呼应宣传图里的红色引导线
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(rule.left(), rule.center().y - 0.5),
+            egui::vec2(18.0, 1.0),
+        ),
+        Rounding::same(0.0),
+        c_accent(),
+    );
+}
+
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     let _ = card_frame(ui, title, add);
 }
@@ -13327,23 +14010,54 @@ fn chip_click(ui: &mut egui::Ui, text: &str, color: Color32) -> bool {
     click.clicked()
 }
 
-/// 可点击区域的 hover 反馈：高亮描边 + 手型光标
+/// 可点击区域的 hover 反馈：淡强调底色 + 加亮描边 + 手型光标
 fn hover_hint(ui: &egui::Ui, resp: &egui::Response, rounding: f32) {
     if resp.hovered() {
+        ui.painter().rect_filled(
+            resp.rect,
+            Rounding::same(rounding),
+            with_alpha(c_accent(), 12),
+        );
         ui.painter().rect_stroke(
             resp.rect,
             Rounding::same(rounding),
-            Stroke::new(1.0_f32, with_alpha(c_accent(), 200)),
+            Stroke::new(1.2_f32, with_alpha(c_accent(), 200)),
         );
         ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
     }
 }
 
-/// 大屏背景：深色底 + 细网格 + 柔光晕
+/// 拉丁字符之间加入空格模拟字距，对齐宣传图里的大写细字标题
+fn tracked(text: &str) -> String {
+    if !text.chars().all(|c| c.is_ascii() || c == '·') {
+        return text.to_string();
+    }
+    text.chars()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 小号大写字距「眉标」：每块内容上方的那行细字 + 左侧强调短线
+fn eyebrow(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(7.0, 0.0);
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(10.0, 2.0), egui::Sense::hover());
+        ui.painter().rect_filled(bar, Rounding::same(1.0), color);
+        ui.label(
+            RichText::new(tracked(text))
+                .size(8.8)
+                .strong()
+                .color(color),
+        );
+    });
+}
+
+/// 大屏背景：深色底 + 细网格 + 柔光晕（网格与光晕跟随主题，避免红色主题里泛蓝）
 fn draw_big_bg(p: &egui::Painter, rect: egui::Rect, t: f32) {
     p.rect_filled(rect, Rounding::same(0.0), c_bg());
     let step = 34.0_f32;
-    let grid_col = Color32::from_rgba_unmultiplied(38, 53, 82, 34);
+    let grid_col = with_alpha(c_border(), 26);
     let mut x = rect.left();
     while x < rect.right() {
         p.line_segment(
@@ -13367,7 +14081,7 @@ fn draw_big_bg(p: &egui::Painter, rect: egui::Rect, t: f32) {
             rect.top() + rect.height() * 0.18,
         ),
         rect.width() * 0.34,
-        Color32::from_rgba_unmultiplied(56, 189, 248, (16.0 + pulse * 8.0) as u8),
+        with_alpha(c_accent(), (16.0 + pulse * 8.0) as u8),
     );
     p.circle_filled(
         egui::pos2(
@@ -13375,7 +14089,7 @@ fn draw_big_bg(p: &egui::Painter, rect: egui::Rect, t: f32) {
             rect.bottom() - rect.height() * 0.12,
         ),
         rect.width() * 0.28,
-        Color32::from_rgba_unmultiplied(248, 113, 113, 12),
+        with_alpha(c_red(), 12),
     );
 }
 
@@ -13473,20 +14187,42 @@ fn draw_big_node(
 fn brand(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
     let p = ui.painter();
+    // 底部柔光：呼应宣传图里 logo 的发光观感
+    p.circle_filled(rect.center(), 24.0, with_alpha(c_accent(), 24));
     p.rect_filled(rect, Rounding::same(10.0), c_accent());
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "RG",
-        FontId::proportional(14.0),
-        Color32::from_rgb(7, 15, 29),
-    );
+    // 盾牌徽标：深色盾面 + 强调色对勾，替代纯文字缩写
+    let c = rect.center();
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            c + egui::vec2(-7.5, -8.0),
+            c + egui::vec2(0.0, -10.0),
+            c + egui::vec2(7.5, -8.0),
+            c + egui::vec2(7.5, 1.5),
+            c + egui::vec2(0.0, 10.0),
+            c + egui::vec2(-7.5, 1.5),
+        ],
+        c_bg(),
+        Stroke::NONE,
+    ));
+    p.add(egui::Shape::line(
+        vec![
+            c + egui::vec2(-3.6, 0.0),
+            c + egui::vec2(-0.6, 3.0),
+            c + egui::vec2(4.0, -3.6),
+        ],
+        Stroke::new(1.8_f32, c_accent()),
+    ));
     ui.add_space(8.0);
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.add_space(1.0);
-        ui.label(RichText::new("RansomGuard").size(14.5).strong().color(c_text()));
-        ui.label(RichText::new("EDR CONSOLE").size(9.0).strong().color(c_muted()));
+        ui.label(RichText::new("RansomGuard").size(15.0).strong().color(c_text()));
+        ui.label(
+            RichText::new(tracked("EDR CONSOLE"))
+                .size(8.2)
+                .strong()
+                .color(with_alpha(c_muted(), 225)),
+        );
     });
 }
 
@@ -13828,10 +14564,27 @@ fn nav_item(
         p.rect_stroke(
             rect,
             Rounding::same(10.0),
-            Stroke::new(1.0_f32, with_alpha(c_accent(), 70)),
+            Stroke::new(1.0_f32, with_alpha(c_accent(), 90)),
+        );
+        // 左侧高亮指示条，强化当前页定位
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.min.x + 2.0, rect.center().y - 10.0),
+                egui::pos2(rect.min.x + 5.0, rect.center().y + 10.0),
+            ),
+            Rounding::same(2.0),
+            c_accent(),
         );
     } else if hovered {
         p.rect_filled(rect, Rounding::same(10.0), c_card_hover());
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.min.x + 2.0, rect.center().y - 7.0),
+                egui::pos2(rect.min.x + 4.0, rect.center().y + 7.0),
+            ),
+            Rounding::same(1.5),
+            with_alpha(c_accent(), 110),
+        );
     }
     let fg = if selected {
         c_accent()
@@ -13880,6 +14633,85 @@ fn nav_item(
         *cur = tab;
     }
     ui.add_space(2.0);
+}
+
+/// 主题化复选框：勾选态用强调色实心块 + 深色对勾，未勾选态保留描边，
+/// 避免 egui 默认复选框在深色主题里「勾没勾」都发灰、辨识度低
+fn checkbox(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let icon = 16.0_f32;
+    let gap = 8.0_f32;
+    let wrap_w = (ui.available_width() - icon - gap).max(60.0);
+    let galley = text
+        .into()
+        .into_galley(ui, None, wrap_w, egui::TextStyle::Button);
+    let label = galley.text().to_owned();
+    let size = galley.size();
+    let (rect, mut resp) = ui.allocate_exact_size(
+        egui::vec2(icon + gap + size.x, size.y.max(icon).max(22.0)),
+        egui::Sense::click(),
+    );
+    if resp.clicked() {
+        *value = !*value;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, *value, &label));
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let box_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.center().y - icon / 2.0),
+            egui::vec2(icon, icon),
+        );
+        let p = ui.painter();
+        if *value {
+            p.rect_filled(box_rect, Rounding::same(4.0), c_accent());
+            // 手绘对勾：不依赖字体里的 ✓ 字形，缩放后依然清晰
+            let tick = |x: f32, y: f32| {
+                egui::pos2(
+                    box_rect.left() + box_rect.width() * x,
+                    box_rect.top() + box_rect.height() * y,
+                )
+            };
+            p.add(egui::Shape::line(
+                vec![tick(0.26, 0.54), tick(0.44, 0.72), tick(0.76, 0.30)],
+                Stroke::new(2.0_f32, c_bg()),
+            ));
+        } else {
+            p.rect_filled(
+                box_rect,
+                Rounding::same(4.0),
+                if hovered { c_card_hover() } else { c_card2() },
+            );
+            p.rect_stroke(
+                box_rect,
+                Rounding::same(4.0),
+                Stroke::new(
+                    1.2_f32,
+                    if hovered {
+                        with_alpha(c_accent(), 190)
+                    } else {
+                        with_alpha(c_border(), 210)
+                    },
+                ),
+            );
+        }
+        p.galley(
+            egui::pos2(box_rect.right() + gap, rect.center().y - size.y / 2.0),
+            galley,
+            if *value {
+                c_text()
+            } else {
+                mix(c_text(), c_muted(), 0.28)
+            },
+        );
+        if hovered {
+            ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+        }
+    }
+    resp
 }
 
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
@@ -14020,6 +14852,13 @@ fn draw_sparkline(ui: &mut egui::Ui, hist: &[u8]) {
     let p = ui.painter_at(rect);
     p.rect_filled(rect, Rounding::same(8.0), c_bg());
     if hist.is_empty() {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "近 10 秒暂无文件写入事件",
+            FontId::proportional(11.5),
+            c_muted(),
+        );
         return;
     }
     let n = hist.len();
@@ -14058,6 +14897,34 @@ fn is_ransom_alert(a: &Alert) -> bool {
         .any(|k| a.title.contains(k) || a.detail.contains(k))
 }
 
+/// 从告警详情中提取 `PID 123` / `PID: 123` 形式的进程号
+fn parse_pid_from_text(text: &str) -> Option<u32> {
+    let mut words = text.split_whitespace();
+    while let Some(word) = words.next() {
+        if word.eq_ignore_ascii_case("pid") || word.eq_ignore_ascii_case("pid:") {
+            let next = words.next()?;
+            let digits: String = next.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(pid) = digits.parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+        if let Some(rest) = word
+            .strip_prefix("PID:")
+            .or_else(|| word.strip_prefix("PID："))
+        {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(pid) = digits.parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 全场景恐怖氛围层：风险驱动的血红光晕 + 骷髅水印 + 扫描线 + 警戒条纹
 ///
 /// 只画在页面背景上（内容卡片绘制在其上），不改变任何交互与可读性；
@@ -14085,6 +14952,39 @@ fn horror_ambience(ui: &egui::Ui, rect: egui::Rect, risk: u8) {
             );
         }
         step += 2.0;
+    }
+    // 宣传图式柔光：顶部强调色渐隐带 + 底部深红渐隐带（逐行渐变，避免硬边圆形色块）
+    let glow_h = (rect.height() * 0.24).max(80.0);
+    let glow = ((t * 0.5).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+    let mut y = 0.0;
+    while y < glow_h {
+        let f = 1.0 - y / glow_h;
+        let a = (f * f * (14.0 + glow * 6.0)) as u8;
+        if a > 0 {
+            p.line_segment(
+                [
+                    egui::pos2(rect.left(), rect.top() + y),
+                    egui::pos2(rect.right(), rect.top() + y),
+                ],
+                Stroke::new(1.0, with_alpha(c_accent(), a)),
+            );
+        }
+        y += 2.0;
+    }
+    let mut y = 0.0;
+    while y < glow_h {
+        let f = 1.0 - y / glow_h;
+        let a = (f * f * 9.0) as u8;
+        if a > 0 {
+            p.line_segment(
+                [
+                    egui::pos2(rect.left(), rect.bottom() - y),
+                    egui::pos2(rect.right(), rect.bottom() - y),
+                ],
+                Stroke::new(1.0, with_alpha(c_red(), a)),
+            );
+        }
+        y += 2.0;
     }
     // 高危：底部警戒条纹 + 边框脉冲
     if risk >= 60 {
@@ -14119,63 +15019,67 @@ fn draw_hazard_stripes(p: &egui::Painter, rect: egui::Rect, t: f32) {
     }
 }
 
-/// 绘制低透明度骷髅水印
-fn draw_skull(p: &egui::Painter, r: egui::Rect, alpha: u8) {    let ink = Color32::from_rgba_unmultiplied(143, 164, 196, alpha);
-    let dark = Color32::from_rgba_unmultiplied(6, 4, 7, alpha.saturating_add(120));
-    p.circle_filled(
-        egui::pos2(r.center().x, r.top() + r.height() * 0.40),
-        r.width() * 0.44,
+/// 绘制风格化骷髅水印：宽颅骨 + 收腮 + 窄下颌，眼窝与鼻腔接近纯黑，避免糊成一坨红色
+fn draw_skull(p: &egui::Painter, r: egui::Rect, ink: Color32) {
+    let w = r.width();
+    let h = r.height();
+    let cx = r.center().x;
+    let a = ink.a() as f32;
+    // 眼窝 / 鼻腔 / 牙缝要明显暗于颅骨，才能看出「空洞」
+    let hole = Color32::from_black_alpha((a * 9.0).clamp(120.0, 225.0) as u8);
+    let rim = with_alpha(ink, (a * 1.4).clamp(0.0, 255.0) as u8);
+
+    // 颅骨：一个宽椭圆；下颌用窄圆角块接在下方，保持干净的剪影
+    p.add(egui::Shape::ellipse_filled(
+        egui::pos2(cx, r.top() + h * 0.38),
+        egui::vec2(w * 0.40, h * 0.34),
         ink,
-    );
+    ));
     p.rect_filled(
         egui::Rect::from_center_size(
-            egui::pos2(r.center().x, r.top() + r.height() * 0.80),
-            egui::vec2(r.width() * 0.58, r.height() * 0.40),
+            egui::pos2(cx, r.top() + h * 0.75),
+            egui::vec2(w * 0.34, h * 0.30),
         ),
-        Rounding::same(r.width() * 0.06),
+        Rounding::same(h * 0.10),
         ink,
     );
-    p.circle_filled(
-        egui::pos2(
-            r.center().x - r.width() * 0.18,
-            r.top() + r.height() * 0.36,
-        ),
-        r.width() * 0.11,
-        dark,
-    );
-    p.circle_filled(
-        egui::pos2(
-            r.center().x + r.width() * 0.18,
-            r.top() + r.height() * 0.36,
-        ),
-        r.width() * 0.11,
-        dark,
-    );
+
+    // 眼窝：略扁的椭圆
+    for dir in [-1.0_f32, 1.0] {
+        p.add(egui::Shape::ellipse_filled(
+            egui::pos2(cx + dir * w * 0.17, r.top() + h * 0.37),
+            egui::vec2(w * 0.115, h * 0.11),
+            hole,
+        ));
+    }
+    // 鼻腔：倒三角
     p.add(egui::Shape::convex_polygon(
         vec![
-            egui::pos2(r.center().x, r.top() + r.height() * 0.46),
-            egui::pos2(
-                r.center().x - r.width() * 0.05,
-                r.top() + r.height() * 0.56,
-            ),
-            egui::pos2(
-                r.center().x + r.width() * 0.05,
-                r.top() + r.height() * 0.56,
-            ),
+            egui::pos2(cx, r.top() + h * 0.50),
+            egui::pos2(cx - w * 0.045, r.top() + h * 0.63),
+            egui::pos2(cx + w * 0.045, r.top() + h * 0.63),
         ],
-        dark,
+        hole,
         Stroke::NONE,
     ));
-    for i in -2..=2 {
-        let x = r.center().x + i as f32 * r.width() * 0.09;
+    // 下排牙齿：两道短缝，点到为止，避免小尺寸下糊成条纹
+    let stroke = Stroke::new((w * 0.022).max(1.0), hole);
+    for dx in [-0.055_f32, 0.055] {
+        let x = cx + w * dx;
         p.line_segment(
             [
-                egui::pos2(x, r.top() + r.height() * 0.66),
-                egui::pos2(x, r.top() + r.height() * 0.80),
+                egui::pos2(x, r.top() + h * 0.84),
+                egui::pos2(x, r.top() + h * 0.90),
             ],
-            Stroke::new(r.width() * 0.025, dark),
+            stroke,
         );
     }
+    // 外轮廓微光：深色底上仍能看出颅骨弧度
+    p.add(egui::Shape::ellipse_stroke(
+        egui::pos2(cx, r.top() + h * 0.38),
+        egui::vec2(w * 0.40, h * 0.34),
+        Stroke::new(1.0_f32, rim),
+    ));
 }
 
 fn alert_row(
@@ -14392,6 +15296,15 @@ fn alert_row(
         FontId::proportional(10.0),
         txt_col,
     );
+    // 悬停整卡：淡强调底色 + 加亮描边，让「可操作区域」在列表里一眼可辨
+    if frame.response.hovered() {
+        ui.painter().rect_filled(rect, Rounding::same(10.0), with_alpha(c_accent(), 10));
+        ui.painter().rect_stroke(
+            rect,
+            Rounding::same(10.0),
+            Stroke::new(1.2_f32, with_alpha(c_accent(), 150)),
+        );
+    }
     ui.add_space(5.0);
 }
 
@@ -14524,6 +15437,11 @@ mod layout_tests {
             exts_text: settings.watch_exts.join(", "),
             confirm: None,
             toast: None,
+            remediation_plan: None,
+            remediation_reports: Vec::new(),
+            quarantine_items: Vec::new(),
+            quarantine_loaded: false,
+            remediation_confirm: false,
             lock_cleared_for: 0,
             big_screen: false,
             big_pet_egg_until: None,
@@ -14566,6 +15484,7 @@ mod layout_tests {
             last_update_info: None,
             ransom_shown_for: 0,
             ransom_since: Instant::now(),
+            ransom_clear_armed: false,
             doc_shots: None,
         }
     }

@@ -345,10 +345,14 @@ pub fn handle_line(shared: &Arc<Mutex<Shared>>, line: &str) -> Result<(), String
         }
         NativeEvent::Error { code, message } => {
             let status = format!("启动失败（错误码 {code}）：{message}");
+            // 只有 helper 存在且具备 entitlement 时才是真正的运行故障；缺失 helper / 未签名只做状态提示
+            let ready = helper_path()
+                .map(|p| entitlement_state(&p).contains("已具备"))
+                .unwrap_or(false);
             let mut s = shared.lock().unwrap();
             s.esf_native_status = status.clone();
             s.log(format!("ESF 原生客户端{status}"));
-            if s.settings.esf_native_enabled {
+            if s.settings.esf_native_enabled && ready {
                 s.raise_tagged(
                     Severity::Medium,
                     "保险箱",
@@ -356,7 +360,10 @@ pub fn handle_line(shared: &Arc<Mutex<Shared>>, line: &str) -> Result<(), String
                     &format!("{status}；文件操作仍由轮询监控兜底"),
                     None,
                     None,
-                    format!("esf-native:error:{code}:{}", ten_min_bucket()),
+                    format!(
+                        "esf-native:error:{code}:{}",
+                        chrono::Local::now().format("%Y%m%d%H")
+                    ),
                     vec!["T1562.001".into()],
                 );
             }
@@ -704,7 +711,8 @@ mod tests {
         .unwrap();
         let s = shared.lock().unwrap();
         assert!(s.esf_native_status.contains("缺少 entitlement"));
-        assert!(s
+        // helper 缺失 / 未签名只做状态提示，不再产生告警，避免默认配置下误提示
+        assert!(!s
             .alerts
             .iter()
             .any(|a| a.title.contains("ESF 内核拦截未生效")));
