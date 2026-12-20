@@ -58,6 +58,19 @@ macOS EDR 架构方案与能力迁移的外部参考来源，按用途分类；�
 | AVML | [GitHub](https://github.com/microsoft/avml) | Linux 物理内存采集（便携、无依赖） |
 | Kaspersky 勒索解密器 | [No Ransom](https://www.nomoreransom.org) · [Kaspersky 工具](https://www.kaspersky.com/downloads/ransomware-decryption-tools) | 先定位算法与 IV 布局，再用明文头验证解密是否成功 |
 | Cisco Talos 勒索分析 | [Talos 博客](https://blog.talosintelligence.com/) | 家族级加密流程拆解与解密器验证方法 |
+| Volatility 3 hiberfil 转换层 | [插件大赛说明](https://volatilityfoundation.org/the-2023-volatility-plugin-contest-results-are-in/) · [hiberfil 分析](https://www.forensicxlab.com/blog/hibernation) | 现代 Windows 休眠文件解压为 raw 内存镜像，关机后仍可取证 |
+| Windows 页面文件策略 | [LocalPoliciesSecurityOptions](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-LocalPoliciesSecurityOptions) | 默认不启用「关机清除页面文件」，pagefile 常保留旧会话数据 |
+| Lest We Remember | [USENIX Security 2008](https://www.usenix.org/legacy/event/sec08/tech/full_papers/halderman/halderman.pdf) | keyfind / aeskeyfind 的密钥检索与 BitLocker TPM 模式分析 |
+| Attacking Key Management in Ransomware | [IEEE IT Professional](https://doi.org/10.1109/MITP.2020.2977285) | 加密期间扫描内存可取对称密钥，实测解密 NotPetya / WannaCry / LockCrypt |
+| Hive 解密论文 | [arXiv 2202.08477](https://arxiv.org/pdf/2202.08477v1.pdf) | keystream 重复 + 仅加密前 1 MiB，已知明文即可还原 master key |
+| CERT Polska Breaking Phobos | [分析文章](https://cert.pl/en/posts/2023/02/breaking-phobos/) | 弱随机导致密钥熵约 51 bit，GPU 暴力仍属 PoC |
+| CrowdStrike NotPetya 分析 | [技术分析](https://www.crowdstrike.com/blog/petrwrap-ransomware-technical-analysis-triple-threat-file-encryption-mft-encryption-credential-theft/) | 写完勒索信即销毁密钥句柄，关机后本地无解 |
+| NIST SP 800-88 Rev.1 | [标准](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-88r1.pdf) | 无密钥即无恢复路径（Cryptographic Erase） |
+| SSD TRIM 取证研究 | [arXiv 2307.10192](https://arxiv.org/pdf/2307.10192.pdf) | TRIM/GC 导致已删除数据分钟级不可恢复 |
+| SWGDE macOS 取证说明 | [技术说明](https://www.swgde.org/documents/published-complete-listing/13-f-002-swgde-mac-os-x-tech-notes/) | `/var/vm` 含 swapfile 与 sleepimage，FileVault 2 全卷加密 |
+| Apple Platform Security | [指南](https://help.apple.com/pdf/security/en_US/apple-platform-security-guide.pdf) | FileVault 卷密钥与 Secure Enclave 熵绑定，离线破解不可行 |
+| No More Ransom / Crypto Sheriff | [Europol 说明](https://www.europol.europa.eu/cms/sites/default/files/documents/nmr_-_public_version.pdf) | 2 个样本 + 勒索信的家族识别与解密器匹配流程 |
+| Intel AES-NI | [技术文章](https://www.intel.ph/content/www/us/en/developer/articles/technical/advanced-encryption-standard-instructions-aes-ni.html) | CBC 解密 / CTR 约 1.3 cycles/byte，批量解密的主要加速来源 |
 
 ## 3 规则与威胁情报
 
@@ -109,6 +122,7 @@ macOS EDR 架构方案与能力迁移的外部参考来源，按用途分类；�
 | aeskeyfind / CryKeX / rsakeyfind 密钥反推 | `core/keyscan.rs`、`model/keys.rs` | AES-128/192/256 密钥扩展逐字节反推、ChaCha/Salsa sigma 常量、ASN.1 DER 与 PEM 私钥结构、SM4 FK 常量；结果写 `keys.json` 并在响应记录页打码展示 |
 | 解密器验证方法（Talos / Kaspersky） | `core/cryptorecover.rs`、`model/recover.rs` | 用提取到的密钥真实解密候选密文，先按魔数再校验结构字段（ZIP 方法 / 文件名、PDF 版本行 + 对象 + 字典、PNG IHDR、SQLite 页大小、OLE2 扇区位移）拒绝假链；AES 各模式 + ChaCha20 + RC4 + 重复密钥 XOR，支持「头 16 字节存 IV」布局与迭代加深的多层链式恢复（默认 3 层、深度 7 层） |
 | PhotoRec 魔数表 | `core/cryptorecover.rs` | 明文格式识别表（含 TAR 257 偏移、MP4 4 偏移），命中才输出恢复结果，避免把随机字节当明文 |
+| 关机后磁盘内存载体取证（Volatility / SWGDE / NIST） | `docs/architecture/offline-recovery.md`、`core/keyscan.rs` | 评估 `hiberfil.sys`、`pagefile.sys`、`MEMORY.DMP`、WER 转储、`/var/vm/sleepimage` 与 swapfile 的密钥残留；明确 FileVault / BitLocker、TRIM、AEAD 等不可恢复边界，并给出已知明文与 keystream 复用、VSS/Time Machine 快照优先的落地方案 |
 
 ## 7 工具链与依赖
 

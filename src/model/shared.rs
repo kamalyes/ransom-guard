@@ -134,6 +134,24 @@ pub struct Shared {
     pub recoveries: Vec<crate::model::RecoveryResult>,
     /// 最近一次试解结果提示
     pub recovery_message: String,
+    /// 已知明文 / keystream 复用分析提示
+    pub ks_message: String,
+    /// keystream 复用命中的文件
+    pub ks_hits: Vec<crate::model::ReuseHit>,
+    /// ECB 重复块线索
+    pub ks_ecb_hits: Vec<crate::model::EcbHit>,
+    /// 首块（IV）复用线索
+    pub ks_iv_hits: Vec<crate::model::IvHit>,
+    /// 勒索家族识别提示
+    pub family_message: String,
+    /// 候选勒索家族（按得分降序）
+    pub family_candidates: Vec<crate::model::FamilyCandidate>,
+    /// 备份与快照检查提示
+    pub backup_message: String,
+    /// 可用本地快照
+    pub backup_items: Vec<crate::model::SnapshotItem>,
+    /// 云同步目录提示
+    pub backup_clouds: Vec<crate::model::CloudHint>,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -233,6 +251,15 @@ impl Shared {
             key_message: String::new(),
             recoveries: Vec::new(),
             recovery_message: String::new(),
+            ks_message: String::new(),
+            ks_hits: Vec::new(),
+            ks_ecb_hits: Vec::new(),
+            ks_iv_hits: Vec::new(),
+            family_message: String::new(),
+            family_candidates: Vec::new(),
+            backup_message: String::new(),
+            backup_items: Vec::new(),
+            backup_clouds: Vec::new(),
             seen: HashSet::new(),
             next_id,
         };
@@ -414,5 +441,26 @@ impl Shared {
         if self.recoveries.len() > 32 {
             self.recoveries.truncate(32);
         }
+    }
+
+    /// 写入已知明文分析结果（覆盖式：界面只展示最近一次）
+    pub fn set_keystream_analysis(&mut self, analysis: &crate::model::KnownPlainAnalysis) {
+        self.ks_message = analysis.message.clone();
+        self.ks_hits = analysis.hits.clone();
+        self.ks_ecb_hits = analysis.ecb_hits.clone();
+        self.ks_iv_hits = analysis.iv_hits.clone();
+    }
+
+    /// 写入家族识别结果（覆盖式：界面只展示最近一次）
+    pub fn set_family_report(&mut self, report: &crate::model::FamilyReport) {
+        self.family_message = report.message.clone();
+        self.family_candidates = report.candidates.clone();
+    }
+
+    /// 写入备份与快照检查结果（覆盖式）
+    pub fn set_backup_report(&mut self, report: &crate::model::BackupReport) {
+        self.backup_message = report.message.clone();
+        self.backup_items = report.items.clone();
+        self.backup_clouds = report.clouds.clone();
     }
 }

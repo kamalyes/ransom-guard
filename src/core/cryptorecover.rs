@@ -621,8 +621,7 @@ fn format_verdict(head: &[u8]) -> Option<(String, u8, String)> {
 }
 
 /// 判定解密结果是否真的是明文：魔数 / 合法 UTF-8 / 高可打印率
-fn inspect(data: &[u8], in_entropy: f64) -> Option<Verdict> {
-    if data.len() < 24 {
+fn inspect(data: &[u8], in_entropy: f64) -> Option<Verdict> {    if data.len() < 24 {
         return None;
     }
     let head = &data[..data.len().min(SAMPLE)];
@@ -665,6 +664,12 @@ fn inspect(data: &[u8], in_entropy: f64) -> Option<Verdict> {
         });
     }
     None
+}
+
+/// 供已知明文 / keystream 复用检测复用的明文判定入口
+pub(crate) fn decode_verdict(head: &[u8]) -> Option<(String, u8, String)> {
+    let entropy = shannon_entropy(head);
+    inspect(head, entropy).map(|v| (v.format, v.confidence, v.basis))
 }
 
 /// 候选参数集合：层数越深，组合越收敛（否则分支数指数爆炸）
@@ -1040,6 +1045,191 @@ pub fn decrypt_default(result: &RecoveryResult) -> Result<String, String> {
     let dest = dir.join(format!("{}.recovered", result.file));
     decrypt_file(&result.path, &result.layers, &dest)?;
     Ok(dest.display().to_string())
+}
+
+/// 批量解密的线程数上限
+const MAX_BATCH_THREADS: usize = 8;
+
+/// 批量解密统计（写入 `batch.json` 并回显到界面）
+#[derive(Clone, Debug, Default)]
+pub struct BatchStats {
+    pub total: usize,
+    pub ok: usize,
+    pub failed: usize,
+    /// 成功写出的明文字节数
+    pub bytes: u64,
+    pub threads: usize,
+    /// 复用的解密层链，如 `AES-256-CBC → AES-128-CTR`
+    pub chain: String,
+    pub dir: PathBuf,
+    pub errors: Vec<String>,
+}
+
+impl BatchStats {
+    pub fn summary(&self) -> String {
+        let mut msg = format!(
+            "批量解密完成：成功 {} / 失败 {}，共 {} 字节，{} 线程 → {}",
+            self.ok,
+            self.failed,
+            self.bytes,
+            self.threads,
+            self.dir.display()
+        );
+        if let Some(first) = self.errors.first() {
+            msg.push_str(&format!("；首个失败：{first}"));
+        }
+        msg
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "batch_decryption",
+            "created_at": chrono::Local::now().to_rfc3339(),
+            "platform": crate::platform::platform_name(),
+            "chain": self.chain,
+            "threads": self.threads,
+            "total": self.total,
+            "ok": self.ok,
+            "failed": self.failed,
+            "bytes": self.bytes,
+            "errors": self.errors,
+            "notice": "复用已验证解密链，跳过再次搜索；明文仅保留在本地取证目录",
+        })
+    }
+}
+
+/// 批量解密：同批次文件复用一条已验证解密链，按文件并行
+///
+/// 线程数 = CPU 并行度，上限 [`MAX_BATCH_THREADS`]；单文件失败不中断整批，
+/// 输出名带序号前缀以保证同目录重名文件不互相覆盖
+pub fn decrypt_batch(
+    paths: &[PathBuf],
+    layers: &[RecoveryLayer],
+    out_dir: &Path,
+) -> Result<BatchStats, String> {
+    if paths.is_empty() {
+        return Err("没有待解密的候选文件".to_string());
+    }
+    if layers.is_empty() {
+        return Err("缺少已验证的解密层链".to_string());
+    }
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("创建输出目录 {} 失败: {e}", out_dir.display()))?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(MAX_BATCH_THREADS)
+        .min(paths.len())
+        .max(1);
+
+    // 按文件 round-robin 分片：大文件与小文件混合时比连续切分更均衡
+    let mut shards: Vec<Vec<(usize, PathBuf)>> = (0..threads).map(|_| Vec::new()).collect();
+    for (i, p) in paths.iter().enumerate() {
+        shards[i % threads].push((i, p.clone()));
+    }
+
+    let mut handles = Vec::with_capacity(threads);
+    for shard in shards {
+        let layers = layers.to_vec();
+        let out_dir = out_dir.to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            let mut bytes = 0u64;
+            let mut errors: Vec<String> = Vec::new();
+            for (idx, path) in shard {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("cipher.bin");
+                let dest = out_dir.join(format!("{idx:04}_{name}.recovered"));
+                match decrypt_file(&path, &layers, &dest) {
+                    Ok(n) => {
+                        ok += 1;
+                        bytes += n;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        errors.push(format!("{name}: {e}"));
+                    }
+                }
+            }
+            (ok, failed, bytes, errors)
+        }));
+    }
+
+    let mut stats = BatchStats {
+        total: paths.len(),
+        threads,
+        chain: layers
+            .iter()
+            .map(|l| l.label())
+            .collect::<Vec<_>>()
+            .join(" → "),
+        dir: out_dir.to_path_buf(),
+        ..Default::default()
+    };
+    for h in handles {
+        let (ok, failed, bytes, mut errors) = h.join().map_err(|_| "解密线程异常退出".to_string())?;
+        stats.ok += ok;
+        stats.failed += failed;
+        stats.bytes += bytes;
+        stats.errors.append(&mut errors);
+    }
+    stats.errors.sort();
+    let path = out_dir.join("batch.json");
+    let text = serde_json::to_string_pretty(&stats.to_json())
+        .map_err(|e| format!("序列化批量结果失败: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    Ok(stats)
+}
+
+/// 用最近一次验证成功的解密链批量解密候选密文（界面按钮入口）
+pub fn decrypt_batch_from_state(shared: &Arc<Mutex<Shared>>) -> Result<BatchStats, String> {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return Err("上一次批量解密仍在进行".to_string());
+    }
+    let result = batch_from_state_inner(shared);
+    BUSY.store(false, Ordering::SeqCst);
+    result
+}
+
+fn batch_from_state_inner(shared: &Arc<Mutex<Shared>>) -> Result<BatchStats, String> {
+    let layers = {
+        let s = shared.lock().map_err(|_| "共享状态锁定失败".to_string())?;
+        s.recoveries
+            .first()
+            .map(|r| r.layers.clone())
+            .ok_or_else(|| "尚无可复用的已验证解密链，请先完成一次试解".to_string())?
+    };
+    let files = collect_candidates(shared);
+    if files.is_empty() {
+        return Err("未发现待解密的候选密文（检查监控目录与后缀配置）".to_string());
+    }
+    let dir = crate::config::config_dir()
+        .join("forensics")
+        .join("batch");
+    if let Ok(mut s) = shared.lock() {
+        let msg = format!(
+            "批量解密开始：{} 个文件，复用已验证链 {}",
+            files.len(),
+            layers
+                .iter()
+                .map(|l| l.label())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        );
+        s.recovery_message = msg.clone();
+        s.log(format!("{msg}，输出 {}", dir.display()));
+    }
+    let stats = decrypt_batch(&files, &layers, &dir)?;
+    let msg = stats.summary();
+    if let Ok(mut s) = shared.lock() {
+        s.recovery_message = msg.clone();
+        s.log(msg);
+    }
+    Ok(stats)
 }
 
 fn push_ext(list: &mut Vec<String>, raw: &str) {
@@ -1708,5 +1898,56 @@ mod tests {
         let exts = vec![".locked".to_string(), ".encrypted".to_string()];
         assert!(has_suspect_ext(Path::new("C:/a/Report.XLSX.LOCKED"), &exts));
         assert!(!has_suspect_ext(Path::new("C:/a/Report.xlsx"), &exts));
+    }
+
+    #[test]
+    fn batch_decrypt_reuses_chain_for_all_files() {
+        let dir = tmpdir("batch");
+        let out = dir.join("out");
+        let key = xorshift(141, 32);
+        let op = aes_op(&key, "CTR", false, 0);
+        let layer = RecoveryLayer {
+            op: op.clone(),
+            confidence: 99,
+            basis: "批量测试".into(),
+        };
+        let mut paths = Vec::new();
+        let mut plains = Vec::new();
+        for i in 0..6u64 {
+            let plain = zip_like(2048 + i as usize * 16, 150 + i);
+            let cipher = encrypt(&op, &plain);
+            let p = dir.join(format!("doc{i}.xlsx.locked"));
+            std::fs::write(&p, &cipher).unwrap();
+            paths.push(p);
+            plains.push(plain);
+        }
+        // 混入一个不存在的文件：单个失败不能中断整批
+        paths.push(dir.join("missing.locked"));
+        let stats = decrypt_batch(&paths, &[layer], &out).unwrap();
+        assert_eq!(stats.total, 7);
+        assert_eq!(stats.ok, 6);
+        assert_eq!(stats.failed, 1);
+        assert!(stats.threads >= 1);
+        assert!(stats.bytes > 0);
+        assert_eq!(stats.chain, "AES-256-CTR");
+        assert!(!stats.errors.is_empty());
+        let report = std::fs::read_to_string(out.join("batch.json")).unwrap();
+        assert!(report.contains("batch_decryption"));
+        for (i, plain) in plains.iter().enumerate() {
+            let dest = out.join(format!("{i:04}_doc{i}.xlsx.locked.recovered"));
+            let got = std::fs::read(&dest).unwrap();
+            assert_eq!(&got[..], &plain[..], "第 {i} 个文件明文应完全一致");
+        }
+    }
+
+    #[test]
+    fn batch_rejects_empty_inputs() {
+        let dir = tmpdir("batch-empty");
+        let layer = RecoveryLayer {
+            op: aes_op(&[0u8; 16], "ECB", false, 0),
+            ..Default::default()
+        };
+        assert!(decrypt_batch(&[], &[layer.clone()], &dir).is_err());
+        assert!(decrypt_batch(&[dir.join("a.locked")], &[], &dir).is_err());
     }
 }

@@ -177,6 +177,11 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **自动取证** | 严重告警与「勒索 / 注入 / 凭据」类可疑高危行为在自动处置**之前**落盘快照：Windows `MiniDumpWriteDump` 完整进程内存，macOS `sample` 调用栈，生成带 SHA-256 的 `case.json` 案件清单 |
 | **内存密钥提取** | 转储后自动扫描加密密钥并推算算法：按 aeskeyfind / CryKeX 思路用 AES 11/13/15 轮密钥扩展逐字节反推原始密钥、识别 ChaCha20 / Salsa20 sigma 常量、按 ASN.1 DER / PEM 结构定位 RSA 私钥、用 SM4 FK 常量判断国密实现；结果写入 `keys.json`，响应记录页默认打码展示、可显示 / 复制 / 导出 JSON，支持重启后「重新扫描取证转储」追溯历史案件，进程行为页可对指定 PID 一键「内存取证」 |
 | **密钥试解与多轮解密验证** | 拿到密钥后自动对监控目录 / 蜜罐目录下的高熵密文做**真实解密验证**，不靠后缀猜算法：AES-128/192/256 × ECB/CBC/CTR/CFB/OFB（含 BE/LE 计数器与「头 16 字节存 IV」布局）、ChaCha20（8/12 字节 nonce、计数器 0/1）、RC4（含 drop）与重复密钥 XOR；命中明文魔数后继续校验结构字段（ZIP 方法 / 文件名长度与可打印名、PDF 版本行 + 对象 + 字典、PNG IHDR 宽高、SQLite 页大小、OLE2 扇区位移等），只解对首个分组的假链会被拒绝；多轮加密迭代加深：默认 3 层，未命中时对少量候选展开到 5–7 层（1 把密钥可穷尽 7 层，2 把约 5 层，组合超预算会显式标注「未穷尽」），结果写 `recovery.json`，界面可看链路（如 `AES-256-CBC → AES-256-CTR → AES-256-ECB`）、打开明文预览与一键整文件解密 |
+| **批量解密（多线程）** | 复用最近一次验证成功的解密链，跳过再次搜索，按文件 round-robin 分片并行解出整批候选密文（线程数 = CPU 并行度，上限 8）；输出名带序号前缀避免重名覆盖，单文件失败不中断整批，统计与错误清单写入 `batch.json` |
+| **关机后（无内存）恢复** | 关机、蓝屏重启或勒索进程已退出时，自动探测磁盘上残留的内存载体：Windows `hiberfil.sys` / `pagefile.sys` / `swapfile.sys` / `MEMORY.DMP` / `Minidump\*.dmp` / `%LOCALAPPDATA%\CrashDumps\*.dmp`，macOS `/var/vm/sleepimage` 与 `/var/vm/swapfile*`；只读流式扫描（单文件 2 GiB、单次总量 4 GiB 上限），命中密钥后直接进入试解验证链路；报告 `offline/report.json` 逐条写明路径、体积、是否可读、实际扫描字节与未命中原因，权限不足 / 不存在 / 为空都显式记录而非静默跳过 |
+| **已知明文 / keystream 复用** | 用同一文件的历史明文 + 当前密文推导 `keystream = 明文 XOR 密文`，自动尝试 0/16/12/8/24/32 字节头部偏移，检查同目录其它密文是否复用同一 keystream（CTR / OFB / RC4 / 重复密钥 XOR 自动识别周期并循环应用），命中即整批解出到 `keystream/recovered`；同时给出 ECB 16 字节块重复率与首块（IV）复用线索，报告写 `keystream/report.json`，命令行 `--keystream --plain <明文> --cipher <密文>`，界面在响应记录页直接填入两条路径即可 |
+| **家族识别与解密器匹配** | 按加密后缀 + 勒索信文件名 + 勒索信正文片段匹配内置家族库（STOP/Djvu、LockBit、BlackCat、Hive、Conti、Phobos、Ryuk、WannaCry、REvil），每条候选带得分与可复核证据，并给出「公开解密器 / 执法密钥库 / 只能靠备份」的现实结论；一键打包待提交样本（勒索信 + 每文件 512 KiB 头部 + `manifest.json` + Crypto Sheriff 提交说明），报告写 `families/report.json`，命令行 `--family [--dir 目录] [--package]` |
+| **备份与快照检查** | 解密前先找更稳的还原路径：macOS 调用 `tmutil listlocalsnapshots /` 枚举 Time Machine 本地快照，Windows 通过 `Get-CimInstance Win32_ShadowCopy` 枚举卷影副本（「以前的版本」数据源），并检测 iCloud Drive / OneDrive / Dropbox / 坚果云 / Google Drive 同步目录与版本历史入口；只读检查，命令失败或无权限把原因写进报告，结论按「快照 → 云版本历史 → 外部备份」排序，报告写 `backups/report.json`，命令行 `--backup-check` |
 | **蜜罐溯源定位** | 攻击画像与时间线记录攻击进程 PID、命令行、操作类型、命中时间与诱饵分类，命中行支持「定位」直接跳转活动监视选中该进程，继续挂起 / 结束 / 取证 |
 | **外发通知** | 高危 / 严重告警（含威胁情报命中）异步推送钉钉 / 企业微信 Markdown 机器人，可选推送情报同步新增摘要，设置页支持模板本地预览与测试消息 |
 | **自动处置** | 仅严重告警：结束进程（Windows `taskkill /F /T`、macOS `kill -9`）与封禁出站 IP（`netsh advfirewall` / `route -blackhole`），Decision + Bouncer TTL 到期自动解除 |
@@ -350,6 +355,9 @@ ransom-guard --verify-auth-code "RG1.xxx.xxx"
 | `--patch-install [--json]` | 安装当前系统全部可用更新（需管理员 / root 权限），输出安装数量与是否需要重启 |
 | `--check-update [--json] [--manifest URL] [--channel stable\|beta]` | 只读检查新版本：配置了签名清单时按通道 / 最低版本 / 灰度 / 定向白名单 / 授权要求评估，未配置则查询 GitHub Releases 公共 API，输出可用版本、本平台安装包、SHA256 与下载地址 |
 | `--scan-memory [--pid N] [--json]` | 扫描进程内存与 `forensics/` 转储文件 |
+| `--keystream --plain <明文> --cipher <密文> [--scan-dir 目录] [--skip N] [--json]` | 已知明文分析：推导 keystream 并解出复用文件到 `keystream/recovered`，同时报告 ECB 重复块与 IV 复用线索；`--skip` 指定密文头部偏移（默认自动尝试 0/16/12/8/24/32） |
+| `--family [--dir 目录] [--package] [--json]` | 家族识别：按后缀与勒索信匹配内置特征库，输出候选家族、证据与解密器建议；`--package` 同时打包勒索信与加密文件头部到 `families/samples-<时间戳>/` |
+| `--backup-check [--dir 目录] [--json]` | 备份与快照检查：枚举 Time Machine 本地快照 / VSS 卷影副本，检测云同步目录版本历史入口，输出还原优先级建议 |
 | `--esf-feed <路径>` / `--esf-response <路径>` | 接入外部 ESF JSONL 事件流并写回 AUTH `allow` / `deny` 决策；`--esf-feed` 也读取环境变量 `RANSOM_GUARD_ESF_FEED`，`--esf-response` 缺省为 `-`（stdout），也可指定追加写入文件 |
 | `--esf-native [--json] [--seconds N]` / `--esf-status [--json]` | 原生 ESF helper 前台诊断（写策略 → 探活 → 流式输出拦截事件）与只读状态（平台 / helper / entitlement / 策略路径 / 运行状态；Windows 同时输出 minifilter 服务与加载状态） |
 | `--remediate [--dry-run] [--json]` | 中毒后应急处置：结束危险进程、隔离可执行文件、停用持久化项并回滚保险箱副本；`--dry-run` 只输出步骤，需先退出正在运行的界面实例 |
@@ -602,7 +610,7 @@ RansomGuard 是**用户态行为检测与快速止血工具**：
 
 - **内核态强制拦截依赖签名能力**：macOS 需 Apple 特批的 EndpointSecurity entitlement 并以 root 运行 helper；Windows 提供 minifilter 驱动骨架，但需自行用 WDK 构建并完成 Microsoft 驱动签名后才能加载，未加载时通过 `--esf-feed` / `--esf-response` 接入外部已签名驱动或 EDR
 - **内存扫描受权限限制**：Windows 需管理员读取其他进程；macOS 非 root / 未授权进程 `task_for_pid` 会失败，可依赖 `forensics/` 转储扫描兜底
-- **密钥试解有明确边界**：只对「内存里真实取到、且能通过明文结构校验」的密钥输出结果——认证加密（AES-GCM 等）不校验 tag，自定义无结构流密码与白盒算法无法静态识别，密钥用完即清零或被 RSA/ECIES 封装时无法恢复；多轮加密默认展开 3 层、深度试解到 7 层，候选/组合超过预算时会标注「未穷尽」，不会伪造「已解密」
+- **密钥试解有明确边界**：只对「内存里真实取到、且能通过明文结构校验」的密钥输出结果——认证加密（AES-GCM 等）不校验 tag，自定义无结构流密码与白盒算法无法静态识别，密钥用完即清零或被 RSA/ECIES 封装时无法恢复；多轮加密默认展开 3 层、深度试解到 7 层，候选/组合超过预算时会标注「未穷尽」，不会伪造「已解密」；关机后能否恢复取决于磁盘上的内存载体（`hiberfil.sys` / `pagefile.sys` / `MEMORY.DMP` / `/var/vm`）是否保留，评估与实现路线见 [关机后恢复方案](docs/architecture/offline-recovery.md)
 - **活动监视指标受平台/权限限制**：macOS 通过 `proc_pid_rusage` / `proc_pidinfo` 采集本用户进程的 CPU、内存、线程、磁盘读写与能耗，通过 `nettop` 采集网络收发，无公开的非特权按进程 GPU 接口（显示 `—`），其他用户进程可能因权限不足缺少指标；Windows 通过性能计数器获取 CPU / 磁盘读写 / GPU（best effort），网络收发与能耗无低开销按进程接口（显示 `—`）；首次采样无历史基线时速率显示 `—`，异常占用需连续 2 个采集周期命中才告警
 - **在线情报需自行配置**：启用在线查询会将可疑外联 IP / 危险进程哈希发送到 VirusTotal / AbuseIPDB，敏感环境请使用本地 IOC 源或关闭 `intel_enabled`
 - **不替代商业杀毒 / EDR**：建议与系统自带防护、备份与补丁管理配合使用
@@ -646,6 +654,7 @@ docs/                       # 概览、架构、规则格式与参考资料
 
 - [概览](docs/overview.md) —— 当前实现口径、模块职责、检测与处置规则、配置与限制
 - [macOS EDR 架构方案](docs/architecture/macos-edr.md) —— 目标架构与演进路径
+- [关机后（无内存）恢复方案](docs/architecture/offline-recovery.md) —— 磁盘内存载体、业界流程、案例对照与实现优先级
 - [分布式架构设计](docs/architecture/distributed.md) —— Agent / Master / Control 契约与 P8 拆分
 - [规则文件格式](docs/integration/rules.md) —— 外置规则、自检与签名策略
 - [工程改造计划](docs/architecture/implementation-plan.md) —— 工程拆分原则与阶段计划

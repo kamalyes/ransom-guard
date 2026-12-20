@@ -16,6 +16,7 @@ Ransom Guard 的文档按用途分三类：概览、架构与规则、参考文�
 | [工程改造计划](architecture/implementation-plan.md) | 工程结构与拆分原则、现有文件去向、参考项目能力落位、分层依赖约定、P1–P8 分阶段计划与验收、质量门禁、文档同步、风险回滚与开工顺序 |
 | [分布式 Agent / Master / Control 架构设计](architecture/distributed.md) | 多端点 EDR 目标架构：Agent（原 Slave）端侧自治与 outbox、Master 状态与调度、Control 无状态 HTTP/SSE 边缘、Panel 只访问 Control；协议契约、策略/Hunt/命令闭环、安全护栏、降级与 P8 拆分、关键选型 |
 | [规则文件格式](integration/rules.md) | 外置规则 YAML 文件位置、加载顺序、字段语义、匹配与处置、加载诊断与校验回归 |
+| [关机后（无内存）恢复方案](architecture/offline-recovery.md) | 关机 / 蓝屏 / 进程退出后的可恢复性判定：`hiberfil.sys` / `pagefile.sys` / `MEMORY.DMP` / WER 转储 / `/var/vm` 载体清单、DFIR 手工流程、NotPetya / Hive / Phobos / BlackCat / LockBit / STOP 案例对照、已知明文与 keystream 复用、备份快照优先、批量并行解密设计与不可行清单 |
 
 ## 参考文档
 

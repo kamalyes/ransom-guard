@@ -19,7 +19,7 @@ use crate::model::KeyFinding;
 /// 单次最多返回的发现数
 const MAX_FINDINGS: usize = 32;
 /// 单个文件最多扫描的字节数（避免超大转储拖垮界面）
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const CHUNK: usize = 4 * 1024 * 1024;
 /// 分块重叠：覆盖 AES-256 扩展计划（240 字节）与 RSA 头
 const OVERLAP: usize = 4096;
@@ -76,7 +76,7 @@ fn gf_mul(a: u8, b: u8) -> u8 {
 }
 
 /// AES 标准密钥扩展（FIPS-197），输入 16/24/32 字节，输出 176/208/240 字节
-fn expand_aes_key(key: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn expand_aes_key(key: &[u8]) -> Option<Vec<u8>> {
     let nk = match key.len() {
         16 => 4,
         24 => 6,

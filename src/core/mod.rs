@@ -1,6 +1,7 @@
 //! 领域核心逻辑 / Domain core
 
 pub mod audit;
+pub mod backup;
 pub mod behavior;
 pub mod collect;
 pub mod correlate;
@@ -8,15 +9,18 @@ pub mod cryptorecover;
 pub mod detect;
 pub mod esf;
 pub mod esf_native;
+pub mod family;
 pub mod forensics;
 pub mod http;
 pub mod hunt;
 pub mod intel;
 pub mod intel_scan;
 pub mod keyscan;
+pub mod keystream;
 pub mod license;
 pub mod memscan;
 pub mod notify;
+pub mod offline;
 pub mod patch;
 pub mod remediate;
 pub mod plugin;

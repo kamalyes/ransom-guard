@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod alert;
+pub mod backup;
 pub mod behavior;
 pub mod canary;
 pub mod check;
@@ -11,8 +12,10 @@ pub mod code_sig;
 pub mod connection;
 pub mod decision;
 pub mod event;
+pub mod family;
 pub mod flow;
 pub mod keys;
+pub mod keystream;
 pub mod patch;
 pub mod process;
 pub mod recover;
@@ -27,6 +30,7 @@ pub mod virus_db;
 
 pub use activity::ProcActivity;
 pub use alert::Alert;
+pub use backup::{BackupReport, CloudHint, SnapshotItem};
 pub use behavior::{OpenFile, ProcBehavior, ProcEvent};
 pub use canary::CanaryInfo;
 pub use check::{CheckItem, SystemPosture};
@@ -34,8 +38,10 @@ pub use code_sig::CodeSignature;
 pub use connection::ConnInfo;
 pub use decision::Decision;
 pub use event::EventInfo;
+pub use family::{FamilyCandidate, FamilyReport, NoteEvidence};
 pub use flow::{FlowChain, FlowEdge, FlowKind, FlowNode};
 pub use keys::KeyFinding;
+pub use keystream::{EcbHit, EcbStat, IvHit, KnownPlainAnalysis, ReuseHit};
 pub use patch::{PatchInstall, PatchScan, PatchStatus};
 pub use process::ProcInfo;
 pub use recover::{CipherOp, RecoveryLayer, RecoveryResult};

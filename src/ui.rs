@@ -693,6 +693,18 @@ struct Data {
     /// 用密钥试解成功（通过明文结构校验）的密文文件与提示
     recoveries: Vec<RecoveryResult>,
     recovery_message: String,
+    /// 已知明文 / keystream 复用分析结果
+    ks_message: String,
+    ks_hits: Vec<crate::model::ReuseHit>,
+    ks_ecb_hits: Vec<crate::model::EcbHit>,
+    ks_iv_hits: Vec<crate::model::IvHit>,
+    /// 勒索家族识别结果
+    family_message: String,
+    family_candidates: Vec<FamilyCandidate>,
+    /// 备份与快照检查结果
+    backup_message: String,
+    backup_items: Vec<crate::model::SnapshotItem>,
+    backup_clouds: Vec<crate::model::CloudHint>,
     /// ESF 原生 helper 连接与运行状态
     esf_native_status: String,
 }
@@ -776,6 +788,11 @@ pub struct RansomGuardApp {
     vault_procs_text: String,
     /// 内存密钥：已点开明文的密钥（算法+密钥串）集合，避免误展示
     revealed_keys: HashSet<String>,
+    /// 已知明文分析：明文与对应密文的路径输入
+    ks_plain: String,
+    ks_cipher: String,
+    /// 家族识别：待研判目录（留空用首个监控目录）
+    family_dir: String,
     /// 新增托管业务表单
     vault_new_name: String,
     vault_new_cmd: String,
@@ -853,6 +870,9 @@ impl RansomGuardApp {
             proc_icons: HashMap::new(),
             proc_icon_pending: HashSet::new(),
             revealed_keys: HashSet::new(),
+            ks_plain: String::new(),
+            ks_cipher: String::new(),
+            family_dir: String::new(),
             proc_icon_loaded: Arc::new(Mutex::new(Vec::new())),
             proc_only_abnormal: false,
             proc_selected: None,
@@ -1304,6 +1324,15 @@ impl RansomGuardApp {
             key_message: g.key_message.clone(),
             recoveries: g.recoveries.clone(),
             recovery_message: g.recovery_message.clone(),
+            ks_message: g.ks_message.clone(),
+            ks_hits: g.ks_hits.clone(),
+            ks_ecb_hits: g.ks_ecb_hits.clone(),
+            ks_iv_hits: g.ks_iv_hits.clone(),
+            family_message: g.family_message.clone(),
+            family_candidates: g.family_candidates.clone(),
+            backup_message: g.backup_message.clone(),
+            backup_items: g.backup_items.clone(),
+            backup_clouds: g.backup_clouds.clone(),
             esf_native_status: g.esf_native_status.clone(),
         }
     }
@@ -6008,6 +6037,8 @@ impl RansomGuardApp {
         let mut open_dir = false;
         let mut export = false;
         let mut retry = false;
+        let mut batch = false;
+        let mut offline = false;
         let mut open_recovered = false;
         let mut decrypt_full: Option<RecoveryResult> = None;
         let mut copy: Option<String> = None;
@@ -6216,6 +6247,20 @@ impl RansomGuardApp {
                 {
                     retry = true;
                 }
+                if ui
+                    .button("批量解密（多线程）")
+                    .on_hover_text("复用最近一次验证成功的解密链，并行解密全部候选密文，跳过再次搜索")
+                    .clicked()
+                {
+                    batch = true;
+                }
+                if ui
+                    .button("关机后恢复")
+                    .on_hover_text("只读扫描 hiberfil.sys / pagefile.sys / MEMORY.DMP / /var/vm 等磁盘内存载体，找回密钥后自动验证解密")
+                    .clicked()
+                {
+                    offline = true;
+                }
                 if ui.button("打开恢复目录").clicked() {
                     open_recovered = true;
                 }
@@ -6270,6 +6315,28 @@ impl RansomGuardApp {
             });
             self.show_toast("已开始用现有密钥试解可疑密文", false);
         }
+        if batch {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::core::cryptorecover::decrypt_batch_from_state(&shared) {
+                    if let Ok(mut s) = shared.lock() {
+                        s.recovery_message = format!("批量解密未执行: {e}");
+                    }
+                }
+            });
+            self.show_toast("已开始批量解密候选密文（多线程）", false);
+        }
+        if offline {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = crate::core::offline::scan(&shared) {
+                    if let Ok(mut s) = shared.lock() {
+                        s.key_message = format!("关机后恢复未执行: {e}");
+                    }
+                }
+            });
+            self.show_toast("已开始扫描磁盘内存载体", false);
+        }
         if let Some(r) = decrypt_full {
             let shared = self.shared.clone();
             std::thread::spawn(move || {
@@ -6298,6 +6365,389 @@ impl RansomGuardApp {
         }
     }
 
+    /// 已知明文 / keystream 复用：用「历史明文 + 当前密文」推导 keystream 并定位复用文件
+    fn known_plaintext_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let hits = d.ks_hits.clone();
+        let ecb = d.ks_ecb_hits.clone();
+        let iv = d.ks_iv_hits.clone();
+        let message = d.ks_message.clone();
+        let mut run = false;
+        card(ui, "已知明文 / keystream 复用", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(format!("复用命中 {}", hits.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(if hits.is_empty() { c_muted() } else { c_accent() }),
+                );
+                for (label, count, col) in [
+                    ("ECB 重复块", ecb.len(), c_yellow()),
+                    ("IV 复用", iv.len(), c_yellow()),
+                ] {
+                    ui.label(
+                        RichText::new(format!("{label} {count}"))
+                            .size(11.5)
+                            .color(if count > 0 { col } else { c_muted() }),
+                    );
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "用同一文件的历史版本（明文）与当前密文推导 keystream = 明文 XOR 密文，再检查同目录其它密文是否复用：CTR / OFB / RC4 / 重复密钥 XOR 可整批解出，ECB 重复块与 IV 复用作为弱实现线索",
+                )
+                .size(10.5)
+                .color(with_alpha(c_muted(), 205)),
+            );
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("历史明文").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ks_plain)
+                        .desired_width(200.0)
+                        .hint_text("/path/to/old-version.xlsx"),
+                );
+                ui.label(RichText::new("当前密文").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ks_cipher)
+                        .desired_width(200.0)
+                        .hint_text("/path/to/current.xlsx.locked"),
+                );
+                if ui
+                    .button("分析并解出复用文件")
+                    .on_hover_text("自动尝试常见 IV 偏移，命中后解密到 keystream/recovered")
+                    .clicked()
+                {
+                    run = true;
+                }
+            });
+            if !message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&message).size(11.0).color(c_accent()));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for h in hits.iter().take(4) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &format!("{}%", h.confidence), c_accent());
+                        ui.label(RichText::new(&h.file).size(10.5).color(c_text()));
+                        ui.label(RichText::new(&h.format).size(10.0).color(c_yellow()));
+                        ui.label(
+                            RichText::new(format!("已恢复 {}/{} 字节", h.recovered, h.size))
+                                .size(10.0)
+                                .color(c_muted()),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(format!("{} | {}", h.basis, h.preview))
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 185)),
+                    );
+                }
+                for h in ecb.iter().take(2) {
+                    ui.label(
+                        RichText::new(format!("ECB 线索: {}", h.summary()))
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 200)),
+                    );
+                }
+                for h in iv.iter().take(2) {
+                    ui.label(
+                        RichText::new(format!("IV 复用: {}", h.summary()))
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 200)),
+                    );
+                }
+            });
+        });
+        if !run {
+            return;
+        }
+        let plain = self.ks_plain.trim().to_string();
+        let cipher = self.ks_cipher.trim().to_string();
+        if plain.is_empty() || cipher.is_empty() {
+            self.show_toast("请先填写历史明文与当前密文的路径", true);
+            return;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            match crate::core::keystream::analyze_from_paths(&plain, &cipher, None) {
+                Ok(a) => {
+                    crate::core::keystream::publish(&shared, &a);
+                    if let Ok(mut s) = shared.lock() {
+                        s.log(a.message.clone());
+                        if !a.hits.is_empty() {
+                            s.raise(
+                                Severity::High,
+                                "数据恢复",
+                                "已知明文命中 keystream 复用",
+                                &format!(
+                                    "{} | 偏移 {} | keystream {} 字节{} | 报告 {}",
+                                    a.hits
+                                        .iter()
+                                        .map(|h| h.summary())
+                                        .collect::<Vec<_>>()
+                                        .join("；"),
+                                    a.offset,
+                                    a.keystream_len,
+                                    a.period
+                                        .map(|p| format!("（重复密钥周期 {p}）"))
+                                        .unwrap_or_default(),
+                                    a.report
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default()
+                                ),
+                                None,
+                                None,
+                                format!("keystream-reuse:{}", a.offset),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.ks_message = format!("已知明文分析失败: {e}");
+                    }
+                }
+            }
+        });
+        self.show_toast("已开始已知明文与 keystream 复用分析", false);
+    }
+
+    /// 勒索家族识别与解密器匹配：后缀 + 勒索信 → 家族候选与处置建议
+    fn family_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let candidates = d.family_candidates.clone();
+        let message = d.family_message.clone();
+        let mut identify = false;
+        let mut package = false;
+        card(ui, "家族识别与解密器匹配", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(format!("候选家族 {}", candidates.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(if candidates.is_empty() {
+                            c_muted()
+                        } else {
+                            c_accent()
+                        }),
+                );
+                ui.label(
+                    RichText::new(
+                        "按加密后缀 + 勒索信文件名 + 正文片段判定；有公开解密器才承诺可解，否则建议备份 / 执法渠道",
+                    )
+                    .size(10.5)
+                    .color(with_alpha(c_muted(), 205)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("中招目录").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.family_dir)
+                        .desired_width(260.0)
+                        .hint_text("留空用首个监控目录"),
+                );
+                if ui
+                    .button("识别家族")
+                    .on_hover_text("扫描目录内加密后缀与勒索信，匹配内置家族特征库")
+                    .clicked()
+                {
+                    identify = true;
+                }
+                if ui
+                    .button("打包待提交样本")
+                    .on_hover_text("复制勒索信与加密文件头部（每文件 512 KiB），生成 manifest 与提交说明")
+                    .clicked()
+                {
+                    package = true;
+                }
+            });
+            if !message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&message).size(11.0).color(c_accent()));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for c in candidates.iter().take(4) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &format!("{} 分", c.score), c_yellow());
+                        ui.label(RichText::new(&c.name).size(11.0).strong().color(c_text()));
+                        ui.label(RichText::new(&c.decryptor).size(10.5).color(c_accent()));
+                    });
+                    ui.label(
+                        RichText::new(&c.action)
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 200)),
+                    );
+                    if !c.evidence.is_empty() {
+                        ui.label(
+                            RichText::new(c.evidence.join("；"))
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 180)),
+                        );
+                    }
+                }
+            });
+        });
+        if !identify && !package {
+            return;
+        }
+        let dir = {
+            let raw = self.family_dir.trim().to_string();
+            if !raw.is_empty() {
+                raw
+            } else {
+                self.shared
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.settings.watch_dirs.first().cloned())
+                    .unwrap_or_else(|| ".".to_string())
+            }
+        };
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            match crate::core::family::identify_from_path(&dir, package) {
+                Ok(r) => {
+                    crate::core::family::publish(&shared, &r);
+                    if let Ok(mut s) = shared.lock() {
+                        s.log(r.message.clone());
+                        if let Some(top) = r.candidates.first() {
+                            s.raise(
+                                Severity::Medium,
+                                "家族研判",
+                                "识别出被加密文件所属勒索家族",
+                                &format!(
+                                    "{} | {} | 证据 {} | 报告 {}",
+                                    top.name,
+                                    top.decryptor,
+                                    top.evidence.join("、"),
+                                    r.report
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default()
+                                ),
+                                None,
+                                None,
+                                format!("family:{}", top.id),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.family_message = format!("家族识别失败: {e}");
+                    }
+                }
+            }
+        });
+        self.show_toast(
+            if package {
+                "已开始识别并打包待提交样本"
+            } else {
+                "已开始识别勒索家族"
+            },
+            false,
+        );
+    }
+
+    /// 备份与快照检查：快照可用时优先还原，不进入解密流程
+    fn backup_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let items = d.backup_items.clone();
+        let clouds = d.backup_clouds.clone();
+        let message = d.backup_message.clone();
+        let mut run = false;
+        card(ui, "备份与快照检查", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(format!("本地快照 {}", items.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(if items.is_empty() { c_muted() } else { c_green() }),
+                );
+                ui.label(
+                    RichText::new(format!("云同步目录 {}", clouds.len()))
+                        .size(11.5)
+                        .color(if clouds.is_empty() { c_muted() } else { c_yellow() }),
+                );
+                ui.label(
+                    RichText::new(
+                        "快照与版本历史优先于解密：Time Machine 本地快照 / 卷影副本（以前的版本）/ 云盘历史版本",
+                    )
+                    .size(10.5)
+                    .color(with_alpha(c_muted(), 205)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("检查备份与快照")
+                    .on_hover_text("只读枚举 Time Machine 本地快照 / VSS 卷影副本，并检测云同步目录")
+                    .clicked()
+                {
+                    run = true;
+                }
+            });
+            if !message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&message).size(11.0).color(c_accent()));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for s in items.iter().take(3) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &s.kind, c_green());
+                        if !s.time.is_empty() {
+                            ui.label(RichText::new(&s.time).size(10.5).color(c_text()));
+                        }
+                        ui.label(
+                            RichText::new(&s.detail)
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 200)),
+                        );
+                    });
+                }
+                for c in clouds.iter().take(3) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &c.service, c_yellow());
+                        ui.label(
+                            RichText::new(&c.hint)
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 200)),
+                        );
+                    });
+                }
+            });
+        });
+        if !run {
+            return;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            match crate::core::backup::check_from_state(&shared) {
+                Ok(r) => {
+                    crate::core::backup::publish(&shared, &r);
+                    if let Ok(mut s) = shared.lock() {
+                        s.log(r.message.clone());
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.backup_message = format!("备份与快照检查失败: {e}");
+                    }
+                }
+            }
+        });
+        self.show_toast("已开始检查备份与快照", false);
+    }
+
     fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {
         eyebrow(
             ui,
@@ -6320,6 +6770,12 @@ impl RansomGuardApp {
         });
         ui.add_space(8.0);
         self.key_card(ui, d);
+        // 已知明文 / keystream 复用：历史明文 + 当前密文 → 整批解出复用文件
+        self.known_plaintext_card(ui, d);
+        // 家族识别与解密器匹配：后缀 + 勒索信 → 解密器 / 执法渠道建议
+        self.family_card(ui, d);
+        // 备份与快照检查：可用快照优先于任何解密尝试
+        self.backup_card(ui, d);
         // 应急处置：中毒后结束进程、隔离文件、停用自启动并回滚可信副本
         if self.remediation_plan.is_none() {
             self.remediation_plan = Some(remediate::plan(&self.shared));
@@ -15870,6 +16326,9 @@ mod layout_tests {
             vault_dirs_text: String::new(),
             vault_procs_text: String::new(),
             revealed_keys: HashSet::new(),
+            ks_plain: String::new(),
+            ks_cipher: String::new(),
+            family_dir: String::new(),
             vault_new_name: String::new(),
             vault_new_cmd: String::new(),
             vault_new_args: String::new(),

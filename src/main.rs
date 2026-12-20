@@ -8,8 +8,8 @@ use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
-    collect, detect, esf, esf_native, hunt, intel, intel_scan, license, memscan, patch, remediate,
-    sandbox, selfprotect, trial, update, vault, virusdb, watch,
+    backup, collect, detect, esf, esf_native, family, hunt, intel, intel_scan, keystream, license,
+    memscan, patch, remediate, sandbox, selfprotect, trial, update, vault, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -230,6 +230,184 @@ fn run_watchdog() -> i32 {
             )),
         }
         thread::sleep(Duration::from_secs(3));
+    }
+}
+
+/// 命令行备份与快照检查：枚举本地快照并提示云版本历史
+fn run_backup_check(shared: &Arc<Mutex<Shared>>, dir: Option<&str>, json: bool) -> i32 {
+    let dirs = if let Some(d) = dir {
+        vec![d.to_string()]
+    } else {
+        shared
+            .lock()
+            .ok()
+            .map(|s| s.settings.watch_dirs.clone())
+            .unwrap_or_default()
+    };
+    match backup::check(&dirs) {
+        Ok(r) => {
+            if json {
+                match serde_json::to_string_pretty(&r.to_json()) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("序列化备份检查结果失败: {e}");
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            println!(
+                "backup platform={} snapshots={} clouds={} tool={}",
+                r.platform,
+                r.items.len(),
+                r.clouds.len(),
+                r.tool
+            );
+            for i in &r.items {
+                println!("[快照] {}", i.summary());
+            }
+            for c in &r.clouds {
+                println!("[云同步] {} | {} | {}", c.service, c.path, c.hint);
+            }
+            println!("{}", r.message);
+            if let Some(p) = &r.report {
+                println!("报告: {}", p.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("备份与快照检查失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行家族识别：按后缀与勒索信匹配内置特征库，可选打包待提交样本
+fn run_family_identify(
+    shared: &Arc<Mutex<Shared>>,
+    dir: Option<&str>,
+    package: bool,
+    json: bool,
+) -> i32 {
+    let dir = dir
+        .map(PathBuf::from)
+        .or_else(|| {
+            let s = shared.lock().ok()?;
+            s.settings.watch_dirs.first().map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let result = if package {
+        family::identify_and_package(&dir)
+    } else {
+        family::identify(&dir)
+    };
+    match result {
+        Ok(r) => {
+            if json {
+                match serde_json::to_string_pretty(&r.to_json()) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("序列化家族识别结果失败: {e}");
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            println!(
+                "family dir={} encrypted={} candidates={}",
+                r.dir.display(),
+                r.encrypted_files,
+                r.candidates.len()
+            );
+            for c in &r.candidates {
+                println!(
+                    "[候选] {} | {} 分 | {} | 证据 {}",
+                    c.name,
+                    c.score,
+                    c.decryptor,
+                    c.evidence.join("、")
+                );
+                println!("       建议: {} | {}", c.action, c.url);
+            }
+            for n in &r.notes {
+                println!("[勒索信] {}", n.summary());
+            }
+            println!("{}", r.message);
+            if let Some(p) = &r.report {
+                println!("报告: {}", p.display());
+            }
+            if let Some(p) = &r.package {
+                println!("样本包: {}", p.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("家族识别失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行已知明文分析：历史明文 + 当前密文推导 keystream，并解出复用文件
+fn run_keystream_analysis(
+    plain: Option<&str>,
+    cipher: Option<&str>,
+    dir: Option<&str>,
+    skip: Option<usize>,
+    json: bool,
+) -> i32 {
+    let (Some(plain), Some(cipher)) = (plain, cipher) else {
+        eprintln!(
+            "用法: ransom-guard --keystream --plain <历史明文> --cipher <当前密文> [--scan-dir DIR] [--skip N] [--json]"
+        );
+        return 2;
+    };
+    let plain = PathBuf::from(plain);
+    let cipher = PathBuf::from(cipher);
+    let dir = dir
+        .map(PathBuf::from)
+        .or_else(|| cipher.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    match keystream::analyze_and_recover(&plain, &cipher, &dir, skip) {
+        Ok(a) => {
+            if json {
+                match serde_json::to_string_pretty(&a.to_json()) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("序列化已知明文结果失败: {e}");
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            println!(
+                "keystream offset={} len={} period={:?} hits={} recovered={} scanned={}",
+                a.offset,
+                a.keystream_len,
+                a.period,
+                a.hits.len(),
+                a.recovered,
+                a.scanned
+            );
+            for h in &a.hits {
+                println!("[复用] {}", h.summary());
+            }
+            for h in &a.ecb_hits {
+                println!("[ECB] {}", h.summary());
+            }
+            for h in &a.iv_hits {
+                println!("[IV] {}", h.summary());
+            }
+            println!("{}", a.message);
+            if let Some(p) = &a.report {
+                println!("报告: {}", p.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("已知明文分析失败: {e}");
+            1
+        }
     }
 }
 
@@ -528,6 +706,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sync_intel = args.iter().any(|a| a == "--sync-intel");
     let scan_memory = args.iter().any(|a| a == "--scan-memory");
     let scan_pid = flag_value(&args, "--pid").and_then(|v| v.trim().parse::<u32>().ok());
+    let keystream_mode = args.iter().any(|a| a == "--keystream");
+    let ks_plain = flag_value(&args, "--plain").filter(|v| !v.starts_with("--"));
+    let ks_cipher = flag_value(&args, "--cipher").filter(|v| !v.starts_with("--"));
+    let ks_dir = flag_value(&args, "--scan-dir").filter(|v| !v.starts_with("--"));
+    let ks_skip = flag_value(&args, "--skip").and_then(|v| v.trim().parse::<usize>().ok());
+    let family_mode = args.iter().any(|a| a == "--family");
+    let family_dir = flag_value(&args, "--dir").filter(|v| !v.starts_with("--"));
+    let family_package = args.iter().any(|a| a == "--package");
+    let backup_mode = args.iter().any(|a| a == "--backup-check");
     let activity_mode = args.iter().any(|a| a == "--activity");
     let canary_report = args.iter().any(|a| a == "--canary-report");
     let intel_check = args.iter().any(|a| a == "--intel-check");
@@ -542,6 +729,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || hunt_mode
         || sync_intel
         || scan_memory
+        || keystream_mode
+        || family_mode
+        || backup_mode
         || activity_mode
         || canary_report
         || intel_check
@@ -933,6 +1123,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // --scan-memory [--pid N] [--json]：扫描进程内存与取证转储后退出
     if scan_memory {
         std::process::exit(run_memory_scan(&shared, scan_pid, args.iter().any(|a| a == "--json")));
+    }
+
+    // --keystream --plain <明文> --cipher <密文>：已知明文推导 keystream 并解出复用文件后退出
+    if keystream_mode {
+        std::process::exit(run_keystream_analysis(
+            ks_plain.as_deref(),
+            ks_cipher.as_deref(),
+            ks_dir.as_deref(),
+            ks_skip,
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --family [--dir 目录] [--package] [--json]：识别勒索家族并匹配解密器后退出
+    if family_mode {
+        std::process::exit(run_family_identify(
+            &shared,
+            family_dir.as_deref(),
+            family_package,
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --backup-check [--dir 目录] [--json]：检查备份与快照可用性后退出
+    if backup_mode {
+        std::process::exit(run_backup_check(
+            &shared,
+            family_dir.as_deref(),
+            args.iter().any(|a| a == "--json"),
+        ));
     }
 
     // --hunt / --collect：只读命令行模式，先做一次采集与检测，再检索或输出离线取证包
