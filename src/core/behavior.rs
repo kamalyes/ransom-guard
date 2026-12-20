@@ -8,9 +8,11 @@
 //! 其它平台仍返回共享快照聚合结果，并在 `notes` 中说明不可用项。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use crate::config::config_dir;
 use crate::constants::limits::{
     MAX_BEHAVIOR_FILES, MAX_BEHAVIOR_LIBS, MAX_PROC_EVENTS,
 };
@@ -107,11 +109,179 @@ pub fn collect(shared: &Arc<Mutex<Shared>>, pid: u32) -> ProcBehavior {
     if demo {
         b.notes
             .push("演示模式：仅聚合快照数据，未执行 ps / lsof / codesign 等系统命令".into());
+        b.findings = analyze(&b);
         return b;
     }
 
     collect_platform(&mut b);
+    b.findings = analyze(&b);
+    b.report = write_report(&b).ok();
     b
+}
+
+/// 画像研判：把可疑路径、下载隔离属性、加载库位置、对外监听与编码命令行转成可复核结论
+///
+/// 只做「有证据就能指出来」的判断，不做行为评分；命中项在界面与 `behavior/` 报告里逐条展示
+pub fn analyze(b: &ProcBehavior) -> Vec<BehaviorFinding> {
+    let mut out: Vec<BehaviorFinding> = Vec::new();
+    if let Some(path) = b.path.as_deref() {
+        if in_suspicious_dir(path) {
+            out.push(BehaviorFinding {
+                rule: "temp_exec".into(),
+                title: "从临时 / 下载 / 共享目录运行的可执行文件".into(),
+                severity: Severity::Medium,
+                evidence: vec![format!("路径: {path}"), format!("命令行: {}", b.cmd.as_deref().unwrap_or("—"))],
+            });
+        }
+        if let Some(q) = b.quarantine.as_deref() {
+            if !signed_ok(b) {
+                out.push(BehaviorFinding {
+                    rule: "unsigned_quarantine".into(),
+                    title: "带下载隔离属性且代码签名无效或 ad-hoc".into(),
+                    severity: Severity::High,
+                    evidence: vec![
+                        format!("quarantine: {q}"),
+                        format!("签名: {}", signature_desc(b)),
+                    ],
+                });
+            }
+        }
+    }
+    let bad_libs: Vec<&String> = b
+        .dylibs
+        .iter()
+        .filter(|d| in_suspicious_dir(d))
+        .take(3)
+        .collect();
+    if !bad_libs.is_empty() {
+        out.push(BehaviorFinding {
+            rule: "suspicious_dylib".into(),
+            title: "从临时 / 下载 / 共享目录加载动态库".into(),
+            severity: Severity::Medium,
+            evidence: bad_libs.iter().map(|d| format!("库: {d}")).collect(),
+        });
+    }
+    let public: Vec<&String> = b
+        .listeners
+        .iter()
+        .filter(|l| l.contains("0.0.0.0") || l.contains("*:") || l.contains("[::]"))
+        .take(3)
+        .collect();
+    if !public.is_empty() {
+        out.push(BehaviorFinding {
+            rule: "public_listener".into(),
+            title: "监听所有网卡（对外暴露端口）".into(),
+            severity: Severity::Medium,
+            evidence: public.iter().map(|l| format!("监听: {l}")).collect(),
+        });
+    }
+    let cmd_lower = b.cmd.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let encoded: Vec<&str> = [
+        "base64 -d",
+        "base64 --decode",
+        "| sh",
+        "| bash",
+        "osascript -e",
+        "frombase64string",
+    ]
+    .iter()
+    .copied()
+    .filter(|m| cmd_lower.contains(m))
+    .collect();
+    if !encoded.is_empty() {
+        out.push(BehaviorFinding {
+            rule: "encoded_cmd".into(),
+            title: "命令行包含编码 / 管道执行特征".into(),
+            severity: Severity::Medium,
+            evidence: vec![
+                format!("命中片段: {}", encoded.join("、")),
+                format!("命令行: {}", b.cmd.as_deref().unwrap_or("—")),
+            ],
+        });
+    }
+    out.sort_by(|a, b| b.severity.weight().cmp(&a.severity.weight()).then(a.rule.cmp(&b.rule)));
+    out
+}
+
+/// 临时 / 下载 / 共享 / 废纸篓等常见投放目录（判断含 Windows 临时目录写法）
+fn in_suspicious_dir(path: &str) -> bool {
+    const DIRS: &[&str] = &[
+        "/tmp/",
+        "/private/tmp/",
+        "/var/tmp/",
+        "/users/shared/",
+        "/downloads/",
+        "/.trash/",
+        "\\temp\\",
+        "\\downloads\\",
+        "\\users\\public\\",
+    ];
+    let lower = path.to_ascii_lowercase();
+    DIRS.iter().any(|d| lower.contains(d))
+}
+
+fn signed_ok(b: &ProcBehavior) -> bool {
+    b.signature
+        .as_ref()
+        .map(|s| !s.is_adhoc && !s.identifier.is_empty())
+        .unwrap_or(false)
+}
+
+fn signature_desc(b: &ProcBehavior) -> String {
+    match b.signature.as_ref() {
+        None => "未读到签名".to_string(),
+        Some(s) if s.is_adhoc => "ad-hoc 签名（无开发者身份）".to_string(),
+        Some(s) if s.identifier.is_empty() => "签名缺少 Identifier".to_string(),
+        Some(s) => format!("{}（Team {}）", s.signing_id, s.team_id.as_deref().unwrap_or("—")),
+    }
+}
+
+/// 写画像报告：`behavior/pid-<PID>-<时间>.json`
+fn write_report(b: &ProcBehavior) -> Result<PathBuf, String> {
+    let dir = config_dir().join("behavior");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建画像目录失败: {e}"))?;
+    let path = dir.join(format!(
+        "pid-{}-{}.json",
+        b.pid,
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    let text = serde_json::to_string_pretty(&b.to_json())
+        .map_err(|e| format!("序列化画像失败: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// 把高危画像结论并入告警与风险分（同 PID + 规则只告警一次）
+pub fn publish_findings(shared: &Arc<Mutex<Shared>>, b: &ProcBehavior) {
+    let high: Vec<&BehaviorFinding> = b
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::High)
+        .collect();
+    if high.is_empty() {
+        return;
+    }
+    if let Ok(mut s) = shared.lock() {
+        for f in high {
+            let _ = s.raise_tagged(
+                f.severity,
+                "画像",
+                &f.title,
+                &format!(
+                    "PID {}（{}）| 路径: {} | 证据: {}",
+                    b.pid,
+                    if b.name.is_empty() { "未知" } else { &b.name },
+                    b.path.clone().unwrap_or_else(|| "—".to_string()),
+                    f.evidence.join("；")
+                ),
+                Some(b.pid),
+                None,
+                format!("behavior:{}:{}", b.pid, f.rule),
+                vec!["T1204".into()],
+            );
+        }
+        crate::model::refresh_risk(&mut s);
+    }
 }
 
 /// 按 PID 构建祖先链与直接子进程（纯函数，便于测试）
@@ -367,8 +537,66 @@ mod tests {
     }
 
     #[test]
-    fn lineage_builds_ancestors_and_children() {
-        let procs = vec![
+    fn analyze_flags_unsigned_quarantine() {
+        let b = ProcBehavior {
+            pid: 42,
+            name: "helper".into(),
+            path: Some("/Users/a/Downloads/helper".into()),
+            cmd: Some("./helper --run".into()),
+            quarantine: Some("0081;abc;Safari;".into()),
+            signature: None,
+            ..Default::default()
+        };
+        let findings = analyze(&b);
+        assert!(findings
+            .iter()
+            .any(|f| f.rule == "unsigned_quarantine" && f.severity == Severity::High));
+        assert!(findings.iter().any(|f| f.rule == "temp_exec"));
+        // 高危排在前面
+        assert_eq!(findings[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn analyze_clean_profile_has_no_findings() {
+        let b = ProcBehavior {
+            pid: 1,
+            name: "ls".into(),
+            path: Some("/usr/bin/ls".into()),
+            cmd: Some("ls -la".into()),
+            dylibs: vec!["/usr/lib/libSystem.B.dylib".into()],
+            listeners: vec!["127.0.0.1:8080".into()],
+            signature: Some(CodeSignature {
+                identifier: "com.apple.ls".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(analyze(&b).is_empty());
+    }
+
+    #[test]
+    fn analyze_flags_dylib_listener_and_encoded_cmd() {
+        let b = ProcBehavior {
+            pid: 7,
+            name: "sh".into(),
+            path: Some("/Applications/App.app/Contents/MacOS/app".into()),
+            cmd: Some("sh -c 'echo aGk= | base64 -d | sh'".into()),
+            dylibs: vec!["/tmp/evil.dylib".into()],
+            listeners: vec!["*:4444".into()],
+            ..Default::default()
+        };
+        let findings = analyze(&b);
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(rules.contains(&"suspicious_dylib"));
+        assert!(rules.contains(&"public_listener"));
+        assert!(rules.contains(&"encoded_cmd"));
+        assert!(findings
+            .iter()
+            .all(|f| f.severity == Severity::Medium));
+    }
+
+    #[test]
+    fn lineage_builds_ancestors_and_children() {        let procs = vec![
             info(1, 0, "launchd"),
             info(100, 1, "zsh"),
             info(200, 100, "bash"),

@@ -3957,6 +3957,7 @@ impl RansomGuardApp {
                 let shared = self.shared.clone();
                 std::thread::spawn(move || {
                     let b = crate::core::behavior::collect(&shared, pid);
+                    crate::core::behavior::publish_findings(&shared, &b);
                     let mut g = shared.lock().unwrap();
                     g.behavior = Some(b);
                     g.behavior_running = false;
@@ -4031,6 +4032,68 @@ impl RansomGuardApp {
             });
             return;
         };
+
+        // 画像研判：规则化结论 + 落盘报告，采集完成即可看到「之后」该关注什么
+        card(ui, "画像研判", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(format!("命中规则 {}", b.findings.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(if b.findings.is_empty() {
+                            c_green()
+                        } else {
+                            c_red()
+                        }),
+                );
+                ui.label(
+                    RichText::new(
+                        "规则只看可复核证据：临时/下载目录运行、下载隔离+签名无效、可疑 dylib、对外监听、编码命令行",
+                    )
+                    .size(10.5)
+                    .color(with_alpha(c_muted(), 205)),
+                );
+            });
+            if b.findings.is_empty() {
+                ui.label(
+                    RichText::new("未命中画像规则")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for f in b.findings.iter().take(6) {
+                    let color = match f.severity {
+                        Severity::Critical | Severity::High => c_red(),
+                        Severity::Medium => c_yellow(),
+                        Severity::Info => c_muted(),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &f.severity.label(), color);
+                        ui.label(RichText::new(&f.title).size(11.0).color(c_text()));
+                    });
+                    if let Some(e) = f.evidence.first() {
+                        ui.label(
+                            RichText::new(e)
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 190)),
+                        );
+                    }
+                }
+            });
+            if let Some(p) = b.report.as_ref() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("报告: {}", p.display()))
+                        .size(10.0)
+                        .color(with_alpha(c_muted(), 170)),
+                );
+            }
+        });
+        ui.add_space(8.0);
 
         let draw_left = |ui: &mut egui::Ui| {
             // 概览

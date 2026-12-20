@@ -32,7 +32,7 @@ pub mod virus_db;
 pub use activity::ProcActivity;
 pub use alert::Alert;
 pub use backup::{BackupReport, CloudHint, SnapshotItem};
-pub use behavior::{OpenFile, ProcBehavior, ProcEvent};
+pub use behavior::{BehaviorFinding, OpenFile, ProcBehavior, ProcEvent};
 pub use canary::CanaryInfo;
 pub use check::{CheckItem, SystemPosture};
 pub use code_sig::CodeSignature;

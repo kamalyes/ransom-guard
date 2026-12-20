@@ -3,9 +3,37 @@
 //! 「进程行为」页签按需采集：把共享状态里已有的进程、连接、告警、ESF 事件聚合起来，
 //! 再补充一次性的系统命令采集（打开的文件句柄、加载的库、监听端口、启动信息、签名、隔离属性）。
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
-use super::{Alert, CodeSignature, ConnInfo};
+use super::{Alert, CodeSignature, ConnInfo, Severity};
+
+/// 画像规则命中（每条都带可复核证据）
+#[derive(Clone, Debug, PartialEq)]
+pub struct BehaviorFinding {
+    /// 规则标识（用于告警去重）
+    pub rule: String,
+    pub title: String,
+    pub severity: Severity,
+    pub evidence: Vec<String>,
+}
+
+impl BehaviorFinding {
+    pub fn summary(&self) -> String {
+        format!("[{}] {}", self.severity.label(), self.title)
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rule": self.rule,
+            "title": self.title,
+            "severity": self.severity.label(),
+            "severity_weight": self.severity.weight(),
+            "evidence": self.evidence,
+        })
+    }
+}
 
 /// 进程打开的文件句柄（`lsof` 一条记录）
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +122,10 @@ pub struct ProcBehavior {
     pub collected_at: String,
     /// 采集说明 / 权限限制提示
     pub notes: Vec<String>,
+    /// 画像规则命中（按级别降序）
+    pub findings: Vec<BehaviorFinding>,
+    /// 落盘的画像报告路径
+    pub report: Option<PathBuf>,
 }
 
 impl ProcBehavior {
@@ -105,6 +137,96 @@ impl ProcBehavior {
             || !self.conns.is_empty()
             || !self.alerts.is_empty()
             || !self.events.is_empty()
+    }
+
+    /// 画像报告 JSON（写入 `behavior/pid-<PID>-<时间>.json`）
+    pub fn to_json(&self) -> serde_json::Value {
+        let signature = self.signature.as_ref().map(|s| {
+            serde_json::json!({
+                "identifier": s.identifier,
+                "team_id": s.team_id,
+                "signing_id": s.signing_id,
+                "cd_hash": s.cd_hash,
+                "authorities": s.authorities,
+                "is_platform": s.is_platform,
+                "is_adhoc": s.is_adhoc,
+            })
+        });
+        let files: Vec<serde_json::Value> = self
+            .files
+            .iter()
+            .map(|f| serde_json::json!({"fd": f.fd, "kind": f.kind, "name": f.name}))
+            .collect();
+        let specials: Vec<serde_json::Value> = self
+            .specials
+            .iter()
+            .map(|f| serde_json::json!({"fd": f.fd, "kind": f.kind, "name": f.name}))
+            .collect();
+        let conns: Vec<serde_json::Value> = self
+            .conns
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "local": format!("{}:{}", c.local_address, c.local_port),
+                    "remote": format!("{}:{}", c.remote_address, c.remote_port),
+                })
+            })
+            .collect();
+        let alerts: Vec<serde_json::Value> = self
+            .alerts
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "id": a.id,
+                    "time": a.time,
+                    "severity": a.severity.label(),
+                    "category": a.category,
+                    "title": a.title,
+                    "detail": a.detail,
+                })
+            })
+            .collect();
+        let events: Vec<serde_json::Value> = self
+            .events
+            .iter()
+            .map(|e| serde_json::json!({"time": e.time, "kind": e.kind, "detail": e.detail}))
+            .collect();
+        serde_json::json!({
+            "kind": "process_behavior_profile",
+            "created_at": chrono::Local::now().to_rfc3339(),
+            "platform": crate::platform::platform_name(),
+            "collected_at": self.collected_at,
+            "pid": self.pid,
+            "name": self.name,
+            "ppid": self.ppid,
+            "user": self.user,
+            "path": self.path,
+            "cmd": self.cmd,
+            "risk_reason": self.risk_reason,
+            "started": self.started,
+            "elapsed": self.elapsed,
+            "cpu_time": self.cpu_time,
+            "threads": self.threads,
+            "memory_bytes": self.memory_bytes,
+            "cpu_percent": self.cpu_percent,
+            "signature": signature,
+            "binary_sha256": self.binary_sha256,
+            "quarantine": self.quarantine,
+            "files": files,
+            "dylibs": self.dylibs,
+            "listeners": self.listeners,
+            "specials": specials,
+            "conns": conns,
+            "ancestors": self.ancestors.iter().map(|(p, n)| serde_json::json!({"pid": p, "name": n})).collect::<Vec<_>>(),
+            "children": self.children.iter().map(|(p, n)| serde_json::json!({"pid": p, "name": n})).collect::<Vec<_>>(),
+            "launch_items": self.launch_items,
+            "alerts": alerts,
+            "events": events,
+            "findings": self.findings.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+            "notes": self.notes,
+            "report": self.report.as_ref().map(|p| p.display().to_string()),
+            "notice": "画像为采集时刻快照，进程退出后部分字段可能已失效；命中规则均附证据，需人工复核",
+        })
     }
 }
 
@@ -128,5 +250,27 @@ mod tests {
         b.events
             .push(ProcEvent::new(7, "10:00:00", "exec", "/bin/ls -la"));
         assert!(b.has_evidence());
+    }
+
+    #[test]
+    fn json_contains_findings_and_evidence() {
+        let mut b = ProcBehavior {
+            pid: 9,
+            name: "helper".into(),
+            path: Some("/tmp/helper".into()),
+            ..Default::default()
+        };
+        b.findings.push(BehaviorFinding {
+            rule: "temp_exec".into(),
+            title: "从临时目录运行".into(),
+            severity: Severity::Medium,
+            evidence: vec!["路径: /tmp/helper".into()],
+        });
+        let v = b.to_json();
+        assert_eq!(v["kind"], "process_behavior_profile");
+        assert_eq!(v["pid"], 9);
+        assert_eq!(v["findings"][0]["rule"], "temp_exec");
+        assert_eq!(v["findings"][0]["severity"], "中危");
+        assert!(v["notice"].as_str().unwrap().contains("人工复核"));
     }
 }
