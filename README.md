@@ -182,6 +182,7 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **已知明文 / keystream 复用** | 用同一文件的历史明文 + 当前密文推导 `keystream = 明文 XOR 密文`，自动尝试 0/16/12/8/24/32 字节头部偏移，检查同目录其它密文是否复用同一 keystream（CTR / OFB / RC4 / 重复密钥 XOR 自动识别周期并循环应用），命中即整批解出到 `keystream/recovered`；同时给出 ECB 16 字节块重复率与首块（IV）复用线索，报告写 `keystream/report.json`，命令行 `--keystream --plain <明文> --cipher <密文>`，界面在响应记录页直接填入两条路径即可 |
 | **家族识别与解密器匹配** | 按加密后缀 + 勒索信文件名 + 勒索信正文片段匹配内置家族库（STOP/Djvu、LockBit、BlackCat、Hive、Conti、Phobos、Ryuk、WannaCry、REvil），每条候选带得分与可复核证据，并给出「公开解密器 / 执法密钥库 / 只能靠备份」的现实结论；一键打包待提交样本（勒索信 + 每文件 512 KiB 头部 + `manifest.json` + Crypto Sheriff 提交说明），报告写 `families/report.json`，命令行 `--family [--dir 目录] [--package]` |
 | **备份与快照检查** | 解密前先找更稳的还原路径：macOS 调用 `tmutil listlocalsnapshots /` 枚举 Time Machine 本地快照，Windows 通过 `Get-CimInstance Win32_ShadowCopy` 枚举卷影副本（「以前的版本」数据源），并检测 iCloud Drive / OneDrive / Dropbox / 坚果云 / Google Drive 同步目录与版本历史入口；只读检查，命令失败或无权限把原因写进报告，结论按「快照 → 云版本历史 → 外部备份」排序，报告写 `backups/report.json`，命令行 `--backup-check` |
+| **DLL 劫持 / proxy 检测** | 手写 PE 解析、不引新依赖：读 DOS 头（`e_lfanew`）、`PE\0\0` 签名、COFF 与可选头（PE32 / PE32+）、节表与导出表，把「导出地址落在导出目录范围内」的条目识别为转发（forwarder）并读出 `DLL.Func` 目标；两类确凿迹象才判定：与系统 DLL 同名却不在 System32 / SysWOW64（高危）、导出 ≥4 且转发占比 ≥80% 的 proxy DLL（全部转发到系统 DLL 时升级为高危）；静态扫描临时目录 / AppData / 下载 / 启动目录 + 监控目录，Windows 上对前 10 条命中补查 Authenticode 签名，未校验时 `signed` 为 `null` 并写明原因；文件监控发现新 DLL 落盘时即时判定并告警（仅 Windows，T1574.001），报告写 `dllhijack/report.json`，命令行 `--dll-hijack [--dir 目录]` |
 | **蜜罐溯源定位** | 攻击画像与时间线记录攻击进程 PID、命令行、操作类型、命中时间与诱饵分类，命中行支持「定位」直接跳转活动监视选中该进程，继续挂起 / 结束 / 取证 |
 | **外发通知** | 高危 / 严重告警（含威胁情报命中）异步推送钉钉 / 企业微信 Markdown 机器人，可选推送情报同步新增摘要，设置页支持模板本地预览与测试消息 |
 | **自动处置** | 仅严重告警：结束进程（Windows `taskkill /F /T`、macOS `kill -9`）与封禁出站 IP（`netsh advfirewall` / `route -blackhole`），Decision + Bouncer TTL 到期自动解除 |
@@ -358,6 +359,7 @@ ransom-guard --verify-auth-code "RG1.xxx.xxx"
 | `--keystream --plain <明文> --cipher <密文> [--scan-dir 目录] [--skip N] [--json]` | 已知明文分析：推导 keystream 并解出复用文件到 `keystream/recovered`，同时报告 ECB 重复块与 IV 复用线索；`--skip` 指定密文头部偏移（默认自动尝试 0/16/12/8/24/32） |
 | `--family [--dir 目录] [--package] [--json]` | 家族识别：按后缀与勒索信匹配内置特征库，输出候选家族、证据与解密器建议；`--package` 同时打包勒索信与加密文件头部到 `families/samples-<时间戳>/` |
 | `--backup-check [--dir 目录] [--json]` | 备份与快照检查：枚举 Time Machine 本地快照 / VSS 卷影副本，检测云同步目录版本历史入口，输出还原优先级建议 |
+| `--dll-hijack [--dir 目录] [--json]` | DLL 劫持 / proxy DLL 检测：解析 DLL 的 PE 导出表，报同名系统 DLL（不在 System32 / SysWOW64）与转发导出占比 ≥80% 的 proxy DLL；未指定 `--dir` 时扫描临时目录 / AppData / 下载 / 启动目录与监控目录，报告写 `dllhijack/report.json` |
 | `--esf-feed <路径>` / `--esf-response <路径>` | 接入外部 ESF JSONL 事件流并写回 AUTH `allow` / `deny` 决策；`--esf-feed` 也读取环境变量 `RANSOM_GUARD_ESF_FEED`，`--esf-response` 缺省为 `-`（stdout），也可指定追加写入文件 |
 | `--esf-native [--json] [--seconds N]` / `--esf-status [--json]` | 原生 ESF helper 前台诊断（写策略 → 探活 → 流式输出拦截事件）与只读状态（平台 / helper / entitlement / 策略路径 / 运行状态；Windows 同时输出 minifilter 服务与加载状态） |
 | `--remediate [--dry-run] [--json]` | 中毒后应急处置：结束危险进程、隔离可执行文件、停用持久化项并回滚保险箱副本；`--dry-run` 只输出步骤，需先退出正在运行的界面实例 |

@@ -206,6 +206,20 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                     // 突发 / 重命名场景需要额外证据才判定为严重，避免解压、同步、构建等正常批量操作误报
                     let ext_hit = suspicious_hit.is_some();
                     let canary_seen = canary_hit.is_some();
+                    // DLL 劫持：新落盘的 DLL 在持锁前解析 PE 导出表，命中后统一告警
+                    // 实时链路仅 Windows 生效：macOS 不加载 DLL，避免无关告警（静态扫描仍可用）
+                    #[cfg(windows)]
+                    let dll_findings: Vec<crate::model::DllFinding> = paths
+                        .iter()
+                        .filter(|p| p.is_file())
+                        .filter(|p| {
+                            p.extension()
+                                .and_then(|s| s.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("dll"))
+                                .unwrap_or(false)
+                        })
+                        .filter_map(|p| crate::core::dllhijack::inspect(p))
+                        .collect();
 
                     {
                         let mut s = shared.lock().unwrap();
@@ -329,6 +343,12 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                                 }
                                 refresh_risk(&mut s);
                             }
+                        }
+
+                        // DLL 劫持 / proxy DLL：同名系统 DLL 或导出以转发为主（仅 Windows）
+                        #[cfg(windows)]
+                        for f in dll_findings {
+                            crate::core::dllhijack::on_dll_finding(&mut s, &f, &bucket);
                         }
 
                         if let Some(p) = canary_hit {

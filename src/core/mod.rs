@@ -7,6 +7,7 @@ pub mod collect;
 pub mod correlate;
 pub mod cryptorecover;
 pub mod detect;
+pub mod dllhijack;
 pub mod esf;
 pub mod esf_native;
 pub mod family;

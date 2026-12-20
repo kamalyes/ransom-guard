@@ -705,6 +705,10 @@ struct Data {
     backup_message: String,
     backup_items: Vec<crate::model::SnapshotItem>,
     backup_clouds: Vec<crate::model::CloudHint>,
+    /// DLL 劫持 / proxy DLL 检测结果
+    dllhijack_message: String,
+    dllhijack_findings: Vec<DllFinding>,
+    dllhijack_scanned: usize,
     /// ESF 原生 helper 连接与运行状态
     esf_native_status: String,
 }
@@ -1333,6 +1337,9 @@ impl RansomGuardApp {
             backup_message: g.backup_message.clone(),
             backup_items: g.backup_items.clone(),
             backup_clouds: g.backup_clouds.clone(),
+            dllhijack_message: g.dllhijack_message.clone(),
+            dllhijack_findings: g.dllhijack_findings.clone(),
+            dllhijack_scanned: g.dllhijack_scanned,
             esf_native_status: g.esf_native_status.clone(),
         }
     }
@@ -6748,6 +6755,114 @@ impl RansomGuardApp {
         self.show_toast("已开始检查备份与快照", false);
     }
 
+    /// DLL 劫持 / proxy DLL 检测：同名系统 DLL 与转发导出为主的侧载 DLL
+    fn dll_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let findings = d.dllhijack_findings.clone();
+        let message = d.dllhijack_message.clone();
+        let scanned = d.dllhijack_scanned;
+        let high = findings
+            .iter()
+            .filter(|f| matches!(f.severity, Severity::Critical | Severity::High))
+            .count();
+        let mut run = false;
+        card(ui, "DLL 劫持 / proxy 检测", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(format!("解析 DLL {scanned}"))
+                        .size(12.0)
+                        .strong()
+                        .color(if scanned == 0 { c_muted() } else { c_accent() }),
+                );
+                ui.label(
+                    RichText::new(format!("高危 {high} / 命中 {}", findings.len()))
+                        .size(11.5)
+                        .color(if findings.is_empty() {
+                            c_muted()
+                        } else {
+                            c_red()
+                        }),
+                );
+                ui.label(
+                    RichText::new(
+                        "同名系统 DLL 或导出以转发为主（proxy DLL）会在加载链上接管调用；实时监控发现 DLL 落盘也会立即判定",
+                    )
+                    .size(10.5)
+                    .color(with_alpha(c_muted(), 205)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("扫描 DLL 劫持")
+                    .on_hover_text(
+                        "只读解析默认程序目录与监控目录中 DLL 的 PE 导出表，Windows 上补查 Authenticode 签名",
+                    )
+                    .clicked()
+                {
+                    run = true;
+                }
+            });
+            if !message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&message).size(11.0).color(c_accent()));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for f in findings.iter().take(5) {
+                    let color = match f.severity {
+                        Severity::Critical | Severity::High => c_red(),
+                        Severity::Medium => c_yellow(),
+                        Severity::Info => c_muted(),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(
+                            ui,
+                            &format!("{} {}", f.severity.label(), f.label),
+                            color,
+                        );
+                        ui.label(RichText::new(&f.name).size(10.5).color(c_text()));
+                        ui.label(
+                            RichText::new(format!("导出 {} / 转发 {}", f.exports, f.forwarders))
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 200)),
+                        );
+                        ui.label(
+                            RichText::new(&f.dir)
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 170)),
+                        );
+                    });
+                    if let Some(e) = f.evidence.first() {
+                        ui.label(
+                            RichText::new(e)
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 190)),
+                        );
+                    }
+                }
+            });
+        });
+        if !run {
+            return;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || match crate::core::dllhijack::scan_from_state(&shared) {
+            Ok(r) => {
+                crate::core::dllhijack::publish(&shared, &r);
+                if let Ok(mut s) = shared.lock() {
+                    s.log(r.message.clone());
+                }
+            }
+            Err(e) => {
+                if let Ok(mut s) = shared.lock() {
+                    s.dllhijack_message = format!("DLL 劫持扫描失败: {e}");
+                }
+            }
+        });
+        self.show_toast("已开始扫描 DLL 劫持", false);
+    }
+
     fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {
         eyebrow(
             ui,
@@ -6776,6 +6891,8 @@ impl RansomGuardApp {
         self.family_card(ui, d);
         // 备份与快照检查：可用快照优先于任何解密尝试
         self.backup_card(ui, d);
+        // DLL 劫持 / proxy DLL：同名系统 DLL 与转发导出为主的侧载 DLL
+        self.dll_card(ui, d);
         // 应急处置：中毒后结束进程、隔离文件、停用自启动并回滚可信副本
         if self.remediation_plan.is_none() {
             self.remediation_plan = Some(remediate::plan(&self.shared));

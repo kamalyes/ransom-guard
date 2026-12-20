@@ -8,8 +8,8 @@ use ransom_guard::config::{config_dir, lock_path};
 use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit_log};
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
-    backup, collect, detect, esf, esf_native, family, hunt, intel, intel_scan, keystream, license,
-    memscan, patch, remediate, sandbox, selfprotect, trial, update, vault, virusdb, watch,
+    backup, collect, detect, dllhijack, esf, esf_native, family, hunt, intel, intel_scan, keystream,
+    license, memscan, patch, remediate, sandbox, selfprotect, trial, update, vault, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -277,6 +277,66 @@ fn run_backup_check(shared: &Arc<Mutex<Shared>>, dir: Option<&str>, json: bool) 
         }
         Err(e) => {
             eprintln!("备份与快照检查失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行 DLL 劫持检测：解析 PE 导出表，识别同名系统 DLL 与 proxy DLL
+fn run_dll_hijack(shared: &Arc<Mutex<Shared>>, dir: Option<&str>, json: bool) -> i32 {
+    let dirs = if let Some(d) = dir {
+        vec![d.to_string()]
+    } else {
+        let watch = shared
+            .lock()
+            .map(|s| s.settings.watch_dirs.clone())
+            .unwrap_or_default();
+        dllhijack::default_dirs(&watch)
+    };
+    if dirs.is_empty() {
+        eprintln!("未找到可扫描目录：非 Windows 平台请用 --dir 指定包含 DLL 的目录");
+        return 2;
+    }
+    match dllhijack::scan(&dirs) {
+        Ok(r) => {
+            if json {
+                match serde_json::to_string_pretty(&r.to_json()) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        eprintln!("序列化 DLL 检测结果失败: {e}");
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            println!(
+                "dllhijack dirs={} scanned={} findings={} high={}",
+                r.dirs.len(),
+                r.scanned,
+                r.findings.len(),
+                r.high_count()
+            );
+            for f in &r.findings {
+                println!(
+                    "[{}] {} | {} | 导出 {} / 转发 {}（{}%）| 签名: {}",
+                    f.severity.label(),
+                    f.label,
+                    f.path.display(),
+                    f.exports,
+                    f.forwarders,
+                    f.forward_ratio(),
+                    f.signature_label()
+                );
+                println!("       证据: {}", f.evidence.join("；"));
+            }
+            println!("{}", r.message);
+            if let Some(p) = &r.report {
+                println!("报告: {}", p.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("DLL 劫持检测失败: {e}");
             1
         }
     }
@@ -715,6 +775,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let family_dir = flag_value(&args, "--dir").filter(|v| !v.starts_with("--"));
     let family_package = args.iter().any(|a| a == "--package");
     let backup_mode = args.iter().any(|a| a == "--backup-check");
+    let dll_mode = args.iter().any(|a| a == "--dll-hijack");
     let activity_mode = args.iter().any(|a| a == "--activity");
     let canary_report = args.iter().any(|a| a == "--canary-report");
     let intel_check = args.iter().any(|a| a == "--intel-check");
@@ -732,6 +793,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || keystream_mode
         || family_mode
         || backup_mode
+        || dll_mode
         || activity_mode
         || canary_report
         || intel_check
@@ -1142,6 +1204,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &shared,
             family_dir.as_deref(),
             family_package,
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --dll-hijack [--dir 目录] [--json]：检测同名系统 DLL 与 proxy DLL 后退出
+    if dll_mode {
+        std::process::exit(run_dll_hijack(
+            &shared,
+            family_dir.as_deref(),
             args.iter().any(|a| a == "--json"),
         ));
     }

@@ -152,6 +152,12 @@ pub struct Shared {
     pub backup_items: Vec<crate::model::SnapshotItem>,
     /// 云同步目录提示
     pub backup_clouds: Vec<crate::model::CloudHint>,
+    /// DLL 劫持 / proxy DLL 检测提示
+    pub dllhijack_message: String,
+    /// DLL 劫持命中的文件（按时间倒序）
+    pub dllhijack_findings: Vec<crate::model::DllFinding>,
+    /// 最近一次静态扫描解析的 DLL 数
+    pub dllhijack_scanned: usize,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -260,6 +266,9 @@ impl Shared {
             backup_message: String::new(),
             backup_items: Vec::new(),
             backup_clouds: Vec::new(),
+            dllhijack_message: String::new(),
+            dllhijack_findings: Vec::new(),
+            dllhijack_scanned: 0,
             seen: HashSet::new(),
             next_id,
         };
