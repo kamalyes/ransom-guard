@@ -56,6 +56,10 @@ cat > "$PLIST" <<PLISTEOF
         <string>--watchdog</string>
         <string>--daemon</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key><string>/var/root</string>
+    </dict>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>3</integer>
