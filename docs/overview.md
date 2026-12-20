@@ -82,7 +82,8 @@
 | `core/audit/` | `log.rs` 审计日志追加、SHA-256 哈希链与 5MB 轮转、`verify_audit_at` / `verify_audit_log` 链校验；`export.rs` 告警 JSON 导出（含 `attack`） |
 | `core/hunt.rs` | 本地威胁狩猎纯函数 `hunt(snapshot, alerts, query)`，输出进程/连接/服务/事件/告警/IOC 命中与命中字段，`HuntReport` 可序列化为 JSON |
 | `core/collect/offline.rs` | 离线取证包写入 `write_offline_bundle`：快照 JSON、告警 JSON、摘要文本与带 SHA-256 的 `manifest.json` |
-| `core/forensics.rs` | 严重告警在自动处置前自动取证：Windows 对涉事 PID 调用 `MiniDumpWriteDump` 采集完整内存 `.dmp`，macOS 采集 `sample` 调用栈；写入 `forensics/<时间戳>/` 并生成结构化 `case.json` 案件清单（告警 ID、目标进程、证据文件 SHA-256）；落盘后触发异步转储内存扫描 |
+| `core/keyscan.rs` | 内存密钥提取与算法判定：按 aeskeyfind / CryKeX 思路用 AES-128/192/256 密钥扩展逐字节反推原始密钥（先做一轮扩展快速预判再整表校验）、识别 ChaCha20 / Salsa20 sigma 常量后的密钥候选、按 ASN.1 DER 与 PEM 结构定位 RSA 私钥、用 SM4 FK 常量判断国密实现；`scan_file` 流式分块（单文件上限 2 GiB）并解析 `pid_<n>_*.dmp` 归属进程，结果写入 `keys.json`，供响应记录页打码展示、复制与导出，进程行为页可对指定 PID 一键转储提取 |
+| `core/forensics.rs` | 严重告警与「勒索 / 注入 / 凭据」类可疑高危行为在自动处置前自动取证：Windows 对涉事 PID 调用 `MiniDumpWriteDump` 采集完整内存 `.dmp`，macOS 采集 `sample` 调用栈；写入 `forensics/<时间戳>/` 并生成结构化 `case.json` 案件清单（告警 ID、目标进程、证据文件 SHA-256）；落盘后触发异步转储内存扫描与密钥提取 |
 | `core/correlate.rs` | 事件关联流水线 `build_chains`：将告警按同 PID（7200 秒）、父子 / 同进程树（3600 秒）、同 IP（1800 秒）与无 PID 文件事件（60 秒）串联为 `FlowChain`（事件 A → B → C），节点保留 PID 与从告警详情提取的路径，供事件流向页、快捷处置与大屏拓扑展示 |
 | `core/notify.rs` | 告警外发通知：在 `Shared::raise_tagged` 中对高危 / 严重告警异步推送钉钉自定义机器人与企业微信群机器人 Markdown webhook；`send_test` 供设置页一键发送测试消息；失败写处置记录 |
 | `core/intel.rs` | 云端威胁情报：`IntelStore`（`intel.json` IOC 列表 + 信誉缓存，支持 `RANSOM_GUARD_INTEL_PATH` 覆盖路径）、`parse_feed` 解析 JSON / 纯文本 IOC、`sync_feed` 拉取 HTTP(S) / `file://` / 本地文件、`SourceStatus.children` 保存 ThreatFeeds.io 每个免费源的成功 / 失败与原因、`query_ip_online`（VirusTotal 优先，AbuseIPDB 兜底）与 `query_hash_online`、12 小时 TTL 缓存、`file_sha256_cached` 同步哈希、`file_sha256_cached_or_queue` 异步慢速预热队列（120ms/文件，用户 / 临时路径优先）、`enrich_async` 对可疑外联 IP 与危险进程哈希异步查询并告警；避免启动瞬间集中哈希拖慢系统 |
@@ -152,7 +153,7 @@
 - 告警关联：`core/correlate.rs::build_chains` 将告警按同 PID（7200 秒）、父子 / 同进程树（3600 秒）、同源 IP（1800 秒）与无 PID 文件事件（60 秒）串联为 `FlowChain`，在「事件流向」页与大屏拓扑中以节点卡片 + 贝塞尔箭头 + 流动光点展示
 - 活动监视采集与联动：`model/activity.rs::ProcActivity` 扩展用户、累计 CPU 时间、空闲唤醒、虚拟内存、磁盘累计读写、网络累计字节 / 包数与包速率；macOS 通过 `proc_pid_rusage`（RUSAGE_INFO_V6 / V4 回退）+ `proc_pidinfo(PROC_PIDTASKINFO)` 采集原生指标，`nettop -P -L 1 -x -J bytes_in,bytes_out,packets_in,packets_out` 按表头名解析网络字节与包计数并以相邻采样差值计算速率，`ps -axo pid=,user=` 映射 PID → 用户；Windows 通过 `Win32_PerfFormattedData_PerfProc_Process` + `Win32_Process`（含虚拟内存、累计 CPU 时间与磁盘传输字节）采集；`core/detect/rules_activity.rs` 以连续 2 个采样周期命中阈值联动生成「活动」类告警并标记风险进程；界面沿用活动监视表并在页面底部新增「活动趋势 · 近 2 分钟」图表卡片（CPU 负载 / 内存占用 / 磁盘读写 / 网络收发实时火花线与合计 / 最高进程 / 累计读写 / 收发包速率摘要），趋势历史保存在 `ProcHistory`（每轮采集一个点，最多 60 点，宽屏 4 列、窄屏 2 列自适应）
 - 链路快捷处置：`FlowChain::primary_pid()` / `primary_path()` 从节点提取主进程 PID 与路径，每条链路卡片提供「展开详情」（展示全部节点标题、时间、PID 与路径）、「定位进程」（跳转活动监视并选中 PID）、「结束进程」（二次确认后校验镜像并结束）、「取消共享」（macOS 通过 `/usr/sbin/sharing -l` 匹配并 `-r` 移除关联共享点，无匹配时停止 SMB 文件共享服务；Windows 移除匹配路径的 SMB 共享；均需管理员 / root 权限）、「打开位置」（macOS Finder `open -R` / Windows 资源管理器 `/select`）；告警中心亦提供「定位进程」与共享目录告警的「取消共享」快捷按钮
-- 自动取证：严重告警在自动处置前调用 `core/forensics.rs::capture_on_critical`，Windows 使用 `MiniDumpWriteDump`、macOS 使用 `sample`，输出到数据目录 `forensics/<时间戳>/`（转储文件 + `case.json` 案件清单）；可在设置页关闭，`--check` / `--collect` / `--hunt` 等只读模式不执行
+- 自动取证：严重告警与勒索 / 注入 / 凭据类可疑高危行为在自动处置前调用 `core/forensics.rs::capture_on_critical`，Windows 使用 `MiniDumpWriteDump`、macOS 使用 `sample`，输出到数据目录 `forensics/<时间戳>/`（转储文件 + `case.json` 案件清单）；随后 `keyscan` 自动提取 AES / ChaCha / RSA / SM4 密钥材料写入 `keys.json`，响应记录页可重新扫描历史转储并导出报告；可在设置页关闭，`--check` / `--collect` / `--hunt` 等只读模式不执行
 - 外发通知：高危 / 严重告警在 `Shared::raise_tagged` 中经 `core/notify.rs::maybe_notify` 异步发送钉钉 / 企业微信 Markdown 机器人 Webhook；设置页支持消息模板本地预览与发送测试消息
 
 ## 6 处置与安全护栏

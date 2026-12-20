@@ -7,8 +7,8 @@ use crate::constants::limits::{DEDUP_CAPACITY, HISTORY_INITIAL, MAX_ALERTS, MAX_
 use crate::core::audit::append_audit;
 use crate::core::util::time::now_hms;
 use crate::model::{
-    Alert, CheckItem, ConnInfo, Decision, EventInfo, FlowChain, ProcActivity, ProcBehavior,
-    ProcEvent, ProcInfo, ServiceInfo, Settings, Severity, SystemPosture,
+    Alert, CheckItem, ConnInfo, Decision, EventInfo, FlowChain, KeyFinding, ProcActivity,
+    ProcBehavior, ProcEvent, ProcInfo, ServiceInfo, Settings, Severity, SystemPosture,
 };
 
 /// 后台线程与 UI 共享的状态
@@ -126,6 +126,10 @@ pub struct Shared {
     pub vault_states: Vec<crate::model::VaultServiceState>,
     /// 保险箱最近一次操作结果提示
     pub vault_message: String,
+    /// 内存取证提取到的疑似密钥（按时间倒序，供「响应记录 / 进程行为」展示）
+    pub key_findings: Vec<KeyFinding>,
+    /// 最近一次密钥提取结果提示
+    pub key_message: String,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -221,6 +225,8 @@ impl Shared {
             virus_message: String::new(),
             vault_states: Vec::new(),
             vault_message: String::new(),
+            key_findings: Vec::new(),
+            key_message: String::new(),
             seen: HashSet::new(),
             next_id,
         };
@@ -366,6 +372,24 @@ impl Shared {
         if self.auto_log.len() > MAX_AUTO_LOG {
             let overflow = self.auto_log.len() - MAX_AUTO_LOG;
             self.auto_log.drain(0..overflow);
+        }
+    }
+
+    /// 追加内存密钥提取结果（最新在前，按算法 + 密钥去重，最多保留 64 条）
+    pub fn push_key_findings(&mut self, mut items: Vec<KeyFinding>) {
+        items.reverse();
+        for f in items {
+            if self
+                .key_findings
+                .iter()
+                .any(|x| x.algorithm == f.algorithm && x.key_hex == f.key_hex && x.pid == f.pid)
+            {
+                continue;
+            }
+            self.key_findings.insert(0, f);
+        }
+        if self.key_findings.len() > 64 {
+            self.key_findings.truncate(64);
         }
     }
 }

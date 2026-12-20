@@ -12,6 +12,7 @@ pub mod http;
 pub mod hunt;
 pub mod intel;
 pub mod intel_scan;
+pub mod keyscan;
 pub mod license;
 pub mod memscan;
 pub mod notify;

@@ -21,20 +21,47 @@ const MAX_DUMP_PIDS: usize = 3;
 
 static LAST_CAPTURE: AtomicI64 = AtomicI64::new(0);
 
-/// 在新严重告警处置前调用：采集现场快照与涉事进程内存
+/// 在新告警处置前调用：采集现场快照与涉事进程内存
+///
+/// 触发范围：严重（Critical）告警，以及带勒索 / 注入 / 凭据类 ATT&CK 标签的高危告警
+/// （对齐 Velociraptor / WinPmem 的「高危行为即采内存」实践，避免只盯 Critical 错过早期加密）
 pub fn capture_on_critical(shared: &Arc<Mutex<Shared>>, snap: &Snapshot, actions: &[Action]) {
-    let critical: Vec<&Action> = actions
-        .iter()
-        .filter(|a| a.sev == Severity::Critical)
-        .collect();
-    if critical.is_empty() {
-        return;
-    }
-    let (enabled, demo, shield) = {
+    let (enabled, demo, shield, pids, reason) = {
         let s = shared.lock().unwrap();
-        (s.settings.auto_forensics, s.settings.demo, s.settings.shield_enabled)
+        let mut pids: Vec<(u32, String)> = Vec::new();
+        let mut reason_ids: Vec<u64> = Vec::new();
+        for a in actions {
+            if !is_memory_capture_target(&s, a) {
+                continue;
+            }
+            reason_ids.push(a.id);
+            let Some(pid) = a.pid else { continue };
+            if pid == std::process::id() || pids.iter().any(|(p, _)| *p == pid) {
+                continue;
+            }
+            if pids.len() >= MAX_DUMP_PIDS {
+                continue;
+            }
+            let exe = a.expected_exe.clone().unwrap_or_default();
+            pids.push((pid, exe));
+        }
+        let reason = reason_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        (
+            s.settings.auto_forensics,
+            s.settings.demo,
+            s.settings.shield_enabled,
+            pids,
+            reason,
+        )
     };
     if !enabled || demo || !shield {
+        return;
+    }
+    if pids.is_empty() && reason.is_empty() {
         return;
     }
 
@@ -50,31 +77,9 @@ pub fn capture_on_critical(shared: &Arc<Mutex<Shared>>, snap: &Snapshot, actions
         return;
     }
 
-    let mut pids: Vec<(u32, String)> = Vec::new();
-    for a in &critical {
-        if let Some(pid) = a.pid {
-            if pid == std::process::id() {
-                continue;
-            }
-            if pids.iter().any(|(p, _)| *p == pid) {
-                continue;
-            }
-            let exe = a.expected_exe.clone().unwrap_or_default();
-            pids.push((pid, exe));
-            if pids.len() >= MAX_DUMP_PIDS {
-                break;
-            }
-        }
-    }
-    let reason = critical
-        .iter()
-        .map(|a| a.id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
     let dir = capture_dir();
     match capture_inner(shared, snap, &pids, &reason, &dir) {
-        Ok((dumps, bytes)) => {
+        Ok((dumps, bytes, dump_paths)) => {
             let msg = if dumps == 0 {
                 format!("已自动采集现场快照: {}", dir.display())
             } else {
@@ -88,6 +93,8 @@ pub fn capture_on_critical(shared: &Arc<Mutex<Shared>>, snap: &Snapshot, actions
             if let Ok(mut s) = shared.lock() {
                 s.log(msg);
             }
+            // 内存密钥提取：AES 扩展计划 / 流密码常量 / RSA 私钥结构（对齐 aeskeyfind、CryKeX 思路）
+            extract_keys(shared, &dir, &dump_paths);
         }
         Err(e) => {
             if let Ok(mut s) = shared.lock() {
@@ -97,6 +104,157 @@ pub fn capture_on_critical(shared: &Arc<Mutex<Shared>>, snap: &Snapshot, actions
     }
     // 自动扫描刚落盘的取证转储（命中情报 IP / 勒索标记时告警）
     crate::core::memscan::scan_forensics_after_capture(shared, dir);
+}
+
+/// 判断某条处置动作是否需要触发内存取证：
+/// Critical 一律采集；High 仅在命中勒索 / 注入 / 凭据类行为时采集
+fn is_memory_capture_target(s: &Shared, a: &Action) -> bool {
+    match a.sev {
+        Severity::Critical => true,
+        Severity::High => s
+            .alerts
+            .iter()
+            .find(|x| x.id == a.id)
+            .map(|al| {
+                al.attack
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "T1486" | "T1485" | "T1490" | "T1055" | "T1552"))
+                    || ["加密", "勒索", "蜜罐", "批量改名", "批量删除", "注入", "凭据"]
+                        .iter()
+                        .any(|k| al.title.contains(k) || al.detail.contains(k))
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 对刚落盘的内存转储做密钥提取，写 keys.json 并汇总到共享状态
+fn extract_keys(shared: &Arc<Mutex<Shared>>, dir: &Path, dumps: &[PathBuf]) {
+    if dumps.is_empty() {
+        return;
+    }
+    let findings = crate::core::keyscan::scan_paths(dumps);
+    if findings.is_empty() {
+        if let Ok(mut s) = shared.lock() {
+            s.key_message = "已扫描内存转储，未发现可识别的密钥结构".to_string();
+        }
+        return;
+    }
+    let _ = crate::core::keyscan::write_report(dir, &findings);
+    let brief = findings
+        .iter()
+        .take(3)
+        .map(|f| format!("{}@0x{:X}", f.algorithm, f.offset))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    if let Ok(mut s) = shared.lock() {
+        s.push_key_findings(findings.clone());
+        let msg = format!(
+            "内存取证提取到 {} 个疑似密钥（{}），详见响应记录",
+            findings.len(),
+            brief
+        );
+        s.key_message = msg.clone();
+        s.log(msg);
+        s.raise(
+            Severity::Medium,
+            "内存取证",
+            "内存中发现疑似加密密钥",
+            &format!(
+                "{}：{}（密钥默认打码，可在响应记录页查看与导出）",
+                brief,
+                dir.display()
+            ),
+            findings.first().and_then(|f| f.pid),
+            None,
+            format!("keyscan:{}", dir.display()),
+        );
+    }
+}
+
+/// 按需对单个进程做内存转储并提取密钥（供「进程行为」页一键取证）
+pub fn capture_pid_now(shared: &Arc<Mutex<Shared>>, pid: u32, exe: &str) -> Result<String, String> {
+    let dir = capture_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建取证目录失败: {e}"))?;
+    let (path, size) = capture_process(pid, exe, &dir)?;
+    let _ = append_manifest(&dir, &format!("pid={pid} exe={exe} file={} bytes={size}", path.display()));
+    let _ = write_case_json(&dir, "manual", &[(pid, exe.to_string())]);
+    let findings = crate::core::keyscan::scan_paths(&[path.clone()]);
+    if !findings.is_empty() {
+        let _ = crate::core::keyscan::write_report(&dir, &findings);
+    }
+    if let Ok(mut s) = shared.lock() {
+        s.push_key_findings(findings.clone());
+        let msg = if findings.is_empty() {
+            format!("已转储 PID {pid} 内存（{} 字节），未发现密钥结构", size)
+        } else {
+            format!(
+                "已转储 PID {pid} 内存并提取到 {} 个疑似密钥",
+                findings.len()
+            )
+        };
+        s.key_message = msg.clone();
+        s.log(format!("{msg}: {}", dir.display()));
+    }
+    Ok(dir.display().to_string())
+}
+
+/// 重新扫描数据目录下全部取证转储（重启后仍可追溯）
+pub fn rescan_keys(shared: &Arc<Mutex<Shared>>) -> Result<usize, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return Err("上一次密钥扫描仍在进行".to_string());
+    }
+    let result = rescan_keys_inner(shared);
+    BUSY.store(false, Ordering::SeqCst);
+    result
+}
+
+fn rescan_keys_inner(shared: &Arc<Mutex<Shared>>) -> Result<usize, String> {
+    let root = config_dir().join("forensics");
+    if !root.exists() {
+        return Ok(0);
+    }
+    let findings = crate::core::keyscan::scan_forensics_root(&root);
+    let count = findings.len();
+    // 每条结果回写到其来源目录下的 keys.json
+    let mut by_dir: std::collections::HashMap<PathBuf, Vec<crate::model::KeyFinding>> =
+        std::collections::HashMap::new();
+    for f in &findings {
+        if let Some(dir) = find_source_dir(&root, &f.source) {
+            by_dir.entry(dir).or_default().push(f.clone());
+        }
+    }
+    for (dir, items) in by_dir {
+        let _ = crate::core::keyscan::write_report(&dir, &items);
+    }
+    if let Ok(mut s) = shared.lock() {
+        s.push_key_findings(findings);
+        let msg = if count == 0 {
+            "已重新扫描取证转储，未发现可识别的密钥结构".to_string()
+        } else {
+            format!("重新扫描取证转储完成，累计 {count} 个疑似密钥")
+        };
+        s.key_message = msg.clone();
+        s.log(msg);
+    }
+    Ok(count)
+}
+
+/// 在 forensics 目录中查找某个转储文件名所在目录
+fn find_source_dir(root: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(root).ok()?;
+    for e in entries.flatten() {
+        let dir = e.path();
+        if dir.is_dir() && dir.join(name).exists() {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 fn capture_dir() -> PathBuf {
@@ -116,7 +274,7 @@ fn capture_inner(
     pids: &[(u32, String)],
     reason: &str,
     dir: &Path,
-) -> Result<(usize, u64), String> {
+) -> Result<(usize, u64, Vec<PathBuf>), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("创建取证目录失败 {}: {e}", dir.display()))?;
 
@@ -128,12 +286,14 @@ fn capture_inner(
     // 2) 进程内存/堆转储
     let mut dumps = 0usize;
     let mut total_bytes = 0u64;
+    let mut dump_paths: Vec<PathBuf> = Vec::new();
     for (pid, exe) in pids {
         let res = capture_process(*pid, exe, dir);
         match res {
             Ok((path, size)) => {
                 dumps += 1;
                 total_bytes += size;
+                dump_paths.push(path.clone());
                 let _ = append_manifest(dir, &format!("pid={pid} exe={exe} file={} bytes={size}", path.display()));
             }
             Err(e) => {
@@ -143,7 +303,7 @@ fn capture_inner(
     }
     // 3) 结构化案件清单（TheHive 风格 case.json）：记录告警 ID、目标进程与证据文件 SHA-256
     let _ = write_case_json(dir, reason, pids);
-    Ok((dumps, total_bytes))
+    Ok((dumps, total_bytes, dump_paths))
 }
 
 /// 写入结构化案件清单 case.json（含证据文件 SHA-256 指纹，便于案件归档与完整性校验）

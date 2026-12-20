@@ -687,6 +687,9 @@ struct Data {
     /// 保险箱托管业务运行状态与最近操作提示
     vault_states: Vec<VaultServiceState>,
     vault_message: String,
+    /// 内存取证提取到的疑似密钥与最近一次提取提示
+    key_findings: Vec<KeyFinding>,
+    key_message: String,
     /// ESF 原生 helper 连接与运行状态
     esf_native_status: String,
 }
@@ -768,6 +771,8 @@ pub struct RansomGuardApp {
     /// 保险箱受保护目录与白名单进程文本（每行一个）
     vault_dirs_text: String,
     vault_procs_text: String,
+    /// 内存密钥：已点开明文的密钥（算法+密钥串）集合，避免误展示
+    revealed_keys: HashSet<String>,
     /// 新增托管业务表单
     vault_new_name: String,
     vault_new_cmd: String,
@@ -844,6 +849,7 @@ impl RansomGuardApp {
             proc_view: ProcView::Overview,
             proc_icons: HashMap::new(),
             proc_icon_pending: HashSet::new(),
+            revealed_keys: HashSet::new(),
             proc_icon_loaded: Arc::new(Mutex::new(Vec::new())),
             proc_only_abnormal: false,
             proc_selected: None,
@@ -1291,6 +1297,8 @@ impl RansomGuardApp {
             virus_message: g.virus_message.clone(),
             vault_states: g.vault_states.clone(),
             vault_message: g.vault_message.clone(),
+            key_findings: g.key_findings.clone(),
+            key_message: g.key_message.clone(),
             esf_native_status: g.esf_native_status.clone(),
         }
     }
@@ -3864,6 +3872,30 @@ impl RansomGuardApp {
                         request = true;
                     }
                 }
+                if ui
+                    .add_enabled(
+                        parsed.is_some(),
+                        egui::Button::new(RichText::new("内存取证").size(11.5))
+                            .rounding(Rounding::same(7.0))
+                            .min_size(egui::vec2(0.0, 26.0)),
+                    )
+                    .on_hover_text("转储该进程内存并提取 AES / ChaCha / RSA 密钥材料，供解密与取证复盘")
+                    .clicked()
+                {
+                    if let Some(pid) = parsed {
+                        let shared = self.shared.clone();
+                        let exe = d
+                            .procs
+                            .iter()
+                            .find(|p| p.process_id == pid)
+                            .and_then(|p| p.executable_path.clone())
+                            .unwrap_or_default();
+                        std::thread::spawn(move || {
+                            let _ = crate::core::forensics::capture_pid_now(&shared, pid, &exe);
+                        });
+                        self.show_toast(format!("已开始转储 PID {pid} 内存并提取密钥"), false);
+                    }
+                }
             });
             ui.add_space(6.0);
             ui.label(
@@ -3890,6 +3922,48 @@ impl RansomGuardApp {
                 });
                 self.show_toast(format!("已开始采集 PID {pid} 的行为画像"), false);
             }
+        }
+
+        // 该进程的内存密钥：自动取证或手动转储后立即可见，可继续跟进
+        let pid_keys: Vec<KeyFinding> = d
+            .key_findings
+            .iter()
+            .filter(|f| f.pid == self.behavior_pid)
+            .take(4)
+            .cloned()
+            .collect();
+        if !pid_keys.is_empty() {
+            let mut copy: Option<String> = None;
+            card(ui, "内存密钥 · 该进程", |ui| {
+                for f in &pid_keys {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &f.algorithm, c_red());
+                        ui.label(
+                            RichText::new(if f.key_hex.is_empty() {
+                                "无密钥材料".to_string()
+                            } else {
+                                f.masked_key()
+                            })
+                            .size(11.0)
+                            .color(c_yellow()),
+                        );
+                        if ui.small_button("复制").clicked() {
+                            copy = Some(f.key_hex.clone());
+                        }
+                    });
+                    ui.label(
+                        RichText::new(&f.note)
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 185)),
+                    );
+                }
+            });
+            if let Some(key) = copy {
+                ui.output_mut(|o| o.copied_text = key);
+                self.show_toast("密钥已复制到剪贴板", false);
+            }
+            ui.add_space(8.0);
         }
 
         ui.add_space(8.0);
@@ -5604,6 +5678,7 @@ impl RansomGuardApp {
                 report.hit_canaries, report.total_hits
             )
         };
+        let mut jump_pid: Option<u32> = None;
         card(ui, &trace_title, |ui| {
             if report.hit_canaries == 0 {
                 ui.label(
@@ -5790,6 +5865,15 @@ impl RansomGuardApp {
                                 .truncate(true),
                         )
                         .on_hover_ui(|ui| canary_trace_tooltip(ui, c, action, &proc));
+                        if let Some(pid) = c.last_pid {
+                            if ui
+                                .small_button("定位")
+                                .on_hover_text("跳转到活动监视并选中该进程，可继续取证或挂起")
+                                .clicked()
+                            {
+                                jump_pid = Some(pid);
+                            }
+                        }
                     });
                 }
                 if hits.len() > 30 {
@@ -5805,6 +5889,10 @@ impl RansomGuardApp {
                 }
             });
         });
+        if let Some(pid) = jump_pid {
+            self.proc_selected = Some(pid);
+            self.tab = Tab::Process;
+        }
         ui.add_space(8.0);
         let filtered: Vec<&CanaryInfo> = d
             .canaries
@@ -5902,6 +5990,182 @@ impl RansomGuardApp {
         }
     }
 
+    /// 内存取证与密钥提取：AES 扩展计划 / 流密码常量 / RSA 私钥结构
+    ///
+    /// 参考开源实现：aeskeyfind、CryKeX（AES 密钥扩展反推）、rsakeyfind（ASN.1 私钥）、
+    /// bulk_extractor（算法常量定位）。密钥默认打码，只有显式点击才显示明文。
+    fn key_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let findings = d.key_findings.clone();
+        let message = d.key_message.clone();
+        let mut rescan = false;
+        let mut open_dir = false;
+        let mut export = false;
+        let mut copy: Option<String> = None;
+        let mut jump_pid: Option<u32> = None;
+        card(ui, "内存取证与密钥提取", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(format!("疑似密钥 {}", findings.len()))
+                        .size(12.0)
+                        .strong()
+                        .color(if findings.is_empty() { c_muted() } else { c_red() }),
+                );
+                let pids: HashSet<u32> = findings.iter().filter_map(|f| f.pid).collect();
+                if !pids.is_empty() {
+                    ui.label(
+                        RichText::new(format!("关联进程 {}", pids.len()))
+                            .size(11.5)
+                            .color(c_muted()),
+                    );
+                }
+                ui.label(
+                    RichText::new("严重/可疑告警自动转储后即时提取，重启后可重新扫描历史转储")
+                        .size(11.0)
+                        .color(c_muted()),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "判定依据：AES 密钥扩展逐字节校验（aeskeyfind 思路）、ChaCha/Salsa sigma 常量、ASN.1 RSA 私钥结构、SM4 FK 常量；密钥默认打码，仅用于本机自救",
+                )
+                .size(10.5)
+                .color(with_alpha(c_muted(), 205)),
+            );
+            if !message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&message).size(11.0).color(c_accent()));
+            }
+            if findings.is_empty() {
+                ui.label(
+                    RichText::new("暂无结果：等待下一次自动取证，或点击下方「重新扫描取证转储」")
+                        .size(11.5)
+                        .color(c_muted()),
+                );
+            }
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for f in findings.iter().take(6) {
+                    let id = format!("{}:{}", f.algorithm, f.key_hex);
+                    let revealed = self.revealed_keys.contains(&id);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        chip(ui, &f.algorithm, c_red());
+                        ui.label(
+                            RichText::new(format!("0x{:X}", f.offset))
+                                .size(10.5)
+                                .color(c_muted()),
+                        );
+                        let text = if f.key_hex.is_empty() {
+                            "无密钥材料".to_string()
+                        } else if revealed {
+                            f.key_hex.clone()
+                        } else {
+                            f.masked_key()
+                        };
+                        ui.label(
+                            RichText::new(text)
+                                .size(10.5)
+                                .color(if revealed { c_text() } else { c_yellow() }),
+                        );
+                        if !f.key_hex.is_empty() {
+                            if ui
+                                .small_button(if revealed { "隐藏" } else { "显示" })
+                                .on_hover_text("默认打码，避免密钥出现在截图或录屏中")
+                                .clicked()
+                            {
+                                if revealed {
+                                    self.revealed_keys.remove(&id);
+                                } else {
+                                    self.revealed_keys.insert(id.clone());
+                                }
+                            }
+                            if ui.small_button("复制").clicked() {
+                                copy = Some(f.key_hex.clone());
+                            }
+                        }
+                        if let Some(pid) = f.pid {
+                            if ui
+                                .small_button(format!("PID {pid}"))
+                                .on_hover_text("跳转到活动监视并定位该进程")
+                                .clicked()
+                            {
+                                jump_pid = Some(pid);
+                            }
+                        }
+                        if !f.source.is_empty() {
+                            ui.label(
+                                RichText::new(&f.source)
+                                    .size(10.0)
+                                    .color(with_alpha(c_muted(), 185)),
+                            );
+                        }
+                    });
+                    ui.label(
+                        RichText::new(&f.note)
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 185)),
+                    );
+                }
+                if findings.len() > 6 {
+                    ui.label(
+                        RichText::new(format!("仅显示最近 6 / {} 条，导出报告可看全部", findings.len()))
+                            .size(10.5)
+                            .color(c_muted()),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .button("重新扫描取证转储")
+                    .on_hover_text("扫描数据目录下全部 .dmp/.raw，重启后也能追溯历史案件")
+                    .clicked()
+                {
+                    rescan = true;
+                }
+                if ui.button("打开取证目录").clicked() {
+                    open_dir = true;
+                }
+                if ui
+                    .button("导出密钥报告")
+                    .on_hover_text("导出 JSON（含完整密钥），请仅在可信设备上保存")
+                    .clicked()
+                {
+                    export = true;
+                }
+            });
+        });
+        if let Some(key) = copy {
+            ui.output_mut(|o| o.copied_text = key);
+            self.show_toast("密钥已复制到剪贴板", false);
+        }
+        if let Some(pid) = jump_pid {
+            self.proc_selected = Some(pid);
+            self.tab = Tab::Process;
+        }
+        if rescan {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                let _ = crate::core::forensics::rescan_keys(&shared);
+            });
+            self.show_toast("已开始重新扫描取证转储", false);
+        }
+        if open_dir {
+            let dir = crate::config::config_dir().join("forensics");
+            let _ = std::fs::create_dir_all(&dir);
+            crate::platform::reveal_path(&dir.display().to_string());
+        }
+        if export {
+            match export_key_report(&findings) {
+                Ok(path) => self.show_toast_file("已导出密钥报告", path.as_str()),
+                Err(e) => self.show_toast(&format!("导出失败: {e}"), true),
+            }
+        }
+    }
+
     fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {
         eyebrow(
             ui,
@@ -5923,6 +6187,7 @@ impl RansomGuardApp {
             );
         });
         ui.add_space(8.0);
+        self.key_card(ui, d);
         // 应急处置：中毒后结束进程、隔离文件、停用自启动并回滚可信副本
         if self.remediation_plan.is_none() {
             self.remediation_plan = Some(remediate::plan(&self.shared));
@@ -6434,12 +6699,12 @@ impl RansomGuardApp {
                 );
                 checkbox(ui,
                     &mut self.settings_draft.auto_forensics,
-                    "严重告警自动采集现场与进程内存（在自动处置前转储，保存到数据目录 forensics/）",
+                    "严重告警与可疑高危行为自动采集现场与进程内存，并提取内存密钥（保存到数据目录 forensics/）",
                 );
             });
             ui.label(
                 RichText::new(
-                    "自动处置仅作用于严重级别告警；挂起与结束互斥，挂起后可在活动监视中恢复或再结束",
+                    "自动处置仅作用于严重级别告警；内存取证覆盖严重告警与勒索/注入/凭据类高危行为，转储后会按 aeskeyfind 思路提取 AES / ChaCha / RSA 密钥材料",
                 )
                 .size(11.0)
                 .color(c_muted()),
@@ -9765,23 +10030,6 @@ impl RansomGuardApp {
                     .inner_margin(egui::Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
-                // 侧栏骷髅水印：先铺底再画导航；仅在风险 100% 时出现，避免日常界面过于阴森
-                let panel = ui.max_rect();
-                if panel.height() > 420.0
-                    && d.risk >= 100
-                    && theme::current_kind() == theme::ThemeKind::Abyss
-                {
-                    let size = (panel.width() * 0.44).clamp(60.0, 96.0);
-                    draw_skull(
-                        &ui.painter_at(panel),
-                        egui::Rect::from_center_size(
-                            // 从底边探出半个头，既像宣传图的边缘装饰，也不压住导航文字
-                            egui::pos2(panel.center().x, panel.bottom() - size * 0.34),
-                            egui::vec2(size, size * 1.12),
-                        ),
-                        with_alpha(c_accent(), 20),
-                    );
-                }
                 ui.horizontal(|ui| {
                     ui.add_space(2.0);
                     brand(ui);
@@ -14053,6 +14301,27 @@ fn eyebrow(ui: &mut egui::Ui, text: &str, color: Color32) {
     });
 }
 
+/// 导出当前会话提取到的密钥报告（含完整密钥），默认落在取证目录
+fn export_key_report(findings: &[KeyFinding]) -> Result<String, String> {
+    let dir = crate::config::config_dir().join("forensics");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    let path = dir.join(format!(
+        "keys-{}.json",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    let doc = serde_json::json!({
+        "kind": "memory_key_recovery_export",
+        "created_at": chrono::Local::now().to_rfc3339(),
+        "platform": crate::platform::platform_name(),
+        "count": findings.len(),
+        "findings": findings.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+        "notice": "密钥材料仅用于本机数据自救；请勿外传",
+    });
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("序列化失败: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("写入失败: {e}"))?;
+    Ok(path.display().to_string())
+}
+
 /// 大屏背景：深色底 + 细网格 + 柔光晕（网格与光晕跟随主题，避免红色主题里泛蓝）
 fn draw_big_bg(p: &egui::Painter, rect: egui::Rect, t: f32) {
     p.rect_filled(rect, Rounding::same(0.0), c_bg());
@@ -15468,6 +15737,7 @@ mod layout_tests {
             virus_key_input: String::new(),
             vault_dirs_text: String::new(),
             vault_procs_text: String::new(),
+            revealed_keys: HashSet::new(),
             vault_new_name: String::new(),
             vault_new_cmd: String::new(),
             vault_new_args: String::new(),

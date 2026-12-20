@@ -172,9 +172,11 @@ bash scripts/package-release.sh --no-build   # 打包时自动用 pki/ 下的证
 | **ESF 内核拦截（macOS）** | 随包分发的 `RansomGuardESF`（Swift + EndpointSecurity）订阅 `AUTH_OPEN` 写模式 / `AUTH_CREATE` / `AUTH_TRUNCATE` / `AUTH_RENAME` / `AUTH_UNLINK`，按保险箱目录、进程白名单、诱饵特征与勒索后缀在**内核态直接返回 deny**；helper 读取数据目录 `esf_policy.json`，以 NDJSON 回传连接状态与拦截事件（告警分类「保险箱」，ATT&CK T1486），「防护设置」页展示 helper 路径 / entitlement / 运行状态并支持一键启停；helper 需 Apple 特批 entitlement 且以 root 运行，缺失时保留轮询监控兜底；CLI `--esf-native [--json] [--seconds N]` 前台探活与事件流诊断，`--esf-status [--json]` 输出平台 / helper / entitlement / 运行状态 |
 | **Windows minifilter（骨架）** | `drivers/windows/RansomGuardMinifilter` 提供 WDK 驱动骨架：`IRP_MJ_CREATE` 写/删除与 `IRP_MJ_SET_INFORMATION` 改名/删除/截断预处理，按注册表策略（保险箱目录 / 进程白名单 / 诱饵前缀 / 勒索后缀）返回 `STATUS_ACCESS_DENIED`，并通过通信端口上报拦截事件；`install-minifilter.ps1` 从 `config.json` 下发策略并 `fltmc load`，`uninstall-minifilter.ps1` 卸载；驱动需自行用 WDK 构建并完成 Microsoft 驱动签名，未安装时由轮询监控兜底 |
 | **SQLite 事件存储** | 可选开启（默认）：告警、确认状态与自动处置结果写入 `events.db`（WAL 模式），重启后恢复最近告警并延续编号，按保留天数（默认 30 天，可配 1–365）启动与手动清理过期事件，数据库异常自动回退内存并提示状态 |
-| **主题色开关** | 内置深空蓝（默认）/ 极光青 / 暗夜紫 / 暖阳琥珀 / 浅色明亮 5 套配色，设置页主题卡片与顶栏快捷按钮即时切换，保存后持久化到配置 |
+| **主题色开关** | 内置深空蓝（默认）/ 极光青 / 暗夜紫 / 暖阳琥珀 / 深渊红 / 浅色明亮 6 套配色，设置页主题卡片与顶栏快捷按钮即时切换，保存后持久化到配置 |
 | **进程内存扫描** | Windows `ReadProcessMemory` / macOS `mach_vm_read_overwrite` 双编码（ASCII + UTF-16LE）扫描，取证转储同样适用 |
-| **自动取证** | 严重告警在自动处置**之前**落盘快照：Windows `MiniDumpWriteDump` 完整进程内存，macOS `sample` 调用栈，生成带 SHA-256 的 `case.json` 案件清单 |
+| **自动取证** | 严重告警与「勒索 / 注入 / 凭据」类可疑高危行为在自动处置**之前**落盘快照：Windows `MiniDumpWriteDump` 完整进程内存，macOS `sample` 调用栈，生成带 SHA-256 的 `case.json` 案件清单 |
+| **内存密钥提取** | 转储后自动扫描加密密钥并推算算法：按 aeskeyfind / CryKeX 思路用 AES 11/13/15 轮密钥扩展逐字节反推原始密钥、识别 ChaCha20 / Salsa20 sigma 常量、按 ASN.1 DER / PEM 结构定位 RSA 私钥、用 SM4 FK 常量判断国密实现；结果写入 `keys.json`，响应记录页默认打码展示、可显示 / 复制 / 导出 JSON，支持重启后「重新扫描取证转储」追溯历史案件，进程行为页可对指定 PID 一键「内存取证」 |
+| **蜜罐溯源定位** | 攻击画像与时间线记录攻击进程 PID、命令行、操作类型、命中时间与诱饵分类，命中行支持「定位」直接跳转活动监视选中该进程，继续挂起 / 结束 / 取证 |
 | **外发通知** | 高危 / 严重告警（含威胁情报命中）异步推送钉钉 / 企业微信 Markdown 机器人，可选推送情报同步新增摘要，设置页支持模板本地预览与测试消息 |
 | **自动处置** | 仅严重告警：结束进程（Windows `taskkill /F /T`、macOS `kill -9`）与封禁出站 IP（`netsh advfirewall` / `route -blackhole`），Decision + Bouncer TTL 到期自动解除 |
 | **审计哈希链** | 告警、处置、配置变更写入 `audit.log`，每行携带覆盖上一行哈希的 SHA-256 链，`--verify-audit` 离线校验篡改、删除与重排 |
