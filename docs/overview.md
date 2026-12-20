@@ -62,6 +62,7 @@
 | 家族识别 | `--family [--dir 目录] [--package] [--json]` | 按加密后缀、勒索信文件名与正文片段匹配内置家族库，输出候选家族得分、证据与解密器 / 执法渠道建议；`--package` 打包勒索信与加密文件头部到 `families/samples-<时间戳>/` |
 | 备份与快照检查 | `--backup-check [--dir 目录] [--json]` | 只读枚举 Time Machine 本地快照 / VSS 卷影副本，检测云同步目录版本历史入口，按「快照 → 云版本历史 → 外部备份」输出还原优先级建议 |
 | DLL 劫持检测 | `--dll-hijack [--dir 目录] [--json]` | 手写 PE 导出表解析：与系统 DLL 同名但不在 System32 / SysWOW64、导出 ≥4 且转发占比 ≥80% 的 proxy DLL 均判为命中；Windows 上补查 Authenticode 签名（未校验时输出 `null`），报告写 `dllhijack/report.json` |
+| 登录与开机审计 | `--security-audit [--json]` | 读取开机时刻与运行时长、在线会话、最近登录 / 开关机记录与失败登录次数（macOS `sysctl` / `who` / `last` / `log show`，Windows PowerShell / `query user` / 安全日志 4625），权限不足时输出 `null` 并写明原因，报告写 `security-audit/report.json` |
 | 看门狗 | `--watchdog` | 拉起自身（去掉 `--watchdog` 参数）；主进程退出码非 0 时写审计日志并 3 秒后重启，退出码 0 时看门狗退出；安装后由计划任务 / launchd 兜底拉起 |
 | 安装向导 | `ransom-guard-setup`（Windows `ransom-guard-setup.exe` / macOS `Ransom Guard Installer.app`） | egui 图形化安装向导：选择安装位置、注册开机自启 / 后台守护（Windows 计划任务 SYSTEM + 失败重启；macOS LaunchDaemon `KeepAlive`），后台调用 `scripts/install-windows.ps1` / `scripts/install-macos.sh` 并实时显示进度与日志 |
 | 远程面板 | `--mode panel --control URL [--token T]` | 只访问 Control HTTP/JSON 接口；`--check` 输出总览/Agent/告警/策略漂移/Hunt/命令/审计摘要；无 `--check` 启动 egui 集群视图（只读展示漂移、Hunt、命令与审计） |
@@ -97,6 +98,8 @@
 | `model/backup.rs` | 备份检查结果模型：`SnapshotItem`（来源、类型、时间、设备或快照名）、`CloudHint`（服务、路径、版本历史提示）、`BackupReport`（平台、检查命令、失败原因、监控目录、快照、云目录、结论）与 JSON 归档 |
 | `core/dllhijack.rs` | DLL 劫持 / proxy DLL 检测：手写最小 PE 解析（DOS 头 `e_lfanew`、`PE\0\0`、COFF、可选头 Magic 0x10B / 0x20B、数据目录第 0 项导出表、节表 RVA → 文件偏移），逐条读导出地址表并把落在导出目录范围内的条目判为转发、读出 `DLL.Func` 字符串；判定只出两类结论（同名系统 DLL 但不在 System32 / SysWOW64、导出 ≥4 且转发占比 ≥80% 的 proxy，全转发到系统 DLL 时升级为高危），解析失败时仅在同名系统 DLL 时给出命中；静态扫描默认目录（临时目录 / AppData / 下载 / 启动目录）与监控目录，`scan_in` 写 `dllhijack/report.json`，Windows 上对前 10 条命中用 `Get-AuthenticodeSignature` 补查签名（失败保持 `null`），实时入口 `on_dll_finding` / `on_dll_write` 仅在 Windows 由文件监控在 DLL 落盘时调用并带 T1574.001 标签告警（macOS 不加载 DLL，静态扫描仍可离线分析，避免无关告警） |
 | `model/dllhijack.rs` | DLL 劫持检测结果模型：`DllFinding`（路径、文件名、目录、判定类型与中文展示名、级别、证据、导出数、转发数、转发目标、签名状态 `Option<bool>`、补充说明）与 `DllHijackReport`（扫描目录、解析数、跳过数、命中、报告路径、结论）及 JSON 归档 |
+| `core/sysaudit.rs` | 系统安全审计：macOS 解析 `sysctl -n kern.boottime` 取开机秒数并换算本地时间与运行时长、`who` 取在线会话、`last -20` 解析登录 / 仍在线 / 重启 / 关机记录、`log show --last 24h` 按失败认证关键字计数；Windows 用 PowerShell 取 `LastBootUpTime` 转 RFC3339、`query user` 取在线会话、安全日志 4625 统计失败登录（被拒绝时记录「需要管理员权限」）；命令失败一律写 `probe_note`，报告写 `security-audit/report.json` |
+| `model/sysaudit.rs` | 登录与开机审计结果模型：`AuditSession`（用户、终端、原始时间与时长描述、状态）与 `SysAuditReport`（平台、开机时刻与 Unix 秒、运行时长、在线用户、会话、失败登录 `Option<usize>`、统计窗口、权限说明、报告路径）及 JSON 归档 |
 | `model/keystream.rs` | 已知明文结果模型：`ReuseHit`（复用文件、明文格式、置信度、依据、预览、已恢复字节）、`EcbStat` / `EcbHit`（块数、唯一块、重复块、占比）、`IvHit`（首块与复用文件列表）、`KnownPlainAnalysis`（keystream 长度 / 周期 / 偏移 / 命中 / 恢复数 / 报告路径）与 JSON 归档 |
 | `model/recover.rs` | 试解结果模型：`CipherOp`（算法、模式、密钥、IV / nonce 来源、计数器、剥离长度、RC4 drop）可重放单层解密，`RecoveryLayer` 记录该层置信度与验证依据，`RecoveryResult` 汇总层链、明文格式、明文头十六进制与预览、证据说明与 JSON 归档 |
 | `core/correlate.rs` | 事件关联流水线 `build_chains`：将告警按同 PID（7200 秒）、父子 / 同进程树（3600 秒）、同 IP（1800 秒）与无 PID 文件事件（60 秒）串联为 `FlowChain`（事件 A → B → C），节点保留 PID 与从告警详情提取的路径，供事件流向页、快捷处置与大屏拓扑展示 |

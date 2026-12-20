@@ -709,6 +709,10 @@ struct Data {
     dllhijack_message: String,
     dllhijack_findings: Vec<DllFinding>,
     dllhijack_scanned: usize,
+    /// 系统安全审计（登录 / 开机 / 失败登录）
+    sysaudit: Option<SysAuditReport>,
+    sysaudit_message: String,
+    sysaudit_running: bool,
     /// ESF 原生 helper 连接与运行状态
     esf_native_status: String,
 }
@@ -1340,6 +1344,9 @@ impl RansomGuardApp {
             dllhijack_message: g.dllhijack_message.clone(),
             dllhijack_findings: g.dllhijack_findings.clone(),
             dllhijack_scanned: g.dllhijack_scanned,
+            sysaudit: g.sysaudit.clone(),
+            sysaudit_message: g.sysaudit_message.clone(),
+            sysaudit_running: g.sysaudit_running,
             esf_native_status: g.esf_native_status.clone(),
         }
     }
@@ -5217,6 +5224,10 @@ impl RansomGuardApp {
         });
         ui.add_space(8.0);
 
+        // 登录与开机审计：谁在什么时间登录、机器何时启动、失败登录次数
+        self.sysaudit_card(ui, d);
+        ui.add_space(8.0);
+
         let (auto_patch_enabled, auto_patch_interval) = {
             let s = self.shared.lock().unwrap();
             (
@@ -6924,6 +6935,156 @@ impl RansomGuardApp {
             }
         });
         self.show_toast("已开始扫描 DLL 劫持", false);
+    }
+
+    /// 登录与开机审计：开机时刻、在线会话、最近登录/开关机记录与失败登录
+    fn sysaudit_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let report = d.sysaudit.clone();
+        let message = d.sysaudit_message.clone();
+        let running = d.sysaudit_running;
+        let mut run = false;
+        card(ui, "登录与开机审计", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                match report.as_ref() {
+                    Some(r) => {
+                        match &r.boot {
+                            Some(boot) => {
+                                ui.label(
+                                    RichText::new(format!("开机 {boot}"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(c_accent()),
+                                );
+                                ui.label(
+                                    RichText::new(format!("已运行 {}", r.uptime))
+                                        .size(11.0)
+                                        .color(c_muted()),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("开机时间未取到")
+                                        .size(11.5)
+                                        .color(c_muted()),
+                                );
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!("在线 {} 人", r.current_users.len()))
+                                .size(11.5)
+                                .color(c_green()),
+                        );
+                        let (label, color) = match r.failures {
+                            Some(0) => ("失败登录 0 次".to_string(), c_green()),
+                            Some(n) => (format!("失败登录 {n} 次"), c_red()),
+                            None => ("失败登录未取到".to_string(), c_muted()),
+                        };
+                        ui.label(RichText::new(label).size(11.5).color(color));
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(
+                                "尚未采集：查看开机时间、谁在什么时间登录过、以及失败登录次数",
+                            )
+                            .size(11.5)
+                            .color(c_muted()),
+                        );
+                    }
+                }
+            });
+            if let Some(r) = report.as_ref() {
+                if !r.current_users.is_empty() {
+                    ui.label(
+                        RichText::new(format!("当前会话: {}", r.current_users.join("、")))
+                            .size(10.5)
+                            .color(c_text()),
+                    );
+                }
+            }
+            if ui
+                .add_enabled(
+                    !running,
+                    egui::Button::new(if running { "采集中…" } else { "开始审计" }),
+                )
+                .on_hover_text(
+                    "只读读取 sysctl kern.boottime、who、last 与系统失败认证日志（Windows 走 PowerShell / 安全日志）",
+                )
+                .clicked()
+            {
+                run = true;
+            }
+            if !message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&message).size(11.0).color(c_accent()));
+            }
+            if let Some(r) = report.as_ref() {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for s in r.sessions.iter().take(6) {
+                        let color = match s.status.as_str() {
+                            "在线" => c_green(),
+                            "重启" | "关机" => c_yellow(),
+                            _ => c_muted(),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            chip(ui, &s.status, color);
+                            ui.label(RichText::new(&s.user).size(10.5).color(c_text()));
+                            ui.label(
+                                RichText::new(&s.tty)
+                                    .size(10.0)
+                                    .color(with_alpha(c_muted(), 200)),
+                            );
+                            ui.label(
+                                RichText::new(&s.time)
+                                    .size(10.0)
+                                    .color(with_alpha(c_muted(), 180)),
+                            );
+                        });
+                    }
+                    if !r.probe_note.is_empty() {
+                        ui.label(
+                            RichText::new(&r.probe_note)
+                                .size(10.0)
+                                .color(with_alpha(c_yellow(), 200)),
+                        );
+                    }
+                    if let Some(p) = r.report.as_ref() {
+                        ui.label(
+                            RichText::new(format!("报告: {}", p.display()))
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 170)),
+                        );
+                    }
+                });
+            }
+        });
+        if !run {
+            return;
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.sysaudit_running {
+                return;
+            }
+            s.sysaudit_running = true;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let result = crate::core::sysaudit::run_from_ui();
+            let mut s = shared.lock().unwrap();
+            match result {
+                Ok(r) => {
+                    s.sysaudit_message = r.message.clone();
+                    s.log(r.message.clone());
+                    s.sysaudit = Some(r);
+                }
+                Err(e) => s.sysaudit_message = format!("安全审计失败: {e}"),
+            }
+            s.sysaudit_running = false;
+        });
+        self.show_toast("已开始安全审计", false);
     }
 
     fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {

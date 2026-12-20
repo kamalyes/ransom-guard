@@ -29,6 +29,7 @@ pub mod respond;
 pub mod sandbox;
 pub mod selfprotect;
 pub mod store;
+pub mod sysaudit;
 pub mod trial;
 pub mod update;
 pub mod util;

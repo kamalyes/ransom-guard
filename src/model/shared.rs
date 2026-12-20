@@ -158,6 +158,12 @@ pub struct Shared {
     pub dllhijack_findings: Vec<crate::model::DllFinding>,
     /// 最近一次静态扫描解析的 DLL 数
     pub dllhijack_scanned: usize,
+    /// 最近一次系统安全审计（登录 / 开机 / 失败登录）
+    pub sysaudit: Option<crate::model::SysAuditReport>,
+    /// 安全审计状态提示
+    pub sysaudit_message: String,
+    /// 安全审计是否进行中
+    pub sysaudit_running: bool,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -269,6 +275,9 @@ impl Shared {
             dllhijack_message: String::new(),
             dllhijack_findings: Vec::new(),
             dllhijack_scanned: 0,
+            sysaudit: None,
+            sysaudit_message: String::new(),
+            sysaudit_running: false,
             seen: HashSet::new(),
             next_id,
         };

@@ -9,7 +9,8 @@ use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
     backup, collect, detect, dllhijack, esf, esf_native, family, hunt, intel, intel_scan, keystream,
-    license, memscan, patch, remediate, sandbox, selfprotect, trial, update, vault, virusdb, watch,
+    license, memscan, patch, remediate, sandbox, selfprotect, sysaudit, trial, update, vault,
+    virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -280,6 +281,45 @@ fn run_backup_check(shared: &Arc<Mutex<Shared>>, dir: Option<&str>, json: bool) 
             1
         }
     }
+}
+
+/// 命令行系统安全审计：开机时间、登录会话与失败登录
+fn run_sysaudit(json: bool) -> i32 {
+    let r = sysaudit::run();
+    if json {
+        match serde_json::to_string_pretty(&r.to_json()) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("序列化安全审计结果失败: {e}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    println!(
+        "audit platform={} boot={} uptime={} users={} failures={}",
+        r.platform,
+        r.boot.clone().unwrap_or_else(|| "未知".to_string()),
+        r.uptime,
+        r.current_users.len(),
+        r.failures
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "未取到".to_string())
+    );
+    if !r.current_users.is_empty() {
+        println!("当前会话: {}", r.current_users.join("、"));
+    }
+    for s in &r.sessions {
+        println!("[会话] {}", s.summary());
+    }
+    println!("{}", r.message);
+    if !r.probe_note.is_empty() {
+        println!("说明: {}", r.probe_note);
+    }
+    if let Some(p) = &r.report {
+        println!("报告: {}", p.display());
+    }
+    0
 }
 
 /// 命令行 DLL 劫持检测：解析 PE 导出表，识别同名系统 DLL 与 proxy DLL
@@ -776,6 +816,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let family_package = args.iter().any(|a| a == "--package");
     let backup_mode = args.iter().any(|a| a == "--backup-check");
     let dll_mode = args.iter().any(|a| a == "--dll-hijack");
+    let sysaudit_mode = args.iter().any(|a| a == "--security-audit");
     let activity_mode = args.iter().any(|a| a == "--activity");
     let canary_report = args.iter().any(|a| a == "--canary-report");
     let intel_check = args.iter().any(|a| a == "--intel-check");
@@ -794,6 +835,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || family_mode
         || backup_mode
         || dll_mode
+        || sysaudit_mode
         || activity_mode
         || canary_report
         || intel_check
@@ -1206,6 +1248,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             family_package,
             args.iter().any(|a| a == "--json"),
         ));
+    }
+
+    // --security-audit [--json]：登录 / 开机 / 失败登录审计后退出
+    if sysaudit_mode {
+        std::process::exit(run_sysaudit(args.iter().any(|a| a == "--json")));
     }
 
     // --dll-hijack [--dir 目录] [--json]：检测同名系统 DLL 与 proxy DLL 后退出
