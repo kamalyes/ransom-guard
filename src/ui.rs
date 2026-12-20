@@ -961,6 +961,14 @@ impl RansomGuardApp {
                 next_at: Instant::now(),
             });
             app.doc_shot_apply(0);
+            // 截图模式提前跑一次快速审计，保证「安全自检」页的审计指标块有内容
+            {
+                let audit = crate::core::sysaudit::run_with(false);
+                if let Ok(mut g) = app.shared.lock() {
+                    g.sysaudit_message = audit.message.clone();
+                    g.sysaudit = Some(audit);
+                }
+            }
             // 截图模式提前采集本进程行为画像，保证「进程行为」页面有完整内容
             let pid = std::process::id();
             app.behavior_pid = Some(pid);
@@ -6942,125 +6950,220 @@ impl RansomGuardApp {
         let report = d.sysaudit.clone();
         let message = d.sysaudit_message.clone();
         let running = d.sysaudit_running;
-        let mut run = false;
+        let mut run_fast = false;
+        let mut run_deep = false;
         card(ui, "登录与开机审计", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                match report.as_ref() {
-                    Some(r) => {
-                        match &r.boot {
-                            Some(boot) => {
-                                ui.label(
-                                    RichText::new(format!("开机 {boot}"))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(c_accent()),
-                                );
-                                ui.label(
-                                    RichText::new(format!("已运行 {}", r.uptime))
-                                        .size(11.0)
-                                        .color(c_muted()),
-                                );
-                            }
-                            None => {
-                                ui.label(
-                                    RichText::new("开机时间未取到")
-                                        .size(11.5)
-                                        .color(c_muted()),
-                                );
-                            }
-                        }
-                        ui.label(
-                            RichText::new(format!("在线 {} 人", r.current_users.len()))
-                                .size(11.5)
-                                .color(c_green()),
-                        );
-                        let (label, color) = match r.failures {
-                            Some(0) => ("失败登录 0 次".to_string(), c_green()),
-                            Some(n) => (format!("失败登录 {n} 次"), c_red()),
-                            None => ("失败登录未取到".to_string(), c_muted()),
-                        };
-                        ui.label(RichText::new(label).size(11.5).color(color));
-                    }
-                    None => {
-                        ui.label(
-                            RichText::new(
-                                "尚未采集：查看开机时间、谁在什么时间登录过、以及失败登录次数",
-                            )
-                            .size(11.5)
-                            .color(c_muted()),
-                        );
-                    }
-                }
-            });
-            if let Some(r) = report.as_ref() {
-                if !r.current_users.is_empty() {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if running {
                     ui.label(
-                        RichText::new(format!("当前会话: {}", r.current_users.join("、")))
-                            .size(10.5)
-                            .color(c_text()),
+                        RichText::new("● 采集中")
+                            .size(11.0)
+                            .strong()
+                            .color(c_yellow()),
                     );
                 }
-            }
-            if ui
-                .add_enabled(
-                    !running,
-                    egui::Button::new(if running { "采集中…" } else { "开始审计" }),
-                )
-                .on_hover_text(
-                    "只读读取 sysctl kern.boottime、who、last 与系统失败认证日志（Windows 走 PowerShell / 安全日志）",
-                )
-                .clicked()
-            {
-                run = true;
-            }
+                ui.label(
+                    RichText::new("谁在什么时间登录、机器何时启动、有没有失败登录")
+                        .size(10.5)
+                        .color(with_alpha(c_muted(), 205)),
+                );
+            });
+            ui.add_space(4.0);
+
+            // 四个指标块：开机时刻 / 已运行 / 在线会话 / 失败登录
+            let tiles: [(&str, String, Color32, String); 4] = match report.as_ref() {
+                Some(r) => [
+                    (
+                        "开机时刻",
+                        r.boot.clone().unwrap_or_else(|| "未取到".to_string()),
+                        if r.boot.is_some() { c_accent() } else { c_muted() },
+                        r.platform.clone(),
+                    ),
+                    ("已运行", r.uptime.clone(), c_text(), "距本次开机".to_string()),
+                    (
+                        "在线会话",
+                        format!("{} 人", r.current_users.len()),
+                        if r.current_users.is_empty() { c_muted() } else { c_green() },
+                        if r.current_users.is_empty() {
+                            "当前无登录".to_string()
+                        } else {
+                            r.current_users.join("、")
+                        },
+                    ),
+                    (
+                        "失败登录",
+                        match r.failures {
+                            Some(n) => format!("{n} 次"),
+                            None => "未统计".to_string(),
+                        },
+                        match r.failures {
+                            Some(0) => c_green(),
+                            Some(_) => c_red(),
+                            None => c_muted(),
+                        },
+                        r.failure_window.clone(),
+                    ),
+                ],
+                None => [
+                    ("开机时刻", "—".to_string(), c_muted(), "尚未采集".to_string()),
+                    ("已运行", "—".to_string(), c_muted(), "尚未采集".to_string()),
+                    ("在线会话", "—".to_string(), c_muted(), "尚未采集".to_string()),
+                    ("失败登录", "—".to_string(), c_muted(), "尚未采集".to_string()),
+                ],
+            };
+            audit_kpi_row(ui, &tiles);
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if ui
+                    .add_enabled(
+                        !running,
+                        egui::Button::new(
+                            RichText::new("快速审计").size(11.5).strong().color(c_accent()),
+                        )
+                        .rounding(Rounding::same(7.0))
+                        .min_size(egui::vec2(0.0, 26.0)),
+                    )
+                    .on_hover_text("只读读取开机时间、在线会话与登录 / 开关机记录，通常 1 秒内完成")
+                    .clicked()
+                {
+                    run_fast = true;
+                }
+                if ui
+                    .add_enabled(
+                        !running,
+                        egui::Button::new(RichText::new("深度统计").size(11.5))
+                            .rounding(Rounding::same(7.0))
+                            .min_size(egui::vec2(0.0, 26.0)),
+                    )
+                    .on_hover_text(
+                        "额外读取统一日志 / 安全日志，统计 24 小时内失败登录；日志量大时可能需要数十秒",
+                    )
+                    .clicked()
+                {
+                    run_deep = true;
+                }
+            });
+
             if !message.is_empty() {
-                ui.add_space(2.0);
+                ui.add_space(4.0);
                 ui.label(RichText::new(&message).size(11.0).color(c_accent()));
             }
-            if let Some(r) = report.as_ref() {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for s in r.sessions.iter().take(6) {
-                        let color = match s.status.as_str() {
-                            "在线" => c_green(),
-                            "重启" | "关机" => c_yellow(),
-                            _ => c_muted(),
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            chip(ui, &s.status, color);
-                            ui.label(RichText::new(&s.user).size(10.5).color(c_text()));
-                            ui.label(
-                                RichText::new(&s.tty)
-                                    .size(10.0)
-                                    .color(with_alpha(c_muted(), 200)),
-                            );
-                            ui.label(
-                                RichText::new(&s.time)
-                                    .size(10.0)
-                                    .color(with_alpha(c_muted(), 180)),
-                            );
-                        });
-                    }
-                    if !r.probe_note.is_empty() {
-                        ui.label(
-                            RichText::new(&r.probe_note)
+
+            let Some(r) = report.as_ref() else {
+                return;
+            };
+            if r.sessions.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("没有可展示的登录记录（wtmp 可能已被清理或需要更高权限）")
+                        .size(10.5)
+                        .color(c_muted()),
+                );
+                return;
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("最近登录与开关机")
+                        .size(10.5)
+                        .strong()
+                        .color(with_alpha(c_muted(), 215)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("共 {} 条 · 最新在前", r.sessions.len()))
+                            .size(9.0)
+                            .color(with_alpha(c_muted(), 160)),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            // 列表表头：与下面每行固定列宽对齐
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_sized(
+                    [6.0, 12.0],
+                    egui::Label::new(RichText::new("").size(9.0)),
+                );
+                ui.add_sized(
+                    [46.0, 12.0],
+                    egui::Label::new(RichText::new("状态").size(9.0).color(with_alpha(c_muted(), 150))),
+                );
+                ui.add_sized(
+                    [92.0, 12.0],
+                    egui::Label::new(RichText::new("用户").size(9.0).color(with_alpha(c_muted(), 150))),
+                );
+                ui.add_sized(
+                    [74.0, 12.0],
+                    egui::Label::new(RichText::new("终端").size(9.0).color(with_alpha(c_muted(), 150))),
+                );
+                ui.label(RichText::new("时间与时长").size(9.0).color(with_alpha(c_muted(), 150)));
+            });
+            ui.add_space(1.0);
+            for s in r.sessions.iter().take(6) {
+                let (color, dot) = match s.status.as_str() {
+                    "在线" => (c_green(), "在线"),
+                    "重启" => (c_yellow(), "重启"),
+                    "关机" => (c_yellow(), "关机"),
+                    _ => (with_alpha(c_muted(), 190), "退出"),
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    // 左侧状态条：用细竖线 + 圆点表示时间线
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.circle_filled(rect.center(), 2.6, color);
+                    ui.add_sized(
+                        [46.0, 16.0],
+                        egui::Label::new(RichText::new(dot).size(10.0).color(color)),
+                    );
+                    ui.add_sized(
+                        [92.0, 16.0],
+                        egui::Label::new(RichText::new(&s.user).size(10.5).color(c_text()))
+                            .truncate(true),
+                    );
+                    ui.add_sized(
+                        [74.0, 16.0],
+                        egui::Label::new(
+                            RichText::new(&s.tty)
                                 .size(10.0)
-                                .color(with_alpha(c_yellow(), 200)),
-                        );
-                    }
-                    if let Some(p) = r.report.as_ref() {
-                        ui.label(
-                            RichText::new(format!("报告: {}", p.display()))
+                                .color(with_alpha(c_muted(), 200)),
+                        )
+                        .truncate(true),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&s.time)
                                 .size(10.0)
-                                .color(with_alpha(c_muted(), 170)),
-                        );
-                    }
+                                .monospace()
+                                .color(with_alpha(c_muted(), 180)),
+                        )
+                        .truncate(true),
+                    );
                 });
             }
+            if !r.probe_note.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(&r.probe_note)
+                        .size(9.5)
+                        .color(with_alpha(c_yellow(), 195)),
+                );
+            }
+            if let Some(p) = r.report.as_ref() {
+                ui.add_space(1.0);
+                ui.label(
+                    RichText::new(format!("报告 {}", p.display()))
+                        .size(9.0)
+                        .color(with_alpha(c_muted(), 140)),
+                );
+            }
         });
-        if !run {
+        if !run_fast && !run_deep {
             return;
         }
         {
@@ -7070,21 +7173,45 @@ impl RansomGuardApp {
             }
             s.sysaudit_running = true;
         }
+        let deep = run_deep;
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let result = crate::core::sysaudit::run_from_ui();
-            let mut s = shared.lock().unwrap();
-            match result {
-                Ok(r) => {
-                    s.sysaudit_message = r.message.clone();
-                    s.log(r.message.clone());
-                    s.sysaudit = Some(r);
+            // 无论成功、失败还是 panic，都必须解除「采集中」，否则按钮会一直禁用
+            struct RunningGuard(Arc<Mutex<Shared>>);
+            impl Drop for RunningGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut s) = self.0.lock() {
+                        s.sysaudit_running = false;
+                        if s.sysaudit_message.is_empty() {
+                            s.sysaudit_message = "安全审计未返回结果，请重试".to_string();
+                        }
+                    }
                 }
-                Err(e) => s.sysaudit_message = format!("安全审计失败: {e}"),
             }
-            s.sysaudit_running = false;
+            let _guard = RunningGuard(shared.clone());
+            match crate::core::sysaudit::run_from_ui(deep) {
+                Ok(r) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.sysaudit_message = r.message.clone();
+                        s.log(r.message.clone());
+                        s.sysaudit = Some(r);
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.sysaudit_message = format!("安全审计失败: {e}");
+                    }
+                }
+            }
         });
-        self.show_toast("已开始安全审计", false);
+        self.show_toast(
+            if deep {
+                "已开始深度审计（失败登录统计可能较慢）"
+            } else {
+                "已开始快速审计"
+            },
+            false,
+        );
     }
 
     fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {
@@ -15158,6 +15285,45 @@ fn stat_card(
     let click = resp.response.interact(egui::Sense::click());
     hover_hint(ui, &click, 12.0);
     click.clicked()
+}
+
+/// 四个审计指标块：等宽、圆角、细描边，数值突出、标签弱化
+fn audit_kpi_row(ui: &mut egui::Ui, tiles: &[(&str, String, Color32, String); 4]) {
+    let gap = 8.0;
+    let total = ui.available_width();
+    let w = ((total - gap * 3.0) / 4.0).max(96.0);
+    // 外层用 top_down，避免 Frame 继承 horizontal 布局把标签与数值压成一行
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (label, value, color, hint) in tiles {
+            egui::Frame::none()
+                .fill(with_alpha(c_card2(), 230))
+                .rounding(Rounding::same(10.0))
+                .stroke(Stroke::new(1.0_f32, with_alpha(c_border(), 200)))
+                .inner_margin(egui::Margin::symmetric(11.0, 9.0))
+                .show(ui, |ui| {
+                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                        ui.set_width(w - 22.0);
+                        ui.set_min_height(40.0);
+                        ui.label(RichText::new(*label).size(10.0).color(c_muted()));
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(value).size(16.0).strong().color(*color),
+                            )
+                            .truncate(true),
+                        );
+                        ui.add_space(1.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(hint).size(9.0).color(with_alpha(c_muted(), 165)),
+                            )
+                            .truncate(true),
+                        );
+                    });
+                });
+        }
+    });
 }
 
 /// 可点击标签：hover 时加亮描边并显示手型光标

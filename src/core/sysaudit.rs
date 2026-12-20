@@ -33,18 +33,22 @@ pub fn audit_dir() -> PathBuf {
 }
 
 /// 执行一次审计并写报告（阻塞调用，界面需放在后台线程）
-pub fn run() -> SysAuditReport {
+///
+/// `deep` 为真时额外统计失败登录：macOS 的 `log show` 在日志量大时要跑数十秒，
+/// 所以默认跳过，只给出「未统计」而不是假装 0 次
+pub fn run_with(deep: bool) -> SysAuditReport {
     let mut r = SysAuditReport {
         platform: crate::platform::platform_name().to_string(),
         failure_window: FAILURE_WINDOW.to_string(),
         ..Default::default()
     };
     #[cfg(target_os = "macos")]
-    collect_macos(&mut r);
+    collect_macos(&mut r, deep);
     #[cfg(target_os = "windows")]
-    collect_windows(&mut r);
+    collect_windows(&mut r, deep);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let _ = deep;
         r.probe_note
             .push_str("当前平台未实现登录与开机审计（仅 macOS / Windows）");
     }
@@ -54,18 +58,35 @@ pub fn run() -> SysAuditReport {
     r
 }
 
+/// 快速审计：开机时刻、在线会话、登录与开关机记录
+pub fn run() -> SysAuditReport {
+    run_with(false)
+}
+
+/// 深度审计：在快速审计基础上统计失败登录
+pub fn run_deep() -> SysAuditReport {
+    run_with(true)
+}
+
 /// 界面入口：带全局忙标志，避免重复并发采集
-pub fn run_from_ui() -> Result<SysAuditReport, String> {
+///
+/// 用 RAII 保证忙标志一定复位：即使外部命令或序列化 panic，也不会让下次点击永远返回「仍在进行」
+pub fn run_from_ui(deep: bool) -> Result<SysAuditReport, String> {
+    struct BusyGuard;
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+    }
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err("上一次安全审计仍在进行".to_string());
     }
-    let r = run();
-    BUSY.store(false, Ordering::SeqCst);
-    Ok(r)
+    let _guard = BusyGuard;
+    Ok(run_with(deep))
 }
 
 #[cfg(target_os = "macos")]
-fn collect_macos(r: &mut SysAuditReport) {
+fn collect_macos(r: &mut SysAuditReport, deep: bool) {
     match run_cmd("/usr/sbin/sysctl", &["-n", "kern.boottime"]) {
         Ok(out) => match parse_boottime_sec(&out) {
             Some(sec) => {
@@ -87,27 +108,33 @@ fn collect_macos(r: &mut SysAuditReport) {
         Ok(out) => r.sessions = parse_last(&out),
         Err(e) => r.probe_note.push_str(&format!("读取登录记录失败: {e}；")),
     }
-    // 失败认证：log show 受隐私设置影响，取不到时不填数字
-    let predicate = "eventMessage CONTAINS[c] \"failed to authenticate\" OR eventMessage CONTAINS[c] \"authentication failure\"";
-    match run_cmd(
-        "/usr/bin/log",
-        &[
-            "show",
-            "--last",
-            "24h",
-            "--style",
-            "compact",
-            "--predicate",
-            predicate,
-        ],
-    ) {
-        Ok(out) => r.failures = Some(count_failures(&out)),
-        Err(e) => r.probe_note.push_str(&format!("读取失败登录失败: {e}；")),
+    if !deep {
+        r.probe_note
+            .push_str("失败登录未统计：精确统计需读取统一日志并可能耗时数十秒，可点「深度统计」；");
+        return;
+    }
+    // 失败认证：log show 输出体量极大，交给 grep -c 只取行数，并限制超时长度
+    // predicate 为常量，拼接进 sh -c 不含外部输入
+    let script = format!(
+        "/usr/bin/log show --last 24h --style compact --predicate '{}' | /usr/bin/grep -c .",
+        "eventMessage CONTAINS[c] \"failed to authenticate\" OR eventMessage CONTAINS[c] \"authentication failure\""
+    );
+    match run_cmd_timeout("/bin/sh", &["-c", &script], 45) {
+        Ok(out) => match out.trim().parse::<usize>() {
+            Ok(n) => r.failures = Some(n),
+            // 输出不可解析时不假装 0 次，如实写进说明
+            Err(_) => r
+                .probe_note
+                .push_str("失败登录统计未返回可解析结果（log show 受限或为空）；"),
+        },
+        Err(e) => r
+            .probe_note
+            .push_str(&format!("读取失败登录失败: {e}；")),
     }
 }
 
 #[cfg(target_os = "windows")]
-fn collect_windows(r: &mut SysAuditReport) {
+fn collect_windows(r: &mut SysAuditReport, deep: bool) {
     if let Ok(out) = run_cmd(
         "powershell",
         &[
@@ -133,22 +160,27 @@ fn collect_windows(r: &mut SysAuditReport) {
         Ok(out) => r.current_users = parse_query_user(&out),
         Err(e) => r.probe_note.push_str(&format!("query user 不可用: {e}；")),
     }
-    // 失败登录：安全日志 4625，需要管理员权限
-    let script = "try { (Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddHours(-24)} -ErrorAction Stop | Measure-Object).Count } catch { 'DENIED' }";
-    match run_cmd(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-    ) {
-        Ok(out) => {
-            let text = out.trim();
-            if text == "DENIED" {
-                r.probe_note
-                    .push_str("读取安全日志 4625 需要管理员权限，失败登录未统计；");
-            } else {
-                r.failures = text.parse::<usize>().ok();
+    if deep {
+        // 失败登录：安全日志 4625，需要管理员权限
+        let script = "try { (Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625; StartTime=(Get-Date).AddHours(-24)} -ErrorAction Stop | Measure-Object).Count } catch { 'DENIED' }";
+        match run_cmd(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", script],
+        ) {
+            Ok(out) => {
+                let text = out.trim();
+                if text == "DENIED" {
+                    r.probe_note
+                        .push_str("读取安全日志 4625 需要管理员权限，失败登录未统计；");
+                } else {
+                    r.failures = text.parse::<usize>().ok();
+                }
             }
+            Err(e) => r.probe_note.push_str(&format!("读取失败登录失败: {e}；")),
         }
-        Err(e) => r.probe_note.push_str(&format!("读取失败登录失败: {e}；")),
+    } else {
+        r.probe_note
+            .push_str("失败登录未统计：精确统计需读取安全日志 4625（需管理员），可点「深度统计」；");
     }
     r.probe_note
         .push_str("Windows 历史登录明细需读取安全日志 4624，本版本仅统计在线会话与失败登录；");
@@ -306,6 +338,42 @@ fn run_cmd(path: &str, args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// 带超时的命令：超时直接结束子进程并返回错误，避免采集线程无限挂起
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn run_cmd_timeout(path: &str, args: &[&str], secs: u64) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{path}: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{path} 超时 {secs} 秒未返回，已终止"));
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => return Err(format!("{path} 等待失败: {e}")),
+        }
+    }
+    let mut buf = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        let _ = out.read_to_string(&mut buf);
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]

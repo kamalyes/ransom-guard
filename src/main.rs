@@ -283,9 +283,9 @@ fn run_backup_check(shared: &Arc<Mutex<Shared>>, dir: Option<&str>, json: bool) 
     }
 }
 
-/// 命令行系统安全审计：开机时间、登录会话与失败登录
-fn run_sysaudit(json: bool) -> i32 {
-    let r = sysaudit::run();
+/// 命令行系统安全审计：开机时间、登录会话与失败登录（--deep 才统计失败登录）
+fn run_sysaudit(deep: bool, json: bool) -> i32 {
+    let r = sysaudit::run_with(deep);
     if json {
         match serde_json::to_string_pretty(&r.to_json()) {
             Ok(text) => println!("{text}"),
@@ -304,7 +304,7 @@ fn run_sysaudit(json: bool) -> i32 {
         r.current_users.len(),
         r.failures
             .map(|n| n.to_string())
-            .unwrap_or_else(|| "未取到".to_string())
+            .unwrap_or_else(|| "未统计".to_string())
     );
     if !r.current_users.is_empty() {
         println!("当前会话: {}", r.current_users.join("、"));
@@ -1250,9 +1250,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    // --security-audit [--json]：登录 / 开机 / 失败登录审计后退出
+    // --security-audit [--deep] [--json]：登录 / 开机 / 失败登录审计后退出
     if sysaudit_mode {
-        std::process::exit(run_sysaudit(args.iter().any(|a| a == "--json")));
+        std::process::exit(run_sysaudit(
+            args.iter().any(|a| a == "--deep"),
+            args.iter().any(|a| a == "--json"),
+        ));
     }
 
     // --dll-hijack [--dir 目录] [--json]：检测同名系统 DLL 与 proxy DLL 后退出
