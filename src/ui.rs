@@ -713,6 +713,14 @@ struct Data {
     sysaudit: Option<SysAuditReport>,
     sysaudit_message: String,
     sysaudit_running: bool,
+    /// C3RB3R 应急恢复与证据封存结果
+    rescue_message: String,
+    rescue_footer: Option<crate::model::RescueFooterReport>,
+    rescue_decrypt: Option<crate::model::RescueDecryptReport>,
+    rescue_scan: Option<crate::model::RescueKeyScanReport>,
+    seal_report: Option<crate::model::SealReport>,
+    seal_verify: Option<crate::model::SealVerifyReport>,
+    indicator_report: Option<crate::model::IndicatorReport>,
     /// ESF 原生 helper 连接与运行状态
     esf_native_status: String,
 }
@@ -803,6 +811,18 @@ pub struct RansomGuardApp {
     ks_cipher: String,
     /// 家族识别：待研判目录（留空用首个监控目录）
     family_dir: String,
+    /// C3RB3R 应急恢复输入：副本路径 / 副本根目录 / 主材料 / 会话标记 / 期望 SHA-256 / 内存转储 / 指示器文件
+    rescue_copy: String,
+    rescue_root: String,
+    rescue_master: String,
+    rescue_marker: String,
+    rescue_expected_sha: String,
+    rescue_dump: String,
+    indicator_path: String,
+    /// 证据封存输入：源目录 / 新目标目录 / 待校验封存目录
+    seal_source: String,
+    seal_dest: String,
+    seal_verify_dir: String,
     /// 新增托管业务表单
     vault_new_name: String,
     vault_new_cmd: String,
@@ -883,6 +903,16 @@ impl RansomGuardApp {
             ks_plain: String::new(),
             ks_cipher: String::new(),
             family_dir: String::new(),
+            rescue_copy: String::new(),
+            rescue_root: String::new(),
+            rescue_master: String::new(),
+            rescue_marker: String::new(),
+            rescue_expected_sha: String::new(),
+            rescue_dump: String::new(),
+            indicator_path: String::new(),
+            seal_source: String::new(),
+            seal_dest: String::new(),
+            seal_verify_dir: String::new(),
             proc_icon_loaded: Arc::new(Mutex::new(Vec::new())),
             proc_only_abnormal: false,
             proc_selected: None,
@@ -1358,6 +1388,13 @@ impl RansomGuardApp {
             sysaudit: g.sysaudit.clone(),
             sysaudit_message: g.sysaudit_message.clone(),
             sysaudit_running: g.sysaudit_running,
+            rescue_message: g.rescue_message.clone(),
+            rescue_footer: g.rescue_footer.clone(),
+            rescue_decrypt: g.rescue_decrypt.clone(),
+            rescue_scan: g.rescue_scan.clone(),
+            seal_report: g.seal_report.clone(),
+            seal_verify: g.seal_verify.clone(),
+            indicator_report: g.indicator_report.clone(),
             esf_native_status: g.esf_native_status.clone(),
         }
     }
@@ -6457,6 +6494,541 @@ impl RansomGuardApp {
         }
     }
 
+    /// C3RB3R / .L0CK3D 应急恢复：588 字节尾部布局、严格副本解密、内存密钥候选与固定指示器
+    fn rescue_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let footer = d.rescue_footer.clone();
+        let decrypt = d.rescue_decrypt.clone();
+        let scan = d.rescue_scan.clone();
+        let indicators = d.indicator_report.clone();
+        let message = d.rescue_message.clone();
+        let mut inspect = false;
+        let mut run_decrypt = false;
+        let mut run_scan = false;
+        let mut run_indicators = false;
+        card(ui, "C3RB3R / .L0CK3D 应急恢复", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new("588 字节尾部 · ChaCha8 · 严格副本解密")
+                        .size(12.0)
+                        .strong()
+                        .color(c_accent()),
+                );
+                if let Some(f) = &footer {
+                    ui.label(
+                        RichText::new(format!(
+                            "标记 {} · {}（{}）· 原大小 {} · 加密 {} 字节",
+                            f.marker,
+                            f.mode_label(),
+                            f.mode,
+                            f.original_size,
+                            f.expected_encrypted_bytes
+                        ))
+                        .size(11.0)
+                        .color(c_green()),
+                    );
+                }
+                if let Some(r) = &decrypt {
+                    chip(
+                        ui,
+                        if r.verified() { "SHA-256 已验证" } else { "仅密钥记录校验" },
+                        if r.verified() { c_green() } else { c_yellow() },
+                    );
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "先止住加密并保全内存，再在独立副本上检查尾部布局与解密：拒绝 0x21 诱饵、追加/截断、符号链接、硬链接与已有输出；失败自动清理本次输出",
+                )
+                .size(10.5)
+                .color(with_alpha(c_muted(), 205)),
+            );
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("密文副本").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rescue_copy)
+                        .desired_width(220.0)
+                        .hint_text("/path/to/file.L0CK3D"),
+                );
+                if ui
+                    .button("检查尾部布局")
+                    .on_hover_text("只读检查末尾 588 字节，输出版本标记、模式与加密区间")
+                    .clicked()
+                {
+                    inspect = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("副本根目录").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rescue_root)
+                        .desired_width(180.0)
+                        .hint_text("仅包含恢复副本的目录"),
+                );
+                ui.label(RichText::new("主材料文件").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rescue_master)
+                        .desired_width(180.0)
+                        .hint_text("48 字节 IV16 + AES-key32"),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("会话标记").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rescue_marker)
+                        .desired_width(120.0)
+                        .hint_text("8 位十六进制"),
+                );
+                ui.label(RichText::new("期望 SHA-256").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rescue_expected_sha)
+                        .desired_width(260.0)
+                        .hint_text("可选：已知原件的 64 位十六进制"),
+                );
+                if ui
+                    .button("解密副本")
+                    .on_hover_text("流式解密到新文件；提供期望 SHA-256 时做完整内容比对")
+                    .clicked()
+                {
+                    run_decrypt = true;
+                }
+            });
+            if let Some(f) = &footer {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "尾部检查：{} 段加密区间 · 尾部 SHA-256 {} · {}",
+                        f.encrypted_ranges.len(),
+                        &f.footer_sha256[..f.footer_sha256.len().min(16)],
+                        f.validation
+                    ))
+                    .size(10.0)
+                    .color(with_alpha(c_muted(), 200)),
+                );
+            }
+            if let Some(r) = &decrypt {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    chip(
+                        ui,
+                        if r.verified() { "完整内容已验证" } else { "待独立验证" },
+                        if r.verified() { c_green() } else { c_yellow() },
+                    );
+                    ui.label(
+                        RichText::new(format!("{} 字节 · SHA-256 {}", r.bytes, &r.sha256[..16.min(r.sha256.len())]))
+                            .size(10.5)
+                            .color(c_text()),
+                    );
+                    if !r.format_hint.is_empty() {
+                        ui.label(RichText::new(&r.format_hint).size(10.0).color(c_accent()));
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "输出 {} · 计数器消耗 {} 块 · 验证口径 {}",
+                        r.output.display(),
+                        r.cipher_blocks_consumed,
+                        r.verification
+                    ))
+                    .size(10.0)
+                    .color(with_alpha(c_muted(), 200)),
+                );
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("内存转储 / RAM 副本").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rescue_dump)
+                        .desired_width(260.0)
+                        .hint_text("已保存的进程转储、hiberfil、swap 或 RAM 镜像"),
+                );
+                if ui
+                    .button("扫描密钥候选")
+                    .on_hover_text("提取 AES-256 master 候选与 ChaCha8 状态候选；原始密钥只写入私有文件")
+                    .clicked()
+                {
+                    run_scan = true;
+                }
+            });
+            if let Some(s) = &scan {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    chip(ui, &format!("master {}", s.masters()), c_yellow());
+                    chip(ui, &format!("ChaCha8 状态 {}", s.states()), c_yellow());
+                    ui.label(
+                        RichText::new(format!("已扫描 {} 字节", s.bytes_scanned))
+                            .size(10.5)
+                            .color(c_muted()),
+                    );
+                });
+                for c in s.candidates.iter().take(3) {
+                    ui.label(
+                        RichText::new(c.summary())
+                            .size(10.0)
+                            .color(with_alpha(c_muted(), 200)),
+                    );
+                    if !c.file.is_empty() {
+                        ui.label(
+                            RichText::new(format!("主材料文件: {}", c.file))
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 180)),
+                        );
+                    }
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("固定指示器文件").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.indicator_path)
+                        .desired_width(260.0)
+                        .hint_text("已保存的转储 / 日志 / 样本副本"),
+                );
+                if ui
+                    .button("扫描固定指示器")
+                    .on_hover_text("查找 PLUGIN_VALUE_END、LD_PRELOAD、libgld、l0ck.enc 等固定线索，报告写入私有目录")
+                    .clicked()
+                {
+                    run_indicators = true;
+                }
+            });
+            if let Some(r) = &indicators {
+                let mut counts: HashMap<&str, usize> = HashMap::new();
+                for h in &r.hits {
+                    *counts.entry(h.marker.as_str()).or_insert(0) += 1;
+                }
+                let mut items: Vec<(&str, usize)> = counts.into_iter().collect();
+                items.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    chip(ui, &format!("命中 {}", r.hits.len()), c_yellow());
+                    for (marker, count) in items.iter().take(4) {
+                        ui.label(
+                            RichText::new(format!("{marker} ×{count}"))
+                                .size(10.0)
+                                .color(with_alpha(c_muted(), 200)),
+                        );
+                    }
+                });
+            }
+            if !message.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&message).size(11.0).color(c_accent()));
+            }
+        });
+
+        let shared = self.shared.clone();
+        if inspect {
+            let path = self.rescue_copy.trim().to_string();
+            if path.is_empty() {
+                self.show_toast("请先填写密文副本路径", true);
+            } else {
+                match crate::core::rescue::inspect_copy(std::path::Path::new(&path)) {
+                    Ok(r) => {
+                        if self.rescue_marker.trim().is_empty() || self.rescue_marker.trim().len() != 8 {
+                            self.rescue_marker = r.marker.clone();
+                        }
+                        if let Ok(mut s) = shared.lock() {
+                            s.log(format!("C3RB3R 布局检查完成: {}", r.summary()));
+                            s.set_rescue_footer(&r);
+                        }
+                        self.show_toast("尾部布局检查完成", false);
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = shared.lock() {
+                            s.rescue_message = format!("布局检查失败: {e}");
+                        }
+                        self.show_toast(&format!("布局检查失败: {e}"), true);
+                    }
+                }
+            }
+        }
+        if run_decrypt {
+            let copy = self.rescue_copy.trim().to_string();
+            let root = self.rescue_root.trim().to_string();
+            let master = self.rescue_master.trim().to_string();
+            let expected_sha = self.rescue_expected_sha.trim().to_string();
+            if copy.is_empty() || root.is_empty() || master.is_empty() {
+                self.show_toast("请填写密文副本、副本根目录与主材料文件", true);
+            } else {
+                // 未手动填写或格式不合法时，自动做一次只读布局检查以绑定本副本标记
+                let mut marker_ok = true;
+                if self.rescue_marker.trim().len() != 8 {
+                    match crate::core::rescue::inspect_copy(std::path::Path::new(&copy)) {
+                        Ok(r) => self.rescue_marker = r.marker,
+                        Err(e) => {
+                            self.show_toast(&format!("无法读取会话标记: {e}"), true);
+                            self.rescue_marker.clear();
+                            marker_ok = false;
+                        }
+                    }
+                }
+                let marker_text = self.rescue_marker.trim().to_string();
+                if !marker_ok {
+                    // 布局检查失败时不继续解密，toast 已提示原因
+                } else if let Err(e) = crate::core::rescue::footer::parse_marker(&marker_text) {
+                    self.show_toast(&e, true);
+                } else {
+                    let out_dir = crate::config::config_dir().join("rescue").join("restored");
+                    let _ = std::fs::create_dir_all(&out_dir);
+                    let name = std::path::Path::new(&copy)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("restored.bin");
+                    let output = out_dir.join(format!(
+                        "restored-{}-{}",
+                        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                        name
+                    ));
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let marker = match crate::core::rescue::footer::parse_marker(&marker_text) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.rescue_message = format!("会话标记错误: {e}");
+                                }
+                                return;
+                            }
+                        };
+                        let expected = if expected_sha.is_empty() {
+                            None
+                        } else {
+                            Some(expected_sha.as_str())
+                        };
+                        let req = crate::core::rescue::DecryptRequest {
+                            copy_root: std::path::Path::new(&root),
+                            input_copy: std::path::Path::new(&copy),
+                            master_file: std::path::Path::new(&master),
+                            output: &output,
+                            expected_marker: marker,
+                            expected_sha256: expected,
+                        };
+                        match crate::core::rescue::decrypt_copy(&req) {
+                            Ok(r) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.log(format!("C3RB3R 副本解密: {}", r.summary()));
+                                    s.set_rescue_decrypt(&r);
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.rescue_message = format!("副本解密失败: {e}");
+                                }
+                            }
+                        }
+                    });
+                    self.show_toast("已开始严格副本解密，结果见响应记录", false);
+                }
+            }
+        }
+        if run_scan {
+            let dump = self.rescue_dump.trim().to_string();
+            if dump.is_empty() {
+                self.show_toast("请填写内存转储或 RAM 副本路径", true);
+            } else {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    match crate::core::rescue::scan_saved_file(std::path::Path::new(&dump), None) {
+                        Ok(r) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.log(r.message.clone());
+                                s.set_rescue_scan(&r);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.rescue_message = format!("密钥候选扫描失败: {e}");
+                            }
+                        }
+                    }
+                });
+                self.show_toast("已开始扫描 C3RB3R 密钥候选", false);
+            }
+        }
+        if run_indicators {
+            let path = self.indicator_path.trim().to_string();
+            if path.is_empty() {
+                self.show_toast("请填写待扫描文件路径", true);
+            } else {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    match crate::core::rescue::indicators::scan_saved_file(
+                        std::path::Path::new(&path),
+                        crate::core::rescue::indicators::DEFAULT_MAX_PER_MARKER,
+                        None,
+                    ) {
+                        Ok(r) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.log(format!(
+                                    "固定指示器扫描 {}：命中 {} 条",
+                                    r.file.display(),
+                                    r.hits.len()
+                                ));
+                                s.set_indicator_report(&r);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.rescue_message = format!("固定指示器扫描失败: {e}");
+                            }
+                        }
+                    }
+                });
+                self.show_toast("已开始固定指示器扫描", false);
+            }
+        }
+    }
+
+    /// 证据封存与校验：复制并读回逐文件校验，写入 SEAL.json + SEAL.sha256
+    fn seal_card(&mut self, ui: &mut egui::Ui, d: &Data) {
+        let report = d.seal_report.clone();
+        let verify = d.seal_verify.clone();
+        let mut run_seal = false;
+        let mut run_verify = false;
+        card(ui, "证据封存与校验", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new("逐文件 SHA-256 · 读回校验 · SEAL.json + SEAL.sha256")
+                        .size(12.0)
+                        .strong()
+                        .color(c_accent()),
+                );
+                ui.label(
+                    RichText::new("符号链接与特殊文件只记录元数据，不跟随、不复制；目标必须是新目录")
+                        .size(10.5)
+                        .color(with_alpha(c_muted(), 205)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("源目录").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.seal_source)
+                        .desired_width(220.0)
+                        .hint_text("/path/to/quiescent-evidence"),
+                );
+                ui.label(RichText::new("新目标目录").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.seal_dest)
+                        .desired_width(220.0)
+                        .hint_text("必须不存在"),
+                );
+                if ui
+                    .button("封存证据")
+                    .on_hover_text("复制到新目录，逐文件读回校验并生成封存清单")
+                    .clicked()
+                {
+                    run_seal = true;
+                }
+            });
+            if let Some(r) = &report {
+                ui.label(
+                    RichText::new(format!(
+                        "最近封存：{} 个文件 / {} 字节（跳过 {} 个非普通文件）· 清单 SHA-256 {} · {}",
+                        r.files,
+                        r.bytes,
+                        r.skipped,
+                        &r.manifest_sha256[..16.min(r.manifest_sha256.len())],
+                        r.destination.display()
+                    ))
+                    .size(10.5)
+                    .color(c_green()),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("已封存目录").size(11.0).color(c_muted()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.seal_verify_dir)
+                        .desired_width(320.0)
+                        .hint_text("包含 SEAL.json 与 SEAL.sha256 的目录"),
+                );
+                if ui
+                    .button("校验封存")
+                    .on_hover_text("核对清单摘要并逐文件重新计算 SHA-256")
+                    .clicked()
+                {
+                    run_verify = true;
+                }
+            });
+            if let Some(v) = &verify {
+                ui.label(
+                    RichText::new(format!(
+                        "最近校验：{} 个文件一致（元数据项 {} 个）· 清单 SHA-256 {}",
+                        v.verified_files,
+                        v.skipped,
+                        &v.manifest_sha256[..16.min(v.manifest_sha256.len())]
+                    ))
+                    .size(10.5)
+                    .color(c_green()),
+                );
+            }
+        });
+        let shared = self.shared.clone();
+        if run_seal {
+            let source = self.seal_source.trim().to_string();
+            let dest = self.seal_dest.trim().to_string();
+            if source.is_empty() || dest.is_empty() {
+                self.show_toast("请填写源目录与新目标目录", true);
+            } else {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    match crate::core::rescue::seal_evidence(
+                        std::path::Path::new(&source),
+                        std::path::Path::new(&dest),
+                    ) {
+                        Ok(r) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.log(r.message.clone());
+                                s.set_seal_report(&r);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.rescue_message = format!("证据封存失败: {e}");
+                            }
+                        }
+                    }
+                });
+                self.show_toast("已开始证据封存", false);
+            }
+        }
+        if run_verify {
+            let dir = self.seal_verify_dir.trim().to_string();
+            if dir.is_empty() {
+                self.show_toast("请填写已封存目录路径", true);
+            } else {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    match crate::core::rescue::verify_seal(std::path::Path::new(&dir)) {
+                        Ok(r) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.log(r.message.clone());
+                                s.set_seal_verify(&r);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.rescue_message = format!("封存校验失败: {e}");
+                            }
+                        }
+                    }
+                });
+                self.show_toast("已开始证据封存校验", false);
+            }
+        }
+    }
+
     /// 已知明文 / keystream 复用：用「历史明文 + 当前密文」推导 keystream 并定位复用文件
     fn known_plaintext_card(&mut self, ui: &mut egui::Ui, d: &Data) {
         let hits = d.ks_hits.clone();
@@ -7239,12 +7811,16 @@ impl RansomGuardApp {
         });
         ui.add_space(8.0);
         self.key_card(ui, d);
+        // C3RB3R / .L0CK3D 应急恢复：尾部布局检查、严格副本解密、内存候选与固定指示器
+        self.rescue_card(ui, d);
         // 已知明文 / keystream 复用：历史明文 + 当前密文 → 整批解出复用文件
         self.known_plaintext_card(ui, d);
         // 家族识别与解密器匹配：后缀 + 勒索信 → 解密器 / 执法渠道建议
         self.family_card(ui, d);
         // 备份与快照检查：可用快照优先于任何解密尝试
         self.backup_card(ui, d);
+        // 证据封存：逐文件 SHA-256 读回校验 + 封存清单校验
+        self.seal_card(ui, d);
         // DLL 劫持 / proxy DLL：同名系统 DLL 与转发导出为主的侧载 DLL
         self.dll_card(ui, d);
         // 应急处置：中毒后结束进程、隔离文件、停用自启动并回滚可信副本
@@ -16848,6 +17424,16 @@ mod layout_tests {
             ks_plain: String::new(),
             ks_cipher: String::new(),
             family_dir: String::new(),
+            rescue_copy: String::new(),
+            rescue_root: String::new(),
+            rescue_master: String::new(),
+            rescue_marker: String::new(),
+            rescue_expected_sha: String::new(),
+            rescue_dump: String::new(),
+            indicator_path: String::new(),
+            seal_source: String::new(),
+            seal_dest: String::new(),
+            seal_verify_dir: String::new(),
             vault_new_name: String::new(),
             vault_new_cmd: String::new(),
             vault_new_args: String::new(),

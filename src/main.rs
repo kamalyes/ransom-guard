@@ -9,8 +9,8 @@ use ransom_guard::core::audit::{append_audit, canary_trace_to_json, verify_audit
 use ransom_guard::core::respond::bouncer;
 use ransom_guard::core::{
     backup, collect, detect, dllhijack, esf, esf_native, family, hunt, intel, intel_scan, keystream,
-    license, memscan, patch, remediate, sandbox, selfprotect, sysaudit, trial, update, vault,
-    virusdb, watch,
+    license, memscan, patch, remediate, rescue, sandbox, selfprotect, sysaudit, trial, update,
+    vault, virusdb, watch,
 };
 use ransom_guard::model::*;
 use ransom_guard::{platform, ui};
@@ -658,6 +658,248 @@ fn print_activity_top(acts: &[ProcActivity], top_n: usize) {
     }
 }
 
+/// 打印 JSON 结果；序列化失败返回 1
+fn print_json_or_fail(value: &serde_json::Value, what: &str) -> i32 {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(e) => {
+            eprintln!("序列化{what}失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行：C3RB3R / .L0CK3D 副本 588 字节 EOF 尾部布局检查
+fn run_rescue_inspect(path: Option<&str>, json: bool) -> i32 {
+    let Some(path) = path else {
+        eprintln!("用法: ransom-guard --rescue-inspect <密文副本> [--json]");
+        return 2;
+    };
+    match rescue::inspect_copy(std::path::Path::new(path)) {
+        Ok(r) => {
+            if json {
+                return print_json_or_fail(&r.to_json(), "布局检查结果");
+            }
+            println!(
+                "rescue inspect path={} layout=reviewed-588-byte-EOF marker={} mode={}({}) original_size={} encrypted_bytes={} ranges={}",
+                r.path.display(),
+                r.marker,
+                r.mode,
+                r.mode_label(),
+                r.original_size,
+                r.expected_encrypted_bytes,
+                r.encrypted_ranges.len()
+            );
+            for seg in &r.encrypted_ranges {
+                println!("[区间] offset={} length={}", seg.offset, seg.length);
+            }
+            println!("footer_sha256={}", r.footer_sha256);
+            println!("{}", r.validation);
+            0
+        }
+        Err(e) => {
+            eprintln!("布局检查失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行：严格副本解密（独占输出、会话标记绑定、可选已知原件 SHA-256 验证）
+#[allow(clippy::too_many_arguments)]
+fn run_rescue_decrypt(
+    copy_root: Option<&str>,
+    input_copy: Option<&str>,
+    master_file: Option<&str>,
+    output: Option<&str>,
+    marker: Option<&str>,
+    expected_sha: Option<&str>,
+    json: bool,
+) -> i32 {
+    let (Some(copy_root), Some(input_copy), Some(master_file), Some(output), Some(marker)) =
+        (copy_root, input_copy, master_file, output, marker)
+    else {
+        eprintln!(
+            "用法: ransom-guard --rescue-decrypt --copy-root <副本根目录> --input-copy <密文副本> --master-file <48字节主材料> --output <新文件> --marker <8位十六进制> [--expected-sha256 <64位十六进制>] [--json]"
+        );
+        return 2;
+    };
+    let expected_marker = match rescue::footer::parse_marker(marker) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let req = rescue::DecryptRequest {
+        copy_root: std::path::Path::new(copy_root),
+        input_copy: std::path::Path::new(input_copy),
+        master_file: std::path::Path::new(master_file),
+        output: std::path::Path::new(output),
+        expected_marker,
+        expected_sha256: expected_sha,
+    };
+    match rescue::decrypt_copy(&req) {
+        Ok(r) => {
+            if json {
+                return print_json_or_fail(&r.to_json(), "解密结果");
+            }
+            println!(
+                "rescue decrypt input={} output={} bytes={} sha256={} mode={} percent={} blocks={} marker={}->{} verification=\"{}\"",
+                r.input.display(),
+                r.output.display(),
+                r.bytes,
+                r.sha256,
+                r.mode,
+                r.percent_parameter,
+                r.cipher_blocks_consumed,
+                r.observed_marker,
+                r.expected_marker,
+                r.verification
+            );
+            if !r.format_hint.is_empty() {
+                println!("明文格式提示: {}", r.format_hint);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("副本解密失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行：扫描内存转储 / RAM 副本提取 C3RB3R master 与 ChaCha8 状态候选
+fn run_rescue_scan(path: Option<&str>, out: Option<&str>, json: bool) -> i32 {
+    let Some(path) = path else {
+        eprintln!("用法: ransom-guard --rescue-scan <内存转储或RAM副本> [--out <候选输出目录>] [--json]");
+        return 2;
+    };
+    let base = out.map(std::path::Path::new);
+    match rescue::scan_saved_file(std::path::Path::new(path), base) {
+        Ok(r) => {
+            if json {
+                return print_json_or_fail(&r.to_json(), "密钥候选结果");
+            }
+            println!(
+                "rescue scan source={} bytes={} masters={} chacha8_states={}",
+                r.source.display(),
+                r.bytes_scanned,
+                r.masters(),
+                r.states()
+            );
+            for c in &r.candidates {
+                println!("[候选] {}", c.summary());
+                if !c.file.is_empty() {
+                    println!("       主材料文件: {}", c.file);
+                }
+            }
+            println!("{}", r.message);
+            if let Some(p) = &r.report_path {
+                println!("报告: {}", p.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("密钥候选扫描失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行：在已保存副本 / 内存转储中扫描固定攻击指示器
+fn run_rescue_indicators(
+    path: Option<&str>,
+    out: Option<&str>,
+    max_per_marker: usize,
+    json: bool,
+) -> i32 {
+    let Some(path) = path else {
+        eprintln!(
+            "用法: ransom-guard --rescue-indicators <已保存文件> [--out <报告文件>] [--max <每标记上限>] [--json]"
+        );
+        return 2;
+    };
+    let report_path = out.map(std::path::Path::new);
+    match rescue::indicators::scan_saved_file(
+        std::path::Path::new(path),
+        max_per_marker,
+        report_path,
+    ) {
+        Ok(r) => {
+            if json {
+                return print_json_or_fail(&r.to_json(), "指示器报告");
+            }
+            println!(
+                "rescue indicators file={} bytes={} hits={}",
+                r.file.display(),
+                r.bytes,
+                r.hits.len()
+            );
+            for h in r.hits.iter().take(20) {
+                if h.truncated {
+                    println!("[命中] {} @ 0x{:X}（超出上限，后续省略）", h.marker, h.offset);
+                } else {
+                    println!("[命中] {} @ 0x{:X} | {}", h.marker, h.offset, h.context);
+                }
+            }
+            if let Some(p) = &r.report_path {
+                println!("报告（私有）: {}", p.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("指示器扫描失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行：封存一份静止证据目录
+fn run_seal_evidence(source: Option<&str>, dest: Option<&str>, json: bool) -> i32 {
+    let (Some(source), Some(dest)) = (source, dest) else {
+        eprintln!("用法: ransom-guard --seal-evidence <源目录> --dest <新目标目录> [--json]");
+        return 2;
+    };
+    match rescue::seal_evidence(std::path::Path::new(source), std::path::Path::new(dest)) {
+        Ok(r) => {
+            if json {
+                return print_json_or_fail(&r.to_json(), "封存结果");
+            }
+            println!("{}", r.message);
+            println!("封存清单: {}", r.destination.join("SEAL.json").display());
+            0
+        }
+        Err(e) => {
+            eprintln!("证据封存失败: {e}");
+            1
+        }
+    }
+}
+
+/// 命令行：校验一份已封存证据目录
+fn run_verify_seal(dir: Option<&str>, json: bool) -> i32 {
+    let Some(dir) = dir else {
+        eprintln!("用法: ransom-guard --verify-seal <已封存目录> [--json]");
+        return 2;
+    };
+    match rescue::verify_seal(std::path::Path::new(dir)) {
+        Ok(r) => {
+            if json {
+                return print_json_or_fail(&r.to_json(), "封存校验结果");
+            }
+            println!("{}", r.message);
+            0
+        }
+        Err(e) => {
+            eprintln!("封存校验失败: {e}");
+            1
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Windows 随包附带 Mesa llvmpipe 软件 OpenGL，兼容虚拟机 / 远程桌面等无 OpenGL 2.0 环境
     #[cfg(target_os = "windows")]
@@ -826,6 +1068,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let esf_status_mode = args.iter().any(|a| a == "--esf-status");
     let esf_native_mode = args.iter().any(|a| a == "--esf-native");
     let remediate_mode = args.iter().any(|a| a == "--remediate");
+    // C3RB3R / .L0CK3D 应急恢复与证据封存命令行入口（只读或写入显式新路径后退出）
+    let rescue_inspect_mode = args.iter().any(|a| a == "--rescue-inspect");
+    let rescue_inspect_path = flag_value(&args, "--rescue-inspect").filter(|v| !v.starts_with("--"));
+    let rescue_decrypt_mode = args.iter().any(|a| a == "--rescue-decrypt");
+    let rescue_copy_root = flag_value(&args, "--copy-root").filter(|v| !v.starts_with("--"));
+    let rescue_input_copy = flag_value(&args, "--input-copy").filter(|v| !v.starts_with("--"));
+    let rescue_master_file = flag_value(&args, "--master-file").filter(|v| !v.starts_with("--"));
+    let rescue_output = flag_value(&args, "--output").filter(|v| !v.starts_with("--"));
+    let rescue_marker = flag_value(&args, "--marker").filter(|v| !v.starts_with("--"));
+    let rescue_expected_sha = flag_value(&args, "--expected-sha256").filter(|v| !v.starts_with("--"));
+    let rescue_scan_mode = args.iter().any(|a| a == "--rescue-scan");
+    let rescue_scan_path = flag_value(&args, "--rescue-scan").filter(|v| !v.starts_with("--"));
+    let rescue_out_base = flag_value(&args, "--out").filter(|v| !v.starts_with("--"));
+    let rescue_indicators_mode = args.iter().any(|a| a == "--rescue-indicators");
+    let rescue_indicators_path = flag_value(&args, "--rescue-indicators").filter(|v| !v.starts_with("--"));
+    let rescue_max_per_marker = flag_value(&args, "--max")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(rescue::indicators::DEFAULT_MAX_PER_MARKER);
+    let seal_evidence_mode = args.iter().any(|a| a == "--seal-evidence");
+    let seal_evidence_source = flag_value(&args, "--seal-evidence").filter(|v| !v.starts_with("--"));
+    let seal_evidence_dest = flag_value(&args, "--dest").filter(|v| !v.starts_with("--"));
+    let verify_seal_mode = args.iter().any(|a| a == "--verify-seal");
+    let verify_seal_dir = flag_value(&args, "--verify-seal").filter(|v| !v.starts_with("--"));
     let read_only_cli = cli_check
         || collect_mode
         || hunt_mode
@@ -843,7 +1108,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || patch_install
         || sandbox_mode
         || esf_status_mode
-        || esf_native_mode;
+        || esf_native_mode
+        || rescue_inspect_mode
+        || rescue_decrypt_mode
+        || rescue_scan_mode
+        || rescue_indicators_mode
+        || seal_evidence_mode
+        || verify_seal_mode;
 
     if watchdog {
         std::process::exit(run_watchdog());
@@ -1272,6 +1543,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(run_backup_check(
             &shared,
             family_dir.as_deref(),
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --rescue-inspect <copy> [--json]：检查 C3RB3R 588 字节 EOF 尾部布局后退出
+    if rescue_inspect_mode {
+        std::process::exit(run_rescue_inspect(
+            rescue_inspect_path.as_deref(),
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --rescue-decrypt ...：严格解密 C3RB3R 副本后退出
+    if rescue_decrypt_mode {
+        std::process::exit(run_rescue_decrypt(
+            rescue_copy_root.as_deref(),
+            rescue_input_copy.as_deref(),
+            rescue_master_file.as_deref(),
+            rescue_output.as_deref(),
+            rescue_marker.as_deref(),
+            rescue_expected_sha.as_deref(),
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --rescue-scan <dump> [--out 目录] [--json]：提取内存 / 转储里的 C3RB3R 密钥候选
+    if rescue_scan_mode {
+        std::process::exit(run_rescue_scan(
+            rescue_scan_path.as_deref(),
+            rescue_out_base.as_deref(),
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --rescue-indicators <file> [--out 报告] [--max N] [--json]：扫描固定攻击指示器
+    if rescue_indicators_mode {
+        std::process::exit(run_rescue_indicators(
+            rescue_indicators_path.as_deref(),
+            rescue_out_base.as_deref(),
+            rescue_max_per_marker,
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --seal-evidence <source> --dest <dir> [--json]：封存静止证据目录
+    if seal_evidence_mode {
+        std::process::exit(run_seal_evidence(
+            seal_evidence_source.as_deref(),
+            seal_evidence_dest.as_deref(),
+            args.iter().any(|a| a == "--json"),
+        ));
+    }
+
+    // --verify-seal <dir> [--json]：校验证据封存目录
+    if verify_seal_mode {
+        std::process::exit(run_verify_seal(
+            verify_seal_dir.as_deref(),
             args.iter().any(|a| a == "--json"),
         ));
     }

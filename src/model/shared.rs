@@ -164,6 +164,20 @@ pub struct Shared {
     pub sysaudit_message: String,
     /// 安全审计是否进行中
     pub sysaudit_running: bool,
+    /// C3RB3R 应急恢复提示
+    pub rescue_message: String,
+    /// 最近一次 588 字节尾部布局检查结果
+    pub rescue_footer: Option<crate::model::RescueFooterReport>,
+    /// 最近一次严格副本解密结果
+    pub rescue_decrypt: Option<crate::model::RescueDecryptReport>,
+    /// 最近一次内存 / 转储密钥候选扫描结果
+    pub rescue_scan: Option<crate::model::RescueKeyScanReport>,
+    /// 最近一次证据封存结果
+    pub seal_report: Option<crate::model::SealReport>,
+    /// 最近一次证据封存校验结果
+    pub seal_verify: Option<crate::model::SealVerifyReport>,
+    /// 最近一次固定指示器扫描结果
+    pub indicator_report: Option<crate::model::IndicatorReport>,
     seen: HashSet<String>,
     next_id: u64,
 }
@@ -278,6 +292,13 @@ impl Shared {
             sysaudit: None,
             sysaudit_message: String::new(),
             sysaudit_running: false,
+            rescue_message: String::new(),
+            rescue_footer: None,
+            rescue_decrypt: None,
+            rescue_scan: None,
+            seal_report: None,
+            seal_verify: None,
+            indicator_report: None,
             seen: HashSet::new(),
             next_id,
         };
@@ -480,5 +501,55 @@ impl Shared {
         self.backup_message = report.message.clone();
         self.backup_items = report.items.clone();
         self.backup_clouds = report.clouds.clone();
+    }
+
+    /// 写入 C3RB3R 尾部布局检查结果
+    pub fn set_rescue_footer(&mut self, report: &crate::model::RescueFooterReport) {
+        self.rescue_message = format!("布局检查完成：{}", report.summary());
+        self.rescue_footer = Some(report.clone());
+    }
+
+    /// 写入 C3RB3R 严格副本解密结果
+    pub fn set_rescue_decrypt(&mut self, report: &crate::model::RescueDecryptReport) {
+        self.rescue_message = format!("副本解密完成：{}", report.summary());
+        self.rescue_decrypt = Some(report.clone());
+    }
+
+    /// 写入 C3RB3R 内存密钥候选扫描结果
+    pub fn set_rescue_scan(&mut self, report: &crate::model::RescueKeyScanReport) {
+        self.rescue_message = report.message.clone();
+        self.rescue_scan = Some(report.clone());
+    }
+
+    /// 写入证据封存结果
+    pub fn set_seal_report(&mut self, report: &crate::model::SealReport) {
+        self.rescue_message = report.message.clone();
+        self.seal_report = Some(report.clone());
+    }
+
+    /// 写入证据封存校验结果
+    pub fn set_seal_verify(&mut self, report: &crate::model::SealVerifyReport) {
+        self.rescue_message = report.message.clone();
+        self.seal_verify = Some(report.clone());
+    }
+
+    /// 写入固定指示器扫描结果
+    pub fn set_indicator_report(&mut self, report: &crate::model::IndicatorReport) {
+        let hits = report.hits.len();
+        let path = report
+            .report_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.rescue_message = format!(
+            "固定指示器扫描 {}：命中 {hits} 条{}",
+            report.file.display(),
+            if path.is_empty() {
+                String::new()
+            } else {
+                format!(" · 报告 {path}")
+            }
+        );
+        self.indicator_report = Some(report.clone());
     }
 }

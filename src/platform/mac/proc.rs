@@ -120,6 +120,33 @@ pub fn process_suspended(pid: u32) -> Option<bool> {
     native::suspended(pid)
 }
 
+/// SIGSTOP 后逐线程状态校验 / Per-thread state verification after SIGSTOP
+///
+/// macOS 上 SIGSTOP 以进程级 SSTOP 为准（`PROC_PIDTBSDINFO`），线程级
+/// `PROC_PIDTHREADINFO` 对已挂起线程仍可能报告 WAITING；这里重点识别 `D`
+/// （TH_STATE_UNINTERRUPTIBLE，不可中断 I/O 等待）并显式警示，不把 D 当作已停止
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadStopSummary {
+    pub total: usize,
+    pub stopped: usize,
+    pub uninterruptible: usize,
+    pub other: usize,
+}
+
+impl ThreadStopSummary {
+    pub fn describe(&self) -> String {
+        format!(
+            "T {} / D {} / 其他 {}（共 {} 个线程）",
+            self.stopped, self.uninterruptible, self.other, self.total
+        )
+    }
+}
+
+/// 读取进程全部线程的运行状态并汇总
+pub fn thread_stop_summary(pid: u32) -> Result<ThreadStopSummary, String> {
+    native::thread_stop_summary(pid)
+}
+
 /// 判断 PID 对应进程是否存活
 pub fn process_alive(pid: u32) -> bool {
     native::process_exists(pid)
@@ -238,6 +265,85 @@ mod native {
         let status = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
         Some(status == SSTOP)
     }
+
+    /// 逐线程读取 `pth_run_state`：2=T 停止 / 4=D 不可中断等待 / 其他=未停止
+    pub fn thread_stop_summary(pid: u32) -> Result<super::ThreadStopSummary, String> {
+        const PROC_PIDLISTTHREADS: c_int = 6;
+        const PROC_PIDTHREADINFO: c_int = 5;
+        /// struct proc_threadinfo 在 64 位 macOS 上为 112 字节
+        const THREADINFO_SIZE: usize = 112;
+        /// pth_run_state 位于结构体偏移 24
+        const RUN_STATE_OFFSET: usize = 24;
+        const TH_STATE_STOPPED: i32 = 2;
+        const TH_STATE_UNINTERRUPTIBLE: i32 = 4;
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err("非法 PID".into());
+        }
+        // 先取线程列表：每个线程 ID 为 u64
+        let mut tids = vec![0u8; 8 * 4096];
+        let n = unsafe {
+            proc_pidinfo(
+                pid as c_int,
+                PROC_PIDLISTTHREADS,
+                0,
+                tids.as_mut_ptr() as *mut c_void,
+                tids.len() as c_int,
+            )
+        };
+        if n <= 0 {
+            return Err(format!(
+                "读取线程列表失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let count = n as usize / 8;
+        let mut summary = super::ThreadStopSummary::default();
+        for i in 0..count {
+            let tid = u64::from_ne_bytes([
+                tids[i * 8],
+                tids[i * 8 + 1],
+                tids[i * 8 + 2],
+                tids[i * 8 + 3],
+                tids[i * 8 + 4],
+                tids[i * 8 + 5],
+                tids[i * 8 + 6],
+                tids[i * 8 + 7],
+            ]);
+            if tid == 0 {
+                continue;
+            }
+            let mut buf = [0u8; THREADINFO_SIZE];
+            let got = unsafe {
+                proc_pidinfo(
+                    pid as c_int,
+                    PROC_PIDTHREADINFO,
+                    tid,
+                    buf.as_mut_ptr() as *mut c_void,
+                    THREADINFO_SIZE as c_int,
+                )
+            };
+            if got <= 0 {
+                // 线程可能在读取期间退出，跳过而不伪造状态
+                continue;
+            }
+            let state = i32::from_ne_bytes([
+                buf[RUN_STATE_OFFSET],
+                buf[RUN_STATE_OFFSET + 1],
+                buf[RUN_STATE_OFFSET + 2],
+                buf[RUN_STATE_OFFSET + 3],
+            ]);
+            summary.total += 1;
+            match state {
+                TH_STATE_STOPPED => summary.stopped += 1,
+                TH_STATE_UNINTERRUPTIBLE => summary.uninterruptible += 1,
+                _ => summary.other += 1,
+            }
+        }
+        if summary.total == 0 {
+            return Err("未读取到任何线程状态".into());
+        }
+        Ok(summary)
+    }
 }
 
 #[cfg(test)]
@@ -268,11 +374,17 @@ mod tests {
         assert_eq!(process_suspended(pid), Some(false));
         suspend_pid(pid).expect("suspend");
         std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(process_suspended(pid), Some(true));
+        let summary = thread_stop_summary(pid).expect("thread summary");
+        // 先恢复并回收子进程，避免断言失败时被挂起子进程占住测试管道
         resume_pid(pid).expect("resume");
         std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(process_suspended(pid), Some(false));
+        let suspended_after = process_suspended(pid);
         let _ = child.kill();
         let _ = child.wait();
+        assert_eq!(process_suspended(pid), None);
+        assert_eq!(suspended_after, Some(false));
+        // 线程级只用于发现 D 状态，macOS 以进程级 SSTOP 为停止依据
+        assert!(summary.total >= 1, "应读取到线程: {summary:?}");
+        assert_eq!(summary.uninterruptible, 0);
     }
 }

@@ -32,10 +32,34 @@ pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, Stri
 }
 
 /// 挂起进程（SIGSTOP）：保留内存现场，立即冻结其加密与外联行为，可随时恢复
+///
+/// 发送信号后确认内核 SSTOP 状态，并逐线程检查是否存在 D 不可中断线程；
+/// 存在 D 或内核状态未确认时明确警示，不把「信号已发送」说成「加密已停止」
 pub fn suspend_process(pid: u32, expected_exe: Option<&str>) -> Result<String, String> {
     verify_identity(pid, expected_exe)?;
     suspend_pid(pid)?;
-    Ok(format!("已挂起进程 PID {pid}（可随时恢复）"))
+    let sst = super::proc::process_suspended(pid);
+    match (sst, super::proc::thread_stop_summary(pid)) {
+        (Some(true), Ok(s)) if s.uninterruptible > 0 => Ok(format!(
+            "已向 PID {pid} 发送 SIGSTOP（内核状态 SSTOP），但检测到 {} 个 D 不可中断线程：{}——请人工确认加密是否已停止",
+            s.uninterruptible,
+            s.describe()
+        )),
+        (Some(true), Ok(s)) => Ok(format!(
+            "已挂起进程 PID {pid}（内核状态 SSTOP · {}，可随时恢复）",
+            s.describe()
+        )),
+        (Some(true), Err(e)) => Ok(format!(
+            "已挂起进程 PID {pid}（内核状态 SSTOP；线程状态读取失败: {e}，请人工确认加密是否已停止）"
+        )),
+        (other, Ok(s)) => Ok(format!(
+            "已向 PID {pid} 发送 SIGSTOP，但内核状态未确认停止（{other:?} · {}）——请人工确认加密是否已停止",
+            s.describe()
+        )),
+        (other, Err(e)) => Ok(format!(
+            "已向 PID {pid} 发送 SIGSTOP，但内核状态未确认停止（{other:?}；线程状态读取失败: {e}）——请人工确认加密是否已停止"
+        )),
+    }
 }
 
 /// 恢复被挂起的进程（SIGCONT）

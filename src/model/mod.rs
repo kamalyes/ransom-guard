@@ -20,6 +20,7 @@ pub mod keystream;
 pub mod patch;
 pub mod process;
 pub mod recover;
+pub mod rescue;
 pub mod risk;
 pub mod service;
 pub mod settings;
@@ -48,6 +49,10 @@ pub use keystream::{EcbHit, EcbStat, IvHit, KnownPlainAnalysis, ReuseHit};
 pub use patch::{PatchInstall, PatchScan, PatchStatus};
 pub use process::ProcInfo;
 pub use recover::{CipherOp, RecoveryLayer, RecoveryResult};
+pub use rescue::{
+    EncryptedRange, IndicatorHit, IndicatorReport, RescueDecryptReport, RescueFooterReport,
+    RescueKeyCandidate, RescueKeyScanReport, SealReport, SealVerifyReport,
+};
 pub use risk::refresh_risk;
 pub use service::ServiceInfo;
 pub use settings::Settings;

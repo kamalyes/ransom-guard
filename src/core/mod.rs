@@ -25,6 +25,7 @@ pub mod offline;
 pub mod patch;
 pub mod remediate;
 pub mod plugin;
+pub mod rescue;
 pub mod respond;
 pub mod sandbox;
 pub mod selfprotect;
