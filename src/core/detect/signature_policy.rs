@@ -261,7 +261,7 @@ impl SignaturePolicy {
 }
 
 /// 通配符匹配（支持 `*` 匹配任意长度、`?` 匹配单个字符，ASCII 大小写不敏感）
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);

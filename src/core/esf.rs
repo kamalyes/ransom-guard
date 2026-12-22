@@ -903,8 +903,13 @@ fn handle_exec(
 
     // 2) 命令行特征规则
     let mut cmd_hits: Vec<(Severity, String, Vec<String>)> = Vec::new();
+    let exceptions = registry::rule_exceptions();
     for rule in registry::command_rules().iter() {
-        if cmd_l.contains(&rule.pattern) {
+        if cmd_l.contains(&rule.pattern)
+            && !exceptions
+                .iter()
+                .any(|e| e.matches(&rule.title, &name, path, &cmd_l))
+        {
             cmd_hits.push((rule.severity, rule.title.clone(), rule.attack.clone()));
         }
     }

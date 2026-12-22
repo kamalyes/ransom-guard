@@ -10,10 +10,31 @@ use crate::core::respond::policy::Action;
 use crate::core::util::text::truncate;
 use crate::model::*;
 
-use super::engine::{mark, push_alert_with_attack};
+use super::engine::{dedup_bucket, process_dedup_id, push_alert_with_attack};
+use crate::core::watch::benign;
 
 /// 连续命中采样次数（默认 2 秒采集周期，约 4 秒持续异常）
 const ACTIVITY_STREAK: u8 = 2;
+
+/// 收集父进程链名称，用于识别开发构建与终端上下文 / Collect ancestor names for dev context
+fn ancestor_names(pid: u32, by_pid: &HashMap<u32, &ProcInfo>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = pid;
+    for _ in 0..6 {
+        let Some(p) = by_pid.get(&cur) else {
+            break;
+        };
+        if p.parent_process_id == 0 || p.parent_process_id == cur || p.parent_process_id == p.process_id {
+            break;
+        }
+        let parent = p.parent_process_id;
+        if let Some(pp) = by_pid.get(&parent) {
+            out.push(pp.name.to_ascii_lowercase());
+        }
+        cur = parent;
+    }
+    out
+}
 
 fn bump_streak(prev: &HashMap<String, u8>, next: &mut HashMap<String, u8>, key: String) -> u8 {
     let n = prev.get(&key).copied().unwrap_or(0).saturating_add(1);
@@ -70,9 +91,28 @@ pub(super) fn detect_activity(
         } else {
             truncate(exe, 140)
         };
+        // 平台系统进程只做资源展示，不按恶意资源占用告警 / Platform processes are never flagged by resource metrics
+        if benign::is_platform_process(&pname, exe) {
+            continue;
+        }
+        let cmd = by_pid
+            .get(&pid)
+            .and_then(|p| p.command_line.clone())
+            .unwrap_or_default();
+        let ancestors = ancestor_names(pid, by_pid);
+        let build_tool = benign::is_build_tool(&pname, &cmd);
+        let dev_build = build_tool
+            && (benign::is_dev_context(&ancestors)
+                || benign::is_build_cache_path(exe)
+                || ancestors
+                    .iter()
+                    .any(|a| benign::is_build_tool(a, "")));
+        let benign_bulk = benign::is_benign_bulk_process(&pname, &cmd);
+        let bucket = dedup_bucket();
+        let proc_key = process_dedup_id(&pname, exe);
 
         if let Some(cpu) = act.cpu_percent {
-            if cpu >= cpu_thr {
+            if cpu >= cpu_thr && !dev_build {
                 let key = format!("cpu:{pid}");
                 let n = bump_streak(&prev_streaks, &mut next_streaks, key);
                 if n >= ACTIVITY_STREAK {
@@ -87,16 +127,15 @@ pub(super) fn detect_activity(
                         ),
                         Some(pid),
                         None,
-                        format!("act:cpu:{pid}"),
+                        format!("act:cpu:{}:{}", proc_key, bucket),
                         vec!["T1496".into()],
                     );
-                    mark(s, pid, "持续高 CPU 占用");
                 }
             }
         }
 
         if let Some(mem) = act.memory_bytes {
-            if mem >= mem_thr && mem_thr > 0 {
+            if mem >= mem_thr && mem_thr > 0 && !dev_build {
                 let key = format!("mem:{pid}");
                 let n = bump_streak(&prev_streaks, &mut next_streaks, key);
                 if n >= ACTIVITY_STREAK {
@@ -113,16 +152,15 @@ pub(super) fn detect_activity(
                         ),
                         Some(pid),
                         None,
-                        format!("act:mem:{pid}"),
+                        format!("act:mem:{}:{}", proc_key, bucket),
                         vec!["T1496".into()],
                     );
-                    mark(s, pid, "内存占用过高");
                 }
             }
         }
 
         if let Some(w) = act.disk_write_bps {
-            if w >= disk_thr && disk_thr > 0 {
+            if w >= disk_thr && disk_thr > 0 && !dev_build && !benign_bulk {
                 let key = format!("diskwrite:{pid}");
                 let n = bump_streak(&prev_streaks, &mut next_streaks, key);
                 if n >= ACTIVITY_STREAK {
@@ -139,16 +177,15 @@ pub(super) fn detect_activity(
                         ),
                         Some(pid),
                         None,
-                        format!("act:diskwrite:{pid}"),
+                        format!("act:diskwrite:{}:{}", proc_key, bucket),
                         vec!["T1486".into()],
                     );
-                    mark(s, pid, "持续高磁盘写入");
                 }
             }
         }
 
         if let Some(tx) = act.net_tx_bps {
-            if tx >= net_thr && net_thr > 0 {
+            if tx >= net_thr && net_thr > 0 && !dev_build {
                 let key = format!("nettx:{pid}");
                 let n = bump_streak(&prev_streaks, &mut next_streaks, key);
                 if n >= ACTIVITY_STREAK {
@@ -165,16 +202,15 @@ pub(super) fn detect_activity(
                         ),
                         Some(pid),
                         None,
-                        format!("act:nettx:{pid}"),
+                        format!("act:nettx:{}:{}", proc_key, bucket),
                         vec!["T1041".into()],
                     );
-                    mark(s, pid, "持续高网络外发");
                 }
             }
         }
 
         if let Some(gpu) = act.gpu_percent {
-            if gpu >= gpu_thr {
+            if gpu >= gpu_thr && !dev_build {
                 let key = format!("gpu:{pid}");
                 let n = bump_streak(&prev_streaks, &mut next_streaks, key);
                 if n >= ACTIVITY_STREAK {
@@ -189,10 +225,9 @@ pub(super) fn detect_activity(
                         ),
                         Some(pid),
                         None,
-                        format!("act:gpu:{pid}"),
+                        format!("act:gpu:{}:{}", proc_key, bucket),
                         vec!["T1496".into()],
                     );
-                    mark(s, pid, "持续高 GPU 占用");
                 }
             }
         }
@@ -206,7 +241,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::core::detect::evaluate;
-    use crate::model::{ProcActivity, Snapshot};
+    use crate::model::{ProcActivity, ProcInfo, Snapshot};
 
     use super::*;
 
@@ -339,6 +374,63 @@ mod tests {
         a.cpu_percent = Some(500.0);
         a.memory_bytes = Some(8 * 1024 * 1024 * 1024);
         let snap = Snapshot {
+            act: vec![a],
+            ..Default::default()
+        };
+        evaluate(&shared, &snap);
+        evaluate(&shared, &snap);
+        assert!(activity_alert_titles(&shared).is_empty());
+    }
+
+    #[test]
+    fn platform_process_resource_alerts_are_suppressed() {
+        let shared = test_shared();
+        let mut a = activity(12345, "mediaanalysisd");
+        a.cpu_percent = Some(150.0);
+        a.memory_bytes = Some(4096 * 1024 * 1024);
+        a.disk_write_bps = Some(60 * 1024 * 1024);
+        let snap = Snapshot {
+            procs: vec![ProcInfo {
+                process_id: 12345,
+                parent_process_id: 1,
+                name: "mediaanalysisd".into(),
+                executable_path: Some(
+                    "/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd"
+                        .into(),
+                ),
+                command_line: Some("mediaanalysisd".into()),
+            }],
+            act: vec![a],
+            ..Default::default()
+        };
+        evaluate(&shared, &snap);
+        evaluate(&shared, &snap);
+        assert!(activity_alert_titles(&shared).is_empty());
+    }
+
+    #[test]
+    fn dev_build_tool_resource_alerts_are_suppressed() {
+        let shared = test_shared();
+        let mut a = activity(12346, "rustc");
+        a.cpu_percent = Some(300.0);
+        a.disk_write_bps = Some(80 * 1024 * 1024);
+        let snap = Snapshot {
+            procs: vec![
+                ProcInfo {
+                    process_id: 12346,
+                    parent_process_id: 100,
+                    name: "rustc".into(),
+                    executable_path: Some("/Users/a/.rustup/toolchains/stable/bin/rustc".into()),
+                    command_line: Some("rustc src/main.rs".into()),
+                },
+                ProcInfo {
+                    process_id: 100,
+                    parent_process_id: 1,
+                    name: "zsh".into(),
+                    executable_path: Some("/bin/zsh".into()),
+                    command_line: Some("/bin/zsh -c cargo build".into()),
+                },
+            ],
             act: vec![a],
             ..Default::default()
         };

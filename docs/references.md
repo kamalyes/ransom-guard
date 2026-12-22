@@ -123,6 +123,11 @@ macOS EDR 架构方案与能力迁移的外部参考来源，按用途分类；�
 | 解密器验证方法（Talos / Kaspersky） | `core/cryptorecover.rs`、`model/recover.rs` | 用提取到的密钥真实解密候选密文，先按魔数再校验结构字段（ZIP 方法 / 文件名、PDF 版本行 + 对象 + 字典、PNG IHDR、SQLite 页大小、OLE2 扇区位移）拒绝假链；AES 各模式 + ChaCha20 + RC4 + 重复密钥 XOR，支持「头 16 字节存 IV」布局与迭代加深的多层链式恢复（默认 3 层、深度 7 层） |
 | PhotoRec 魔数表 | `core/cryptorecover.rs` | 明文格式识别表（含 TAR 257 偏移、MP4 4 偏移），命中才输出恢复结果，避免把随机字节当明文 |
 | 关机后磁盘内存载体取证（Volatility / SWGDE / NIST） | `docs/architecture/offline-recovery.md`、`core/keyscan.rs` | 评估 `hiberfil.sys`、`pagefile.sys`、`MEMORY.DMP`、WER 转储、`/var/vm/sleepimage` 与 swapfile 的密钥残留；明确 FileVault / BitLocker、TRIM、AEAD 等不可恢复边界，并给出已知明文与 keystream 复用、VSS/Time Machine 快照优先的落地方案 |
+| 平台进程 / 构建缓存上下文（Santa / 论文） | `core/watch/benign.rs`、`core/detect/rules_process.rs`、`core/detect/rules_activity.rs` | 新增 `is_platform_process`、`is_build_tool`、`is_dev_context`、`is_build_cache_path`；Apple / Windows 系统进程不再触发资源类告警，Go 构建缓存与 IDE / 终端启动的临时构建产物跳过临时目录告警；`curl/wget` 规则改为真实下载执行链路判定 |
+| 误报分层与时间窗口去重（Falco / Sigma / Elastic / Wazuh） | `core/detect/engine.rs`、`rules_command.rs`、`rules_process.rs`、`rules_activity.rs`、`rules_network.rs` | 告警去重从 PID 改为进程路径 + 10 分钟时间桶；活动指标不再写入 `danger_pids`，避免资源异常被显示为恶意；系统进程 / 构建工具的活动指标与平台进程的情报 IP 命中先过滤 |
+| 规则例外与审计（Falco exceptions / Sigma Filters / Elastic / Application Control） | `core/detect/schema.rs`、`core/detect/registry.rs`、`core/detect/rules_command.rs`、`core/esf.rs`、`docs/integration/rules.md` | 新增 `exceptions` YAML 配置：按规则标题、进程名通配符、路径子串、命令行子串匹配，支持 `reason`、`owner`、`expires_at`；过期自动失效，周期检测与 ESF exec 共用；仅含例外文件也可加载 |
+| 进程血缘增强（Detection.FYI / Splunk / Mjolnir / Velociraptor） | `core/detect/rules_process.rs` | 新增 Office / PDF / 浏览器异常启动 Shell 或下载器的血缘规则，命中 High + T1204.002 / T1059 |
+| 情报地址过滤（covert.io / IOC whitelist） | `core/intel.rs`、`core/detect/rules_network.rs` | 私网、回环、链路本地、组播、IPv6 ULA / link-local 地址不参与威胁情报命中，减少共享内网与本地服务误报 |
 
 ## 7 工具链与依赖
 
@@ -133,3 +138,40 @@ macOS EDR 架构方案与能力迁移的外部参考来源，按用途分类；�
 | rusqlite | [docs.rs/rusqlite](https://docs.rs/rusqlite) | SQLite 本地存储（WAL） |
 | objc2 | [docs.rs/objc2](https://docs.rs/objc2) | Objective-C / Apple Framework 绑定（ESF / Security 可选路径） |
 | windows-sys | [docs.rs/windows-sys](https://docs.rs/windows-sys) | 当前 Windows 平台 API 绑定 |
+
+## 8 检测精度与误报治理参考
+
+检测精度、误报降噪与规则治理参考来源；链接访问日期：2026-12-22
+
+| 文档 | 链接 | 用途 |
+|---|---|---|
+| Falco Custom Ruleset | [falco.org/docs/concepts/rules/custom-ruleset](https://falco.org/docs/concepts/rules/custom-ruleset/) | 条件过宽导致误报、exceptions 与条件分离、lists / macros、规则优先级 |
+| Sigma Filters | [sigmahq.io/docs/meta/filters](https://sigmahq.io/docs/meta/filters) | 独立于规则的 exclusion / inclusion 过滤器，按规则名或 `rules: any` 复用 |
+| Elastic: Reduce noise and false positives | [elastic.co/docs/solutions/security/detect-and-alert/reduce-noise-and-false-positives](https://www.elastic.co/docs/solutions/security/detect-and-alert/reduce-noise-and-false-positives) | 调优规则逻辑、rule exception、alert suppression、snooze 四层降噪模型 |
+| Elastic Security detection engineering | [elastic.co/cn/blog/elastic-security-detection-engineering](https://www.elastic.co/cn/blog/elastic-security-detection-engineering) | 规则调优、共享例外列表、value list 与噪声规则治理 |
+| Wazuh Detection Engineering: Tuning Out Noise Without Going Blind | [hishamtariq.com/blog/wazuh-tuning-alert-noise](https://hishamtariq.com/blog/wazuh-tuning-alert-noise/) | 按规则统计告警量、level-0 child rule、禁止直接删除内置规则、每条 suppression 可审计、CI 回归 fixture |
+| Santa Rules | [santa.dev/concepts/rules.html](https://santa.dev/concepts/rules.html) | CDHash / Binary / Signing ID / Certificate / Team ID 优先级、Apple 平台证书内置规则、Compiler / Transitive Allowlist |
+| Figma: Rolling Out Santa Without Freezing Productivity | [figma.com/blog/rolling-out-santa-without-freezing-productivity](https://www.figma.com/blog/rolling-out-santa-without-freezing-productivity/) | Team ID / Signing ID 白名单与开发构建放行的工程经验 |
+| Velociraptor: Detection Engineering in Incident Response | [docs.velociraptor.app/presentations/2025_auscert-detection-engineering](https://docs.velociraptor.app/presentations/2025_auscert-detection-engineering/) | 进程调用链 `CallChain` 与多 artifact 关联降低误报 |
+| osquery Configuration | [osquery.readthedocs.io/en/stable/deployment/configuration](https://osquery.readthedocs.io/en/stable/deployment/configuration/) | 基线快照、differential 查询与端点表模型 |
+| Microsoft Defender exclusions overview | [learn.microsoft.com/defender-endpoint/defender-endpoint-exclusions-overview](https://learn.microsoft.com/en-us/defender-endpoint/defender-endpoint-exclusions-overview?view=o365-worldwide) | 排除项是保护缺口，要求最小范围、记录原因与定期复核 |
+| Falcon: A Lifecycle-Aware Cross-Stack Ransomware Detector | [arXiv 2612.01011](https://arxiv.org/abs/2612.01011v1) | 单信号检测的误报来源、跨栈生命周期建模、FPR 0.08 与 MTTD 13.8s |
+| RansomRadar: Temporal Correlation between Encryption and I/O Behavior | [FSE 2025 PDF](http://www.wingtecher.com/themes/WingTecherResearch/assets/papers/paper_from_25/RansomRadar_FSE25.pdf) · [ACM DOI](https://dl.acm.org/doi/10.1145/3715725) | 两阶段检测：加密候选 16.43% 正常进程误报，时间相关性确认后降至 2.68% |
+| On the Effectiveness of Behavior-Based Ransomware Detection | [SecureComm 2020 PDF](https://inoslab.github.io/publication/securecomm20/securecomm20.pdf) | PDF / JPG 等高熵格式导致熵阈值误报，需结合魔数与上下文 |
+| Towards a Resilient Machine Learning Classifier: A Case Study of Ransomware Detection | [arXiv 2003.06428](https://arxiv.org/pdf/2003.06428v1) | 正常软件也会批量改名 / 高熵写入，增加 system path 特征提升区分度 |
+| ERW-Radar: Adaptive Detection against Evasive Ransomware | [NDSS 2025 PDF](https://www.ndss-symposium.org/wp-content/uploads/2025-349-paper.pdf) | 上下文行为检测、细粒度内容分析、动态检测窗口 |
+| Minerva: A File-Based Ransomware Detector | [ACM ASIACCS 2025](https://dl.acm.org/doi/full/10.1145/3708821.3733867) | 文件级行为特征与低误报检测思路 |
+| SHIELD: Host-Independent Ransomware Detection | [arXiv 2501.16619](https://arxiv.org/html/2501.16619v3) | 文件系统特征、低误报率评估与未知家族泛化 |
+| The Exclusion Ratchet | [arXiv 2608.31062](https://arxiv.org/html/2608.31062v1) | 误报排除项会累积并长期存在，需要过期时间、负责人和审计 |
+| SEI: Dealing with Noisy Behavioral Analytics in Detection Engineering | [insights.sei.cmu.edu](https://insights.sei.cmu.edu/blog/dealing-with-noisy-behavioral-analytics-in-detection-engineering/) | 行为分析降噪、调整分析器特异性与过滤良性正例 |
+| CSOH: Detection Engineering | [csoh.org/detection-engineering.html](https://csoh.org/detection-engineering.html) | 按严重度设定精度目标、上线前历史回测、按进程 / 服务 / 环境建立基线 |
+| Detection.FYI: Potential File Download via a Headless Browser | [detection.fyi](https://detection.fyi/elastic/detection-rules/windows/command_and_control_headless_browser/) | 结合进程 ancestry 与主机角色判断浏览器下载行为，降低自动化与渲染服务误报 |
+| Splunk: Office Product Spawned Child Process For Download | [research.splunk.com](https://research.splunk.com/endpoint/f02b64b8-cbea-4f75-bf77-7a05111566b1/) | Office 进程启动子进程下载内容与 LOLBins 检测思路 |
+| Mjolnir Security: Detecting Malicious Email Attachment Execution | [intel.mjolnirsecurity.com](https://intel.mjolnirsecurity.com/detect-malicious-attachment-execution) | Office / PDF 阅读器启动 Shell 或脚本宿主的进程血缘信号 |
+| covert.io: Collecting and Curating IOC Whitelists | [covert.io](http://www.covert.io/collecting-and-curating-benign-observables-for-threat-intelligence-and-machine-learning/) | 开源情报源混入良性可观测值，需要维护良性 IOC 白名单与过滤特殊地址 |
+| Tracebit: Canary Tokens Practical Guide | [tracebit.com/canary-tokens](https://tracebit.com/canary-tokens) | 诱饵保持冷门、匹配邻居文件、记录清单与合法访问 allowlist |
+| Safe Allowlist: Secret Scanner False Positives | [safeguard.sh](https://www.safeguard.sh/resources/blog/allowlist-secret-false-positives-without-hiding-real-leaks) | allowlist 需写明原因、设置复查日期、优先修复根因、定期统计数量 |
+| Application Control: Handling Exceptions | [thesecurityarchitecturesite.com](https://www.thesecurityarchitecturesite.com/articles/application-control) | 例外需业务理由、负责人、最小范围与强制复核日期 |
+| TechTarget: Risk-Based Alerting | [techtarget.com](https://www.techtarget.com/news/Risk-based-alerting-slashes-SOC-noise-when-done-right/836094/) | 结合风险评分与告警优先级降低 SOC 噪声 |
+| Elastic Security Labs: AI Alert Triage | [elastic.co/security-labs/blog/ai-alert-triage-auto-close-soc-cases](https://www.elastic.co/security-labs/blog/ai-alert-triage-auto-close-soc-cases) | 自动降噪只适用于中危与高置信良性结论，保留人工复核边界 |
+| Netizen: Ransomware Detection as Statistical Inference | [netizen.net](https://www.netizen.net/news/post/8136/ransomware-detection-is-now-a-problem-of-statistical-inference) | 基础概率与不对称代价决定阈值选择，误隔离的代价需纳入设计 |

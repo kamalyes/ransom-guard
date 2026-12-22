@@ -6,8 +6,11 @@ use crate::core::respond::policy::Action;
 use crate::core::util::text::truncate;
 use crate::model::*;
 
-use super::engine::{mark, push_alert};
+use super::engine::{
+    dedup_bucket, mark, process_dedup_id, push_alert, push_alert_with_attack,
+};
 use super::rules_command;
+use crate::core::watch::benign;
 
 pub(super) fn detect_processes(
     s: &mut Shared,
@@ -54,6 +57,11 @@ pub(super) fn detect_processes(
                     | "iterm"
                     | "iterm2"
                     | "code"
+                    | "cursor"
+                    | "windsurf"
+                    | "trae"
+                    | "trae cn"
+                    | "zed"
                     | "xcode"
                     | "idea"
                     | "pycharm"
@@ -65,6 +73,10 @@ pub(super) fn detect_processes(
                     | "tmux"
             )
         });
+        let platform_process = benign::is_platform_process(&name, &exe);
+        let build_artifact = benign::is_dev_build_artifact(&exe, &ancestors);
+        let bucket = dedup_bucket();
+        let proc_key = process_dedup_id(&name, &exe);
 
         // 0) 威胁情报恶意哈希：命中订阅 IOC 或在线信誉缓存中的恶意哈希
         let intel_hit = if s.settings.intel_enabled && !s.intel.sha256.is_empty() {
@@ -134,7 +146,7 @@ pub(super) fn detect_processes(
                 &format!("PID {} | {} | {}", p.process_id, exe, truncate(&cmd, 200)),
                 Some(p.process_id),
                 None,
-                format!("proc:fakechrome:{}", p.process_id),
+                format!("proc:fakechrome:{}:{}", proc_key, bucket),
             );
             mark(s, p.process_id, "伪装 Chrome 后门");
         }
@@ -150,7 +162,7 @@ pub(super) fn detect_processes(
                 &format!("PID {} | {} | {}", p.process_id, exe, truncate(&cmd, 180)),
                 Some(p.process_id),
                 None,
-                format!("proc:temp:{}", p.process_id),
+                format!("proc:temp:{}:{}", proc_key, bucket),
             );
             mark(s, p.process_id, "Temp 目录可执行");
         }
@@ -164,7 +176,7 @@ pub(super) fn detect_processes(
                 &format!("PID {} | {} | {}", p.process_id, exe, truncate(&cmd, 180)),
                 Some(p.process_id),
                 None,
-                format!("proc:apptemp:{}", p.process_id),
+                format!("proc:apptemp:{}:{}", proc_key, bucket),
             );
             mark(s, p.process_id, "AppData Temp 可执行");
         }
@@ -178,7 +190,7 @@ pub(super) fn detect_processes(
                 &format!("PID {} | {} | {}", p.process_id, exe, truncate(&cmd, 180)),
                 Some(p.process_id),
                 None,
-                format!("proc:devhealth:{}", p.process_id),
+                format!("proc:devhealth:{}:{}", proc_key, bucket),
             );
             mark(s, p.process_id, "SysHealth 伪装目录");
         }
@@ -190,7 +202,13 @@ pub(super) fn detect_processes(
             || exe.starts_with("/var/tmp/")
             || exe.starts_with("/users/shared/");
         let mac_caches = exe.contains("/library/caches/") && !exe.contains(".app/contents/macos/");
-        if !exe.is_empty() && (mac_tmp || mac_caches) && !installer && !from_dev_shell {
+        if !exe.is_empty()
+            && (mac_tmp || mac_caches)
+            && !installer
+            && !from_dev_shell
+            && !platform_process
+            && !build_artifact
+        {
             push_alert(
                 s,
                 actions,
@@ -200,7 +218,7 @@ pub(super) fn detect_processes(
                 &format!("PID {} | {} | {}", p.process_id, exe, truncate(&cmd, 180)),
                 Some(p.process_id),
                 None,
-                format!("proc:mactemp:{}", p.process_id),
+                format!("proc:mactemp:{}:{}", proc_key, bucket),
             );
             mark(s, p.process_id, "macOS 临时目录可执行");
         }
@@ -230,13 +248,156 @@ pub(super) fn detect_processes(
                     ),
                     Some(p.process_id),
                     None,
-                    format!("proc:msbuild:{}", p.process_id),
+                    format!("proc:msbuild:{}:{}", proc_key, bucket),
                 );
                 mark(s, p.process_id, "IIS→MSBuild 异常链");
             }
         }
 
+        // 3.5) Office / 浏览器异常启动 Shell 或下载器（进程血缘检测）
+        let parent_is_doc = matches!(
+            parent_name.as_str(),
+            "winword.exe"
+                | "excel.exe"
+                | "powerpnt.exe"
+                | "outlook.exe"
+                | "acrord32.exe"
+                | "microsoft word"
+                | "microsoft excel"
+                | "microsoft powerpoint"
+                | "pages"
+                | "numbers"
+                | "keynote"
+        );
+        let parent_is_browser = matches!(
+            parent_name.as_str(),
+            "chrome"
+                | "google chrome"
+                | "firefox"
+                | "safari"
+                | "msedge"
+                | "brave"
+                | "arc"
+                | "opera"
+                | "vivaldi"
+        );
+        let child_is_shell_or_downloader = matches!(
+            name.as_str(),
+            "sh"
+                | "bash"
+                | "zsh"
+                | "osascript"
+                | "curl"
+                | "wget"
+                | "python"
+                | "python3"
+                | "powershell.exe"
+                | "powershell"
+                | "cmd.exe"
+                | "wscript.exe"
+                | "cscript.exe"
+                | "mshta.exe"
+                | "certutil.exe"
+                | "bitsadmin.exe"
+        );
+        if (parent_is_doc || parent_is_browser) && child_is_shell_or_downloader {
+            push_alert_with_attack(
+                s,
+                actions,
+                Severity::High,
+                "进程",
+                "Office / 浏览器异常启动 Shell 或下载器",
+                &format!(
+                    "PID {} 父进程 {} | {} | {}",
+                    p.process_id,
+                    parent_name,
+                    truncate(&exe, 140),
+                    truncate(&cmd, 160)
+                ),
+                Some(p.process_id),
+                None,
+                format!("proc:lineage:{}:{}:{}", parent_name, proc_key, bucket),
+                vec!["T1204.002".into(), "T1059".into()],
+            );
+            mark(s, p.process_id, "文档/浏览器→Shell 异常链");
+        }
+
         // 4) 命令行特征规则与组合条件
         rules_command::detect_command_rules(s, actions, p, &name, &cmd, &cmd_l, installer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::respond::policy::Action;
+    use crate::model::{ProcInfo, Shared, Snapshot};
+
+    fn proc(pid: u32, ppid: u32, name: &str, exe: &str) -> ProcInfo {
+        ProcInfo {
+            process_id: pid,
+            parent_process_id: ppid,
+            name: name.into(),
+            executable_path: Some(exe.into()),
+            command_line: Some(exe.into()),
+        }
+    }
+
+    #[test]
+    fn skips_go_build_cache_and_ide_launched_tmp_binary() {
+        let mut shared = Shared::new(true);
+        shared.settings.shield_enabled = true;
+        shared.alerts.clear();
+        let snap = Snapshot {
+            procs: vec![
+                proc(10, 1, "go", "/usr/local/go/bin/go"),
+                proc(
+                    11,
+                    10,
+                    "go-stress",
+                    "/Users/a/Library/Caches/go-build/f4/f4d0e7b0d1b2612d07f719928b87d44e4d0c9e0e4176e14e175b1e00cefea5bf-d/go-stress",
+                ),
+                proc(20, 1, "Trae CN", "/Applications/Trae CN.app/Contents/MacOS/Trae CN"),
+                proc(21, 20, "zsh", "/bin/zsh"),
+                proc(22, 21, "go-stress-local", "/tmp/go-stress-local"),
+            ],
+            ..Default::default()
+        };
+        let mut by_pid: HashMap<u32, &ProcInfo> = HashMap::new();
+        for p in &snap.procs {
+            by_pid.insert(p.process_id, p);
+        }
+        let mut actions: Vec<Action> = Vec::new();
+        detect_processes(&mut shared, &mut actions, &snap, &by_pid);
+        assert!(
+            shared.alerts.is_empty(),
+            "构建缓存与 IDE 启动的临时二进制不应告警: {:?}",
+            shared.alerts.iter().map(|a| a.title.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn detects_office_spawning_shell_child() {
+        let mut shared = Shared::new(true);
+        shared.settings.shield_enabled = true;
+        shared.alerts.clear();
+        let mut doc = proc(30, 1, "winword.exe", r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE");
+        doc.command_line = Some("WINWORD.EXE".into());
+        let mut child = proc(31, 30, "cmd.exe", r"C:\Windows\System32\cmd.exe");
+        child.command_line = Some("cmd.exe /c powershell -enc AAAA".into());
+        let snap = Snapshot {
+            procs: vec![doc, child],
+            ..Default::default()
+        };
+        let mut by_pid: HashMap<u32, &ProcInfo> = HashMap::new();
+        for p in &snap.procs {
+            by_pid.insert(p.process_id, p);
+        }
+        let mut actions: Vec<Action> = Vec::new();
+        detect_processes(&mut shared, &mut actions, &snap, &by_pid);
+        assert!(shared
+            .alerts
+            .iter()
+            .any(|a| a.title == "Office / 浏览器异常启动 Shell 或下载器"));
     }
 }

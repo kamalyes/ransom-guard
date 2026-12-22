@@ -10,7 +10,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::constants::paths::RULES_DIR_NAME;
 
-use super::schema::{parse_rules_document, CommandRule};
+use super::schema::{parse_rules_document, CommandRule, RuleException};
 
 /// 规则加载状态（用于诊断与界面展示）/ Rule loading status for diagnostics and UI
 #[derive(Clone, Debug)]
@@ -18,12 +18,14 @@ pub struct RulesStatus {
     pub dir: Option<PathBuf>,
     pub files_loaded: usize,
     pub rules_count: usize,
+    pub exceptions_count: usize,
     pub errors: Vec<String>,
 }
 
 #[derive(Debug)]
 struct LoadedRules {
     rules: Arc<[CommandRule]>,
+    exceptions: Arc<[RuleException]>,
     status: RulesStatus,
     fingerprint: DirFingerprint,
 }
@@ -51,6 +53,11 @@ static LOADED: RwLock<Option<Arc<LoadedRules>>> = RwLock::new(None);
 /// 获取当前生效的命令行规则（热加载后返回新版本）
 pub fn command_rules() -> Arc<[CommandRule]> {
     current().rules.clone()
+}
+
+/// 获取当前生效的规则例外（热加载后返回新版本）/ Active rule exceptions
+pub fn rule_exceptions() -> Arc<[RuleException]> {
+    current().exceptions.clone()
 }
 
 /// 获取规则加载状态
@@ -101,10 +108,12 @@ fn load_current() -> LoadedRules {
         Some(dir) => load_loaded_from_dir(&dir),
         None => LoadedRules {
             rules: Vec::new().into(),
+            exceptions: Vec::new().into(),
             status: RulesStatus {
                 dir: None,
                 files_loaded: 0,
                 rules_count: 0,
+                exceptions_count: 0,
                 errors: vec!["未找到外置 rules/ 目录（可放在程序同目录或通过 RANSOM_GUARD_RULES_DIR 指定）".into()],
             },
             fingerprint: DirFingerprint::default(),
@@ -113,9 +122,10 @@ fn load_current() -> LoadedRules {
 }
 
 fn load_loaded_from_dir(dir: &Path) -> LoadedRules {
-    let (rules, status) = load_rules_from_dir(dir);
+    let (rules, exceptions, status) = load_rules_from_dir(dir);
     LoadedRules {
         rules: rules.into(),
+        exceptions: exceptions.into(),
         status,
         fingerprint: fingerprint_rules_dir(dir),
     }
@@ -172,7 +182,7 @@ fn fingerprint_rules_dir(dir: &Path) -> DirFingerprint {
     }
 }
 
-fn load_rules_from_dir(dir: &Path) -> (Vec<CommandRule>, RulesStatus) {
+fn load_rules_from_dir(dir: &Path) -> (Vec<CommandRule>, Vec<RuleException>, RulesStatus) {
     let mut errors = Vec::new();
     let mut files = Vec::new();
     collect_yaml_files(dir, &mut files, &mut errors);
@@ -194,6 +204,7 @@ fn load_rules_from_dir(dir: &Path) -> (Vec<CommandRule>, RulesStatus) {
     }
 
     let mut rules = Vec::new();
+    let mut exceptions = Vec::new();
     let mut files_loaded = 0usize;
     for file in files {
         match fs::read_to_string(&file) {
@@ -201,6 +212,7 @@ fn load_rules_from_dir(dir: &Path) -> (Vec<CommandRule>, RulesStatus) {
                 Ok(doc) => {
                     files_loaded += 1;
                     rules.extend(doc.command_rules);
+                    exceptions.extend(doc.exceptions);
                 }
                 Err(e) => errors.push(format!("{}: {e}", file.display())),
             },
@@ -211,9 +223,10 @@ fn load_rules_from_dir(dir: &Path) -> (Vec<CommandRule>, RulesStatus) {
         dir: Some(dir.to_path_buf()),
         files_loaded,
         rules_count: rules.len(),
+        exceptions_count: exceptions.len(),
         errors,
     };
-    (rules, status)
+    (rules, exceptions, status)
 }
 
 fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
@@ -284,9 +297,10 @@ command_rules:
     #[test]
     fn external_rules_dir_loads_all_rules() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(RULES_DIR_NAME);
-        let (rules, status) = load_rules_from_dir(&dir);
+        let (rules, exceptions, status) = load_rules_from_dir(&dir);
         assert_eq!(status.rules_count, 54);
         assert_eq!(rules.len(), 54);
+        assert_eq!(status.exceptions_count, exceptions.len());
         assert_eq!(rules[0].title, "删除卷影副本");
         assert_eq!(rules[0].attack, vec!["T1490"]);
         assert!(rules.iter().any(|r| r.pattern == "csrutil disable"));
@@ -302,8 +316,9 @@ command_rules:
     #[test]
     fn missing_rules_dir_reports_error_and_no_rules() {
         let dir = temp_rules_dir("missing").join("not-exist");
-        let (rules, status) = load_rules_from_dir(&dir);
+        let (rules, exceptions, status) = load_rules_from_dir(&dir);
         assert!(rules.is_empty());
+        assert!(exceptions.is_empty());
         assert_eq!(status.rules_count, 0);
         assert!(!status.errors.is_empty());
     }
@@ -313,11 +328,37 @@ command_rules:
         let dir = temp_rules_dir("mixed");
         fs::write(dir.join("bad.yaml"), "not: [valid").unwrap();
         fs::write(dir.join("good.yaml"), rule_doc("evilcmd")).unwrap();
-        let (rules, status) = load_rules_from_dir(&dir);
+        let (rules, exceptions, status) = load_rules_from_dir(&dir);
         assert_eq!(rules.len(), 1);
+        assert!(exceptions.is_empty());
         assert_eq!(rules[0].pattern, "evilcmd");
         assert_eq!(status.files_loaded, 1);
         assert_eq!(status.errors.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exceptions_only_file_loads_without_command_rules() {
+        let dir = temp_rules_dir("exceptions");
+        fs::write(
+            dir.join("exceptions.yaml"),
+            r#"
+version: 1
+exceptions:
+  - rule: "测试规则"
+    process: "my-helper"
+    reason: "内部自动化脚本"
+    owner: "IT"
+"#,
+        )
+        .unwrap();
+        let (rules, exceptions, status) = load_rules_from_dir(&dir);
+        assert!(rules.is_empty());
+        assert_eq!(exceptions.len(), 1);
+        assert_eq!(exceptions[0].reason, "内部自动化脚本");
+        assert_eq!(status.exceptions_count, 1);
+        assert_eq!(status.files_loaded, 1);
+        assert!(status.errors.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -30,10 +30,20 @@
 | `version` | 整数 | 否（默认 1） | 当前仅支持 `1`，其他值解析失败 |
 | `command_rules` | 列表 | 否 | 命令行规则列表 |
 | `command_rules[].pattern` | 字符串 | 是 | 子串匹配特征；解析时 trim 并转小写，与进程命令行小写后执行 `contains`；空字符串非法 |
-| `command_rules[].title` | 字符串 | 是 | 规则描述；告警标题为 `可疑命令: <title>`，去重键为 `cmd:<pid>:<title>`；空字符串非法 |
+| `command_rules[].title` | 字符串 | 是 | 规则描述；告警标题为 `可疑命令: <title>`，去重键为 `cmd:<title>:<进程路径或名称>:<10分钟时间桶>`；空字符串非法 |
 | `command_rules[].severity` | 字符串 | 是 | `critical` / `high` / `medium` / `info`，对应严重 / 高危 / 中危 / 提示；其他值解析失败 |
 | `command_rules[].attack` | 字符串列表 | 否 | MITRE ATT&CK 技术编号（如 `T1490`、`T1562.001`）；统一转大写并去重，写入告警 `attack` 字段 |
 | `command_rules[].tags` | 字符串列表 | 否 | 兼容 Sigma 风格标签，仅识别 `attack.t1490` / `attack:t1490` 形式并规范化为 `T1490`；其他标签忽略 |
+| `exceptions` | 列表 | 否 | 规则例外列表，独立于规则逻辑；支持与规则同文件或单独的 `rules/local/exceptions.yaml` |
+| `exceptions[].rule` | 字符串 | 否（默认 `*`） | 目标规则 `title`，`*` 表示所有命令行规则 |
+| `exceptions[].process` | 字符串 | 否 | 进程名通配符，支持 `*` 与 `?`，ASCII 大小写不敏感 |
+| `exceptions[].path_contains` | 字符串 | 否 | 可执行路径子串，解析时转小写 |
+| `exceptions[].cmd_contains` | 字符串 | 否 | 命令行子串，解析时转小写 |
+| `exceptions[].reason` | 字符串 | 是 | 例外原因，不能为空，写入规则审计信息 |
+| `exceptions[].owner` | 字符串 | 否（默认 `local`） | 负责人 / 团队，用于审计与过期复核 |
+| `exceptions[].expires_at` | 字符串 | 否 | `YYYY-MM-DD`（当天 23:59:59 UTC 过期）或 Unix 秒；过期后例外自动失效；不填表示长期有效 |
+
+`process` / `path_contains` / `cmd_contains` 至少需要指定一个，避免无条件全局例外
 
 示例：
 
@@ -50,15 +60,44 @@ command_rules:
     tags: ["attack.t1562.001"]
 ```
 
+## 2.1 规则例外（exceptions）
+
+参考 Falco `exceptions`、Sigma `Filters`、Elastic rule exceptions 与 Wazuh level-0 子规则，误报治理不修改原始规则，而是独立维护带原因、负责人和过期时间的例外
+
+示例 `rules/local/exceptions.yaml`：
+
+```yaml
+version: 1
+exceptions:
+  - rule: "osascript 执行 Shell 脚本"
+    process: "company-helper*"
+    path_contains: "/opt/company"
+    cmd_contains: "do shell script"
+    reason: "内部自动化脚本"
+    owner: "IT"
+    expires_at: "2027-01-31"
+  - rule: "可疑命令: 编码 PowerShell"
+    process: "deploy-agent"
+    reason: "发布系统临时使用编码命令"
+    owner: "SRE"
+    expires_at: "2027-06-30"
+```
+
+- 例外仅作用于命令行规则匹配；ESF `exec` 事件与周期进程检测共用同一套例外
+- 过期例外会被忽略，但保留在文件中便于审计和续期；建议定期清理并记录复核结果
+- 例外文件可以只包含 `exceptions`，不需要 `command_rules`
+- 规则命中但被例外过滤时，不产生告警，也不标记危险进程
+
 ## 3 匹配与处置
 
-- 每个进程的 `command_line` 转小写后逐条按文件顺序匹配 `pattern`；命中即产生告警并标记危险进程，规则携带的 ATT&CK 标签写入告警并在界面/导出/集群上报中保留
+- 每个进程的 `command_line` 转小写后逐条按文件顺序匹配 `pattern`；命中且未被 `exceptions` 过滤时产生告警并标记危险进程，规则携带的 ATT&CK 标签写入告警并在界面/导出/集群上报中保留
+- 命令行、进程、活动、网络告警使用 `规则 + 进程路径/名称 + 10 分钟时间桶` 去重，避免同一误报随 PID 变化重复产生
 - 仅 `critical` 告警在非演示、未暂停防护且开启对应开关时进入自动处置；`high` / `medium` / `info` 只预警
 - `--demo` 与 `--check` 不执行真实处置
 
 ## 4 校验与回归
 
-- 单元测试：`core::detect::schema` 覆盖合法解析、字段为空、未知 severity、错误版本、非法 YAML 与 `attack` / Sigma `tags` 规范化；`core::detect::registry` 覆盖外置规则加载、内置规则数量、ATT&CK 标签、缺失目录提示与单文件失败不影响其他文件；`core::detect::signature_policy` 覆盖默认策略、优先级、同优先级 deny、通配符、`certificate` 规则、`paths` / `exclude_paths` 路径作用域、白名单默认拒绝与非法文档；`core::detect::rules_signature` 覆盖 macOS 系统二进制签名判定；`core::esf` 覆盖事件解析（`exec` 含事件签名 / `mmap` / `close(modified)` / `mount` / `unmount` / `fork` / `exit` / `auth_*`）、exec 命令规则命中、蜜罐/后缀文件事件、进程链与事件流统计、AUTH 事件解析/决策/响应写回与事件流消费；`core::respond::file_guard` 覆盖诱饵/勒索后缀拦截与开关；`core::intel` 覆盖 IOC 解析、存储匹配、缓存 TTL、本地订阅同步与厂商响应解析；`core::memscan` 覆盖 ASCII/UTF-16LE 缓冲扫描、文件流式扫描、特征构造与自身进程内存扫描
+- 单元测试：`core::detect::schema` 覆盖合法解析、字段为空、未知 severity、错误版本、非法 YAML、`attack` / Sigma `tags` 规范化以及 `exceptions` 解析、作用域匹配、过期失效与非法例外；`core::detect::registry` 覆盖外置规则加载、内置规则数量、ATT&CK 标签、缺失目录提示、单文件失败不影响其他文件与仅含 `exceptions` 的例外文件；`core::detect::signature_policy` 覆盖默认策略、优先级、同优先级 deny、通配符、`certificate` 规则、`paths` / `exclude_paths` 路径作用域、白名单默认拒绝与非法文档；`core::detect::rules_signature` 覆盖 macOS 系统二进制签名判定；`core::esf` 覆盖事件解析（`exec` 含事件签名 / `mmap` / `close(modified)` / `mount` / `unmount` / `fork` / `exit` / `auth_*`）、exec 命令规则命中、蜜罐/后缀文件事件、进程链与事件流统计、AUTH 事件解析/决策/响应写回与事件流消费；`core::respond::file_guard` 覆盖诱饵/勒索后缀拦截与开关；`core::intel` 覆盖 IOC 解析、存储匹配、缓存 TTL、本地订阅同步、厂商响应解析与私网 / 回环 / 链路本地 IP 过滤；`core::memscan` 覆盖 ASCII/UTF-16LE 缓冲扫描、文件流式扫描、特征构造与自身进程内存扫描
 - 修改规则后运行：
 
 ```zsh

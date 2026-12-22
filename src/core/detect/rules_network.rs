@@ -6,7 +6,8 @@ use crate::core::respond::guard;
 use crate::core::respond::policy::Action;
 use crate::model::*;
 
-use super::engine::{mark, push_alert_with_attack};
+use super::engine::{dedup_bucket, mark, process_dedup_id, push_alert_with_attack};
+use crate::core::watch::benign;
 
 pub(super) fn detect_network(
     s: &mut Shared,
@@ -27,6 +28,12 @@ pub(super) fn detect_network(
         let pname = pinfo
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "?".to_string());
+        let exe = pinfo
+            .and_then(|p| p.executable_path.clone())
+            .unwrap_or_default();
+        let exe_l = exe.to_ascii_lowercase();
+        let bucket = dedup_bucket();
+        let proc_key = process_dedup_id(&pname, &exe_l);
         let intel_hit = if settings.intel_enabled {
             s.intel.is_bad_ip(&rip_norm)
         } else {
@@ -45,13 +52,15 @@ pub(super) fn detect_network(
                 ),
                 Some(c.owning_process),
                 Some(rip.clone()),
-                format!("c2:{}:{}", c.owning_process, rip),
+                format!("c2:{}:{}:{}", proc_key, rip_norm, bucket),
                 vec!["T1071".into()],
             );
             mark(s, c.owning_process, "外联 C2 黑名单");
         } else if let Some(reason) = intel_hit {
-            // 情报源常把共享 CDN / 云服务 IP 标为恶意，浏览器与系统更新外联先跳过，避免大面积误报
-            if crate::core::watch::benign::is_benign_network_process(&pname) {
+            // 情报源常把共享 CDN / 云服务 IP 标为恶意，浏览器、系统更新与平台进程外联先跳过
+            if benign::is_benign_network_process(&pname)
+                || benign::is_platform_process(&pname, &exe_l)
+            {
                 continue;
             }
             push_alert_with_attack(
@@ -72,20 +81,16 @@ pub(super) fn detect_network(
                 ),
                 Some(c.owning_process),
                 Some(rip.clone()),
-                format!("intel:ip:{}:{}", c.owning_process, rip),
+                format!("intel:ip:{}:{}:{}", proc_key, rip_norm, bucket),
                 vec!["T1071".into()],
             );
             mark(s, c.owning_process, "外联威胁情报恶意 IP");
         } else if c.remote_port == 443 {
-            let exe = pinfo
-                .and_then(|p| p.executable_path.clone())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if exe.contains("\\temp\\")
-                || exe.starts_with("/tmp/")
-                || exe.starts_with("/private/tmp/")
-                || exe.starts_with("/var/tmp/")
-                || exe.contains("syshealth")
+            if exe_l.contains("\\temp\\")
+                || exe_l.starts_with("/tmp/")
+                || exe_l.starts_with("/private/tmp/")
+                || exe_l.starts_with("/var/tmp/")
+                || exe_l.contains("syshealth")
             {
                 push_alert_with_attack(
                     s,
@@ -99,7 +104,7 @@ pub(super) fn detect_network(
                     ),
                     Some(c.owning_process),
                     None,
-                    format!("c2h:{}:{}", c.owning_process, rip),
+                    format!("c2h:{}:{}:{}", proc_key, rip, bucket),
                     vec!["T1071.001".into()],
                 );
                 mark(s, c.owning_process, "可疑程序外联");

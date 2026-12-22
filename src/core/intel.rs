@@ -79,6 +79,30 @@ pub struct IntelStore {
     pub sources: Vec<SourceStatus>,
 }
 
+/// 判断 IP 是否为可路由公网地址 / Whether an IP is public and eligible for IOC matching
+pub(crate) fn is_public_ip(addr: &IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast())
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let unique_local = (seg[0] & 0xfe00) == 0xfc00;
+            let link_local = (seg[0] & 0xffc0) == 0xfe80;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || unique_local
+                || link_local)
+        }
+    }
+}
+
 impl IntelStore {
     pub fn summary(&self) -> String {
         let updated = if self.updated_at.is_empty() {
@@ -100,6 +124,12 @@ impl IntelStore {
     /// 判断 IP 是否命中情报：先查订阅 IOC，再查未过期的在线信誉缓存
     pub fn is_bad_ip(&self, ip: &str) -> Option<String> {
         let ip_norm = guard::validate_ip(ip).unwrap_or_else(|_| ip.trim().to_string());
+        // 私网 / 回环 / 链路本地地址不参与威胁情报命中，避免共享内网与本地服务误报
+        if let Ok(addr) = ip_norm.parse::<IpAddr>() {
+            if !is_public_ip(&addr) {
+                return None;
+            }
+        }
         if self.ips.contains(&ip_norm) {
             return Some("命中 IOC 订阅 IP 列表".to_string());
         }
@@ -1994,6 +2024,32 @@ mod tests {
             intel_source_threatfeeds: false,
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn private_and_special_ips_never_match_intel() {
+        let mut store = IntelStore::default();
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.8",
+            "172.16.1.2",
+            "192.168.1.10",
+            "169.254.10.20",
+            "224.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "203.0.113.66",
+        ] {
+            store.ips.insert(ip.to_string());
+        }
+        assert!(store.is_bad_ip("127.0.0.1").is_none());
+        assert!(store.is_bad_ip("192.168.1.10").is_none());
+        assert!(store.is_bad_ip("169.254.10.20").is_none());
+        assert!(store.is_bad_ip("::1").is_none());
+        assert!(store.is_bad_ip("fc00::1").is_none());
+        assert!(store.is_bad_ip("fe80::1").is_none());
+        assert!(store.is_bad_ip("203.0.113.66").is_some());
     }
 
     #[test]

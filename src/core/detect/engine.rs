@@ -18,6 +18,22 @@ pub(super) fn mark(s: &mut Shared, pid: u32, reason: &str) {
     s.danger_reason.insert(pid, reason.to_string());
 }
 
+/// 10 分钟去重时间桶，避免同一噪声随 PID 变化反复告警 / 10-minute dedup bucket independent of PID
+pub(super) fn dedup_bucket() -> String {
+    let now = chrono::Local::now();
+    let minutes = now.format("%M").to_string().parse::<u32>().unwrap_or(0);
+    format!("{}{:02}", now.format("%Y%m%d%H"), minutes / 10)
+}
+
+/// 稳定进程标识：优先可执行文件路径，其次进程名 / Stable process key for alert dedup
+pub(super) fn process_dedup_id(name: &str, exe: &str) -> String {
+    let path = exe.trim().to_ascii_lowercase();
+    if !path.is_empty() {
+        return crate::core::util::text::truncate(&path, 160);
+    }
+    crate::core::util::text::truncate(&name.trim().to_ascii_lowercase(), 80)
+}
+
 /// 写入一条告警；若为新告警则记录候选处置动作
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_alert(
