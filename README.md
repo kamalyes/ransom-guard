@@ -272,9 +272,9 @@ cargo build --release --bins
 
 | 可执行文件 | 用途 |
 |---|---|
-| `ransom-guard` | 主程序（GUI / `--daemon` 守护 / CLI 诊断 / `--mode panel` 远程面板） |
+| `ransom-guard` | 主程序（GUI / `--daemon` 守护 / CLI 诊断 / `--mode panel` 远程面板 / `--mode agent` 端侧守护 / `--mode tunnel-edge` 隧道边缘） |
 | `ransom-guard-setup` | 图形化安装向导 |
-| `ransom-guard-master` / `ransom-guard-control` / `ransom-guard-agent` | 集群角色 |
+| `ransom-guard-master` / `ransom-guard-control` | 集群角色 |
 | `ransom-guard-demo-cluster` | 一键集群演练 |
 
 交叉编译 Windows：
@@ -507,6 +507,8 @@ ESF 实时事件流（`exec` / `mmap` / `close` / `mount` / `unmount` / `fork` /
 
 ## 分布式集群（P8b / P8c）
 
+Kubernetes 部署清单与快速上手见 [deploy/k8s/README.md](deploy/k8s/README.md)（PostgreSQL + Master + Control + Tunnel Edge + 演示 Agent）
+
 ```mermaid
 flowchart LR
   A1[Agent 终端 1<br/>SQLite outbox] -- mTLS gRPC 双向流 --> M[Master<br/>PostgreSQL / 内存回退<br/>mTLS + 保留清理]
@@ -524,7 +526,7 @@ flowchart LR
 export DATABASE_URL='postgres://postgres:rgpass@127.0.0.1:5432/rgdb?sslmode=disable'
 ./target/release/ransom-guard-master --listen 127.0.0.1:19090 --db "$DATABASE_URL"
 ./target/release/ransom-guard-control --listen 127.0.0.1:8284 --master 127.0.0.1:19090
-./target/release/ransom-guard-agent --master 127.0.0.1:19090 --agent-id demo-01 --demo-alert \
+./target/release/ransom-guard --mode agent --master 127.0.0.1:19090 --agent-id demo-01 --demo-alert \
   --outbox /var/lib/ransom-guard/agent_outbox.db --work-dir /var/lib/ransom-guard --demo-data
 ./target/release/ransom-guard --mode panel --control http://127.0.0.1:8284 --check
 ```
@@ -550,7 +552,7 @@ P8c 安全与留存示例：
   --listen-tls-cert pki/server.crt --listen-tls-key pki/server.key --auth-config pki/auth.yaml
 
 # 4) Agent：mTLS 证书 CN 必须与 --agent-id 一致
-./target/release/ransom-guard-agent --master 127.0.0.1:19090 --agent-id demo-01 --demo-alert --demo-data \
+./target/release/ransom-guard --mode agent --master 127.0.0.1:19090 --agent-id demo-01 --demo-alert --demo-data \
   --tls-ca pki/ca.crt --tls-cert pki/agents/demo-01.crt --tls-key pki/agents/demo-01.key
 
 # 5) Panel：访问自签 HTTPS Control 时指定 CA

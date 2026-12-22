@@ -17,7 +17,10 @@ pub async fn connect(
     master_tls: Option<&TlsClientOptions>,
 ) -> Result<ControlServiceClient<Channel>, String> {
     let channel = tls::connect_channel(master_addr, master_tls).await?;
-    Ok(ControlServiceClient::new(channel))
+    let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+    Ok(ControlServiceClient::new(channel)
+        .max_decoding_message_size(max)
+        .max_encoding_message_size(max))
 }
 
 #[cfg(test)]

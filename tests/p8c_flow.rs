@@ -390,6 +390,7 @@ async fn mtls_identity_revocation_rotation_and_https_control() {
         work_dir: Some(agent_work.display().to_string()),
         demo_data: true,
         tls: agent_opts,
+        tunnel: None,
     };
     let agent_task = tokio::spawn(async move {
         let _ = agent::run(agent_options).await;

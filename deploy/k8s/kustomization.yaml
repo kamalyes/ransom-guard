@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ransom-guard
+resources:
+  - namespace.yaml
+  - secrets.yaml
+  - configmap.yaml
+  - postgres.yaml
+  - master.yaml
+  - control.yaml
+  - tunnel-edge.yaml
+  - demo-web.yaml
+  - agent.yaml
+images:
+  - name: ransom-guard
+    newName: ransom-guard
+    newTag: local
+  - name: postgres
+    newName: postgres
+    newTag: 16-alpine
+  - name: nginx
+    newName: nginx
+    newTag: alpine

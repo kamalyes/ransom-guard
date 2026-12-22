@@ -900,6 +900,18 @@ fn run_verify_seal(dir: Option<&str>, json: bool) -> i32 {
     }
 }
 
+/// 在主程序内运行异步角色模式（Agent / Tunnel Edge）
+fn block_on_role<F>(future: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化异步运行时失败: {e}"))?;
+    runtime.block_on(future)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Windows 随包附带 Mesa llvmpipe 软件 OpenGL，兼容虚拟机 / 远程桌面等无 OpenGL 2.0 环境
     #[cfg(target_os = "windows")]
@@ -933,8 +945,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         return Ok(());
     }
+    if mode == "agent" {
+        let options = ransom_guard::agent::options_from_args(&args);
+        block_on_role(ransom_guard::agent::run(options))
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        return Ok(());
+    }
+    if mode == "tunnel-edge" || mode == "tunnel" {
+        let options = ransom_guard::tunnel::edge::options_from_args(&args);
+        block_on_role(ransom_guard::tunnel::edge::run(options))
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        return Ok(());
+    }
     if mode != "standalone" {
-        eprintln!("未知模式 {mode}：master / control / agent 请使用对应 ransom-guard-* 可执行文件，panel 请用 --mode panel");
+        eprintln!("未知模式 {mode}：可用模式 standalone / panel / agent / tunnel-edge；master / control 请使用对应 ransom-guard-* 可执行文件");
         std::process::exit(2);
     }
 

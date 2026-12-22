@@ -17,7 +17,7 @@ pub struct Plugin {
 }
 
 /// 全部插件（顺序即界面展示顺序）
-pub const PLUGINS: [Plugin; 5] = [
+pub const PLUGINS: [Plugin; 6] = [
     Plugin {
         key: "base",
         name: "基础防护",
@@ -46,6 +46,12 @@ pub const PLUGINS: [Plugin; 5] = [
         key: "unattended",
         name: "无人值守",
         desc: "自动签名升级、升级前后 hook、失败回滚与全程无人值守重启",
+        free: false,
+    },
+    Plugin {
+        key: "remote",
+        name: "远程桌面",
+        desc: "基于 Agent 出站通道的屏幕查看与键鼠控制，双人审批、TTL 与全程审计",
         free: false,
     },
 ];
@@ -88,7 +94,7 @@ mod tests {
     #[test]
     fn paid_plugins_require_license() {
         let s = Settings::default();
-        for key in ["vault", "business", "cluster", "unattended"] {
+        for key in ["vault", "business", "cluster", "unattended", "remote"] {
             assert!(!enabled(&s, key), "{key} 不应在免费版启用");
             assert_eq!(label(&s, key).0, "需激活码");
         }

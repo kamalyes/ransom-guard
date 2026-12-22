@@ -451,6 +451,7 @@ pub struct TlsStream<S> {
     conn: TlsConn,
     out: Vec<u8>,
     out_pos: usize,
+    pending_in: Vec<u8>,
     close_sent: bool,
 }
 
@@ -461,8 +462,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             conn,
             out: Vec::new(),
             out_pos: 0,
+            pending_in: Vec::new(),
             close_sent: false,
         }
+    }
+
+    /// 向 rustls 喂入一段已读到的密文：每次只做一次 read_tls 与 process_new_packets，
+    /// 剩余密文保留在 pending_in，等待上层取走明文后再继续，避免触发 received plaintext buffer full
+    fn feed_pending_once(&mut self) -> io::Result<()> {
+        if self.pending_in.is_empty() {
+            return Ok(());
+        }
+        let mut slice: &[u8] = &self.pending_in;
+        let n = match &mut self.conn {
+            TlsConn::Server(c) => c.read_tls(&mut slice),
+            TlsConn::Client(c) => c.read_tls(&mut slice),
+        }
+        .map_err(tls_io_err)?;
+        if n == 0 {
+            self.pending_in.clear();
+            return Ok(());
+        }
+        self.pending_in.drain(..n);
+        match &mut self.conn {
+            TlsConn::Server(c) => c.process_new_packets().map(|_| ()),
+            TlsConn::Client(c) => c.process_new_packets().map(|_| ()),
+        }
+        .map_err(tls_io_err)
     }
 
     /// 作为 TLS 客户端连接并完成握手
@@ -565,15 +591,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }
+            if !me.pending_in.is_empty() {
+                if let Err(e) = me.feed_pending_once() {
+                    return Poll::Ready(Err(e));
+                }
+                continue;
+            }
             let mut raw = [0u8; 4096];
             match poll_read_raw(&mut me.io, cx, &mut raw) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
-                Poll::Ready(Ok(n)) => {
-                    if let Err(e) = me.conn.feed_tls(&raw[..n]) {
-                        return Poll::Ready(Err(e));
-                    }
-                }
+                Poll::Ready(Ok(n)) => me.pending_in.extend_from_slice(&raw[..n]),
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             }
         }
@@ -587,12 +615,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
+        // 先排空 rustls 中待发送的加密数据并尽量刷到底层，避免发送缓冲已满导致 write_plain 返回 0
+        if let Err(e) = me.conn.drain_write(&mut me.out) {
+            return Poll::Ready(Err(e));
+        }
         match me.poll_flush_out(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }
         let n = match me.conn.write_plain(buf) {
+            Ok(0) if !buf.is_empty() => {
+                // 已排空仍无法写入时注册可写通知，绝不向 h2 返回 Ok(0) 触发 WriteZero
+                return match me.poll_flush_out(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(())) => Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS 发送缓冲无法写入",
+                    ))),
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                };
+            }
             Ok(n) => n,
             Err(e) => return Poll::Ready(Err(e)),
         };
@@ -803,5 +846,84 @@ fn ensure_url(addr: &str) -> String {
         raw.to_string()
     } else {
         format!("http://{raw}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn large_payload_roundtrip_over_tls() {
+        let dir = std::env::temp_dir().join(format!("rg-tls-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ca = pki::generate_ca("RansomGuard TLS Test CA", 1).unwrap();
+        let leaf = pki::issue_leaf(
+            &ca.cert_pem,
+            &ca.key_pem,
+            "localhost",
+            true,
+            &["localhost".to_string()],
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            1,
+        )
+        .unwrap();
+        let ca_path = dir.join("ca.crt");
+        let cert_path = dir.join("server.crt");
+        let key_path = dir.join("server.key");
+        std::fs::write(&ca_path, &ca.cert_pem).unwrap();
+        std::fs::write(&cert_path, &leaf.cert_pem).unwrap();
+        std::fs::write(&key_path, &leaf.key_pem).unwrap();
+
+        let acceptor = Arc::new(
+            TlsAcceptor::new(
+                TlsServerOptions {
+                    cert: Some(cert_path.display().to_string()),
+                    key: Some(key_path.display().to_string()),
+                    ca: None,
+                    revoked_file: None,
+                },
+                ALPN_H2,
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = vec![7u8; 200_000];
+        let expect = payload.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut io = acceptor.accept(tcp).await.unwrap();
+            let mut buf = vec![0u8; expect.len()];
+            io.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, expect);
+            io.write_all(&buf).await.unwrap();
+            io.flush().await.unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let config = Arc::new(
+            build_client_config(
+                &TlsClientOptions {
+                    ca: Some(ca_path.display().to_string()),
+                    cert: None,
+                    key: None,
+                    server_name: None,
+                },
+                ALPN_H2,
+            )
+            .unwrap(),
+        );
+        let name = ServerName::try_from("localhost".to_string()).unwrap();
+        let mut io = TlsStream::connect(tcp, config, name).await.unwrap();
+        io.write_all(&payload).await.unwrap();
+        io.flush().await.unwrap();
+        let mut buf = vec![0u8; payload.len()];
+        io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, payload);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

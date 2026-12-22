@@ -155,19 +155,26 @@ pub async fn serve_listener_with_tls(
         state: state.clone(),
     };
     let control = control_service::MasterControlService { state };
+    let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+    let gateway_service = AgentGatewayServer::new(gateway)
+        .max_decoding_message_size(max)
+        .max_encoding_message_size(max);
+    let control_service = ControlServiceServer::new(control)
+        .max_decoding_message_size(max)
+        .max_encoding_message_size(max);
     if let Some(acceptor) = tls {
         let incoming = tls::tls_incoming(listener, acceptor);
         Server::builder()
-            .add_service(AgentGatewayServer::new(gateway))
-            .add_service(ControlServiceServer::new(control))
+            .add_service(gateway_service)
+            .add_service(control_service)
             .serve_with_incoming(incoming)
             .await
             .map_err(|e| format!("master 服务异常: {e}"))
     } else {
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         Server::builder()
-            .add_service(AgentGatewayServer::new(gateway))
-            .add_service(ControlServiceServer::new(control))
+            .add_service(gateway_service)
+            .add_service(control_service)
             .serve_with_incoming(incoming)
             .await
             .map_err(|e| format!("master 服务异常: {e}"))

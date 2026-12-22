@@ -196,7 +196,7 @@ flowchart LR
 | 模式 | 入口 | 说明 |
 |---|---|---|
 | Standalone | `ransom-guard`（默认） | 当前单机桌面模式：本地采集/检测/处置 + egui，不经网络 |
-| Agent | `ransom-guard-agent --master host:19090 --enroll-token ...` | 端侧守护进程，无界面，本地引擎 + uplink/outbox |
+| Agent | `ransom-guard --mode agent --master host:19090 ...` | 端侧守护进程，无界面，本地引擎 + uplink/outbox + 可选 Tunnel Edge 出站隧道 |
 | Master | `ransom-guard-master --listen 0.0.0.0:19090 --db ...` | 状态中心，只暴露 gRPC 服务（Agent / Control） |
 | Control | `ransom-guard-control --master 127.0.0.1:19090 --listen 0.0.0.0:8284` | 无状态 HTTP/SSE 边缘 |
 | Panel | `ransom-guard --mode panel --control ...` | 远程面板，只访问 Control |
@@ -208,11 +208,10 @@ flowchart LR
 proto/                            # 平铺契约：common.proto / agent.proto / control.proto
 src/
 ├── bin/
-│   ├── ransom-guard.rs           # Standalone / Panel（P8a 暂由 src/main.rs 承担）
-│   ├── ransom-guard-agent.rs
 │   ├── ransom-guard-master.rs
 │   ├── ransom-guard-control.rs
 │   └── ransom-guard-demo-cluster.rs # 一键演练
+├── main.rs                       # 主程序：Standalone / Panel / Agent / Tunnel Edge
 ├── lib.rs                        # 共享库入口（各 bin 复用）
 ├── app/
 │   └── modes/                    # standalone / panel / agent / master / control

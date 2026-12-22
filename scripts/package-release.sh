@@ -13,7 +13,7 @@ BUILD=1
 
 MAC_APP="Ransom Guard.app"
 INSTALLER_APP="Ransom Guard Installer.app"
-CLUSTER_BINS=(ransom-guard-master ransom-guard-control ransom-guard-agent ransom-guard-demo-cluster)
+CLUSTER_BINS=(ransom-guard-master ransom-guard-control ransom-guard-demo-cluster)
 
 if [[ "$BUILD" == "1" ]]; then
   echo "==> 构建 macOS arm64"

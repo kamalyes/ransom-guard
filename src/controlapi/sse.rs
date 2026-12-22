@@ -45,6 +45,11 @@ fn event_name(kind: EventKind) -> &'static str {
         EventKind::Hunt => "hunt",
         EventKind::Command => "command",
         EventKind::Audit => "audit",
+        EventKind::Remote => "remote",
+        EventKind::RemoteInput => "remote_input",
+        EventKind::RemoteShell => "remote_shell",
+        EventKind::RemoteMedia => "remote_media",
+        EventKind::RemoteFile => "remote_file",
         EventKind::Unspecified => "message",
     }
 }

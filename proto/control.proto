@@ -30,41 +30,41 @@ message GetOverviewRequest {}
 // 列出 Agent 请求：可按在线状态过滤
 // [EN] List agents request: optionally filtered by presence
 message ListAgentsRequest {
-  AgentStatus status = 1;  // 只返回该状态的 Agent；未指定表示全部 | [EN] Restrict to this status; unspecified returns all
+  AgentStatus status = 1; // 只返回该状态的 Agent；未指定表示全部 | [EN] Restrict to this status; unspecified returns all
 }
 
 // 列出 Agent 响应
 // [EN] List agents response
 message ListAgentsResponse {
-  repeated AgentSummary agents = 1;  // Agent 摘要列表 | [EN] Agent summaries
+  repeated AgentSummary agents = 1; // Agent 摘要列表 | [EN] Agent summaries
 }
 
 // 读取单个 Agent 请求
 // [EN] Single agent request
 message GetAgentRequest {
-  string agent_id = 1;  // 目标 Agent 标识 | [EN] Target agent identifier
+  string agent_id = 1; // 目标 Agent 标识 | [EN] Target agent identifier
 }
 
 // 列出告警请求：按 Agent、最低严重级别与处理状态过滤，按接收时间倒序返回
 // [EN] List alerts request: filters by agent, minimum severity and handling status; newest received first
 message ListAlertsRequest {
-  string agent_id = 1;      // 只看该 Agent，空表示全部 | [EN] Restrict to one agent; empty means all
+  string agent_id = 1; // 只看该 Agent，空表示全部 | [EN] Restrict to one agent; empty means all
   Severity min_severity = 2; // 最低严重级别，未指定或 INFO 不设下限 | [EN] Minimum severity; unspecified or INFO means no floor
-  AlertStatus status = 3;   // 只看该处理状态，未指定表示全部 | [EN] Restrict to this status; unspecified returns all
-  uint32 limit = 4;         // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
+  AlertStatus status = 3; // 只看该处理状态，未指定表示全部 | [EN] Restrict to this status; unspecified returns all
+  uint32 limit = 4; // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
 }
 
 // 列出告警响应
 // [EN] List alerts response
 message ListAlertsResponse {
-  repeated AlertSummary alerts = 1;  // 告警摘要列表 | [EN] Alert summaries
+  repeated AlertSummary alerts = 1; // 告警摘要列表 | [EN] Alert summaries
 }
 
 // 确认告警请求：按 alert_uuid 幂等确认，重复确认不报错
 // [EN] Acknowledge alert request: idempotent by alert_uuid; acknowledging twice is not an error
 message AckAlertRequest {
-  string alert_uuid = 1;  // 要确认的告警标识 | [EN] Alert identifier to acknowledge
-  string actor = 2;       // 确认人，由 Control 鉴权后透传并写入审计 | [EN] Actor set by the Control after authentication and recorded in audit
+  string alert_uuid = 1; // 要确认的告警标识 | [EN] Alert identifier to acknowledge
+  string actor = 2; // 确认人，由 Control 鉴权后透传并写入审计 | [EN] Actor set by the Control after authentication and recorded in audit
 }
 
 // 订阅事件流请求：无参数，Master 先推一条 overview 再持续推增量
@@ -74,15 +74,20 @@ message WatchEventsRequest {}
 // 事件流推送项：kind 决定哪个字段有效，其余字段留空
 // [EN] Event stream item: kind selects which field is set; the others stay empty
 message ControlEvent {
-  EventKind kind = 1;              // 事件类型 | [EN] Event kind
-  AgentSummary agent = 2;          // kind 为 AGENT 时有效 | [EN] Set when kind is AGENT
-  AlertSummary alert = 3;          // kind 为 ALERT 时有效 | [EN] Set when kind is ALERT
-  PolicyVersion policy = 4;        // kind 为 POLICY 时有效 | [EN] Set when kind is POLICY
-  Overview overview = 5;           // 总览快照，随事件刷新 | [EN] Overview snapshot refreshed with the event
-  HuntTask hunt = 6;               // kind 为 HUNT 时有效 | [EN] Set when kind is HUNT
-  CommandTask command = 7;         // kind 为 COMMAND 时有效 | [EN] Set when kind is COMMAND
-  AuditRecord audit = 8;           // kind 为 AUDIT 时有效 | [EN] Set when kind is AUDIT
+  EventKind kind = 1; // 事件类型 | [EN] Event kind
+  AgentSummary agent = 2; // kind 为 AGENT 时有效 | [EN] Set when kind is AGENT
+  AlertSummary alert = 3; // kind 为 ALERT 时有效 | [EN] Set when kind is ALERT
+  PolicyVersion policy = 4; // kind 为 POLICY 时有效 | [EN] Set when kind is POLICY
+  Overview overview = 5; // 总览快照，随事件刷新 | [EN] Overview snapshot refreshed with the event
+  HuntTask hunt = 6; // kind 为 HUNT 时有效 | [EN] Set when kind is HUNT
+  CommandTask command = 7; // kind 为 COMMAND 时有效 | [EN] Set when kind is COMMAND
+  AuditRecord audit = 8; // kind 为 AUDIT 时有效 | [EN] Set when kind is AUDIT
   HuntResultChunk hunt_result = 9; // kind 为 HUNT 且携带新结果分块时有效 | [EN] Set on HUNT events carrying a new result chunk
+  RemoteSession remote_session = 10; // kind 为 REMOTE 时有效 | [EN] Set when kind is REMOTE
+  RemoteInput remote_input = 11; // kind 为 REMOTE_INPUT 时有效 | [EN] Set when kind is REMOTE_INPUT
+  RemoteShellDispatch remote_shell_dispatch = 12; // kind 为 REMOTE_SHELL 时有效 | [EN] Set when kind is REMOTE_SHELL
+  RemoteMediaDispatch remote_media_dispatch = 13; // kind 为 REMOTE_MEDIA 时有效 | [EN] Set when kind is REMOTE_MEDIA
+  RemoteFileDispatch remote_file_dispatch = 14; // kind 为 REMOTE_FILE 时有效 | [EN] Set when kind is REMOTE_FILE
 }
 
 //===========================  Control 策略 | control_policy  ==========================//
@@ -94,21 +99,21 @@ message ListPoliciesRequest {}
 // 列出策略版本响应：按版本号倒序
 // [EN] List policies response, newest version first
 message ListPoliciesResponse {
-  repeated PolicyVersion policies = 1;  // 全部策略版本 | [EN] All policy versions
+  repeated PolicyVersion policies = 1; // 全部策略版本 | [EN] All policy versions
 }
 
 // 发布策略请求：内容非空时生成新版本并置为生效，旧版本保留用于回滚
 // [EN] Publish policy request: non-empty content creates a new active version; older versions stay for rollback
 message PublishPolicyRequest {
-  string content = 1;  // 策略原文（YAML）| [EN] Raw policy content, YAML
-  string actor = 2;    // 操作人，写入审计与版本记录 | [EN] Actor recorded in audit and version history
+  string content = 1; // 策略原文（YAML）| [EN] Raw policy content, YAML
+  string actor = 2; // 操作人，写入审计与版本记录 | [EN] Actor recorded in audit and version history
 }
 
 // 回滚策略请求：把旧版本重新置为生效并下发给在线 Agent
 // [EN] Rollback policy request: reactivates an older version and pushes it to online agents
 message RollbackPolicyRequest {
-  uint64 target_version = 1;  // 目标版本，0 表示当前生效版本的上一版 | [EN] Target version; 0 picks the version before the active one
-  string actor = 2;           // 操作人 | [EN] Actor
+  uint64 target_version = 1; // 目标版本，0 表示当前生效版本的上一版 | [EN] Target version; 0 picks the version before the active one
+  string actor = 2; // 操作人 | [EN] Actor
 }
 
 // 读取策略漂移请求：无参数
@@ -120,10 +125,10 @@ message GetPolicyDriftRequest {}
 // 创建 Hunt 请求：选择器为空时默认全部 Agent
 // [EN] Create hunt request: an empty selector defaults to every agent
 message CreateHuntRequest {
-  string query = 1;               // 本地检索关键字 | [EN] Keyword searched locally
-  HuntSelector selector = 2;      // 目标选择器 | [EN] Target selector
-  string actor = 3;               // 创建人 | [EN] Creator
-  int64 expires_at_unix = 4;      // 过期时间 Unix 秒，0 表示默认 1 小时 | [EN] Expiry in Unix seconds, 0 uses a one-hour default
+  string query = 1; // 本地检索关键字 | [EN] Keyword searched locally
+  HuntSelector selector = 2; // 目标选择器 | [EN] Target selector
+  string actor = 3; // 创建人 | [EN] Creator
+  int64 expires_at_unix = 4; // 过期时间 Unix 秒，0 表示默认 1 小时 | [EN] Expiry in Unix seconds, 0 uses a one-hour default
 }
 
 // 列出 Hunt 请求：无参数，按创建时间倒序返回
@@ -133,13 +138,13 @@ message ListHuntsRequest {}
 // 列出 Hunt 响应
 // [EN] List hunts response
 message ListHuntsResponse {
-  repeated HuntTask hunts = 1;    // Hunt 任务列表 | [EN] Hunt tasks
+  repeated HuntTask hunts = 1; // Hunt 任务列表 | [EN] Hunt tasks
 }
 
 // 读取单个 Hunt 请求
 // [EN] Get hunt request
 message GetHuntRequest {
-  string hunt_id = 1;             // Hunt 标识 | [EN] Hunt identifier
+  string hunt_id = 1; // Hunt 标识 | [EN] Hunt identifier
 }
 
 //===========================  Control 处置命令 | control_command  ==========================//
@@ -148,42 +153,242 @@ message GetHuntRequest {
 // [EN] Create command request: high-risk commands wait for approval by default; auto_approve releases them
 // under policy
 message CreateCommandRequest {
-  string agent_id = 1;                  // 目标 Agent | [EN] Target agent
-  CommandKind kind = 2;                 // 命令类型 | [EN] Command kind
-  map<string, string> params = 3;       // 命令参数 | [EN] Command parameters
-  string reason = 4;                    // 申请理由 | [EN] Request reason
-  string actor = 5;                     // 申请人 | [EN] Requester
-  uint32 ttl_secs = 6;                  // 有效期秒数，0 使用默认 300 秒 | [EN] TTL in seconds; 0 uses the 300-second default
-  bool auto_approve = 7;                // 是否按策略自动放行 | [EN] Whether to auto-approve under policy
+  string agent_id = 1; // 目标 Agent | [EN] Target agent
+  CommandKind kind = 2; // 命令类型 | [EN] Command kind
+  map<string, string> params = 3; // 命令参数 | [EN] Command parameters
+  string reason = 4; // 申请理由 | [EN] Request reason
+  string actor = 5; // 申请人 | [EN] Requester
+  uint32 ttl_secs = 6; // 有效期秒数，0 使用默认 300 秒 | [EN] TTL in seconds; 0 uses the 300-second default
+  bool auto_approve = 7; // 是否按策略自动放行 | [EN] Whether to auto-approve under policy
 }
 
 // 审批处置命令请求：approve=false 表示拒绝；审批人不能与申请人相同
 // [EN] Approve command request: approve=false rejects; the approver cannot be the requester
 message ApproveCommandRequest {
-  string command_id = 1;    // 命令标识 | [EN] Command identifier
-  string actor = 2;         // 审批人 | [EN] Approver
-  bool approve = 3;         // true 批准，false 拒绝 | [EN] True approves, false rejects
-  string reason = 4;        // 审批理由 | [EN] Approval reason
+  string command_id = 1; // 命令标识 | [EN] Command identifier
+  string actor = 2; // 审批人 | [EN] Approver
+  bool approve = 3; // true 批准，false 拒绝 | [EN] True approves, false rejects
+  string reason = 4; // 审批理由 | [EN] Approval reason
 }
 
 // 列出处置命令请求：按 Agent、状态与条数过滤，按创建时间倒序
 // [EN] List commands request: filters by agent, status and limit; newest first
 message ListCommandsRequest {
-  string agent_id = 1;       // 只看该 Agent，空表示全部 | [EN] Restrict to one agent; empty means all
-  CommandStatus status = 2;  // 只看该状态，未指定表示全部 | [EN] Restrict to this status; unspecified returns all
-  uint32 limit = 3;          // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
+  string agent_id = 1; // 只看该 Agent，空表示全部 | [EN] Restrict to one agent; empty means all
+  CommandStatus status = 2; // 只看该状态，未指定表示全部 | [EN] Restrict to this status; unspecified returns all
+  uint32 limit = 3; // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
 }
 
 // 列出处置命令响应
 // [EN] List commands response
 message ListCommandsResponse {
-  repeated CommandTask commands = 1;  // 命令列表 | [EN] Commands
+  repeated CommandTask commands = 1; // 命令列表 | [EN] Commands
 }
 
 // 读取单个处置命令请求
 // [EN] Get command request
 message GetCommandRequest {
-  string command_id = 1;    // 命令标识 | [EN] Command identifier
+  string command_id = 1; // 命令标识 | [EN] Command identifier
+}
+
+//===========================  Control 远程桌面 | control_remote  ==========================//
+
+// 创建远程桌面会话请求：默认进入待审批，auto_approve 时按策略自动放行
+// [EN] Create remote desktop session request: pending approval by default, auto_approve releases it
+message CreateRemoteSessionRequest {
+  string agent_id = 1; // 目标 Agent | [EN] Target agent
+  string reason = 2; // 申请理由 | [EN] Request reason
+  string actor = 3; // 申请人 | [EN] Requester
+  uint32 ttl_secs = 4; // 有效期秒数，0 使用默认 300 秒 | [EN] TTL in seconds, 0 uses the 300-second default
+  bool auto_approve = 5; // 是否自动放行 | [EN] Whether to auto-approve
+  uint32 fps = 6; // 帧率上限，0 使用默认 5 | [EN] Frame rate cap, 0 uses the default 5
+  bool input_enabled = 7; // 是否允许键鼠输入 | [EN] Whether input is allowed
+}
+
+// 审批远程桌面会话请求：approve=false 表示拒绝，审批人不能与申请人相同
+// [EN] Approve remote desktop session request: approve=false rejects; approver cannot be the requester
+message ApproveRemoteSessionRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 审批人 | [EN] Approver
+  bool approve = 3; // true 批准，false 拒绝 | [EN] True approves, false rejects
+  string reason = 4; // 审批理由 | [EN] Approval reason
+}
+
+// 列出远程桌面会话请求：可按 Agent 过滤，按创建时间倒序
+// [EN] List remote desktop sessions request filtered by agent, newest first
+message ListRemoteSessionsRequest {
+  string agent_id = 1; // 只看该 Agent，空表示全部 | [EN] Restrict to one agent, empty means all
+  uint32 limit = 2; // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows, 0 uses the server default
+}
+
+// 列出远程桌面会话响应
+// [EN] List remote desktop sessions response
+message ListRemoteSessionsResponse {
+  repeated RemoteSession sessions = 1; // 会话列表 | [EN] Sessions
+}
+
+// 读取单个远程桌面会话请求
+// [EN] Get one remote desktop session request
+message GetRemoteSessionRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+}
+
+// 关闭远程桌面会话请求
+// [EN] Close remote desktop session request
+message CloseRemoteSessionRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  string reason = 3; // 关闭原因 | [EN] Close reason
+}
+
+// 读取远程桌面画面帧请求：after_seq 用于避免重复传输同一帧
+// [EN] Get remote desktop frame request: after_seq avoids resending the same frame
+message GetRemoteFrameRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  uint64 after_seq = 2; // 已持有的帧序号，0 表示首帧 | [EN] Already-held frame sequence, 0 for the first frame
+}
+
+// 发送远程桌面输入请求
+// [EN] Send remote desktop input request
+message SendRemoteInputRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  RemoteInputEvent event = 2; // 输入事件 | [EN] Input event
+  string actor = 3; // 操作人 | [EN] Actor
+}
+
+// 发送远程桌面输入响应：accepted=false 时 error 说明拒绝原因
+// [EN] Send remote desktop input response: error explains rejection when accepted is false
+message RemoteInputAck {
+  bool accepted = 1; // 是否已接受 | [EN] Whether accepted
+  string error = 2; // 拒绝原因 | [EN] Rejection reason
+}
+
+// 读取远程访问凭据请求
+// [EN] Get remote access credential request
+message GetRemoteAccessRequest {
+  string agent_id = 1; // 目标 Agent | [EN] Target agent
+}
+
+// 设置远程访问凭据请求：password 为空且 rotate=true 时由服务端生成
+// [EN] Set remote access credential request: the server generates a password when password is empty and rotate is true
+message SetRemoteAccessRequest {
+  string agent_id = 1; // 目标 Agent | [EN] Target agent
+  string actor = 2; // 操作人 | [EN] Actor
+  bool enabled = 3; // 是否启用凭据直连 | [EN] Whether credential quick connect is enabled
+  string password = 4; // 指定密码，空表示保留或轮换 | [EN] Explicit password, empty keeps or rotates
+  bool rotate = 5; // 是否生成新密码 | [EN] Whether to generate a new password
+  uint32 ttl_secs = 6; // 密码有效秒数，0 表示永久 | [EN] Password lifetime in seconds, 0 means never expires
+  bool one_time = 7; // 是否一次性密码 | [EN] Whether the password is one-time
+}
+
+// 列出远程设备请求
+// [EN] List remote devices request
+message ListRemoteDevicesRequest {}
+
+// 列出远程设备响应
+// [EN] List remote devices response
+message ListRemoteDevicesResponse {
+  repeated RemoteDevice devices = 1; // 设备列表 | [EN] Devices
+}
+
+// 快速连接请求：设备代码加访问密码直接建立已激活会话
+// [EN] Quick connect request: device code plus access password creates an active session directly
+message QuickConnectRemoteRequest {
+  string device_code = 1; // 设备代码或 Agent 标识 | [EN] Device code or agent identifier
+  string password = 2; // 访问密码 | [EN] Access password
+  string reason = 3; // 连接理由 | [EN] Connection reason
+  string actor = 4; // 操作人 | [EN] Actor
+  uint32 ttl_secs = 5; // 会话有效秒数 | [EN] Session lifetime in seconds
+  uint32 fps = 6; // 采集帧率上限 | [EN] Capture frame rate cap
+  bool input_enabled = 7; // 是否允许键鼠输入 | [EN] Whether input is allowed
+}
+
+// 列出远程文件请求
+// [EN] List remote files request
+message ListRemoteFilesRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  string path = 3; // 目录路径，空表示用户主目录 | [EN] Directory path, empty means the user home directory
+}
+
+// 下载远程文件请求
+// [EN] Download remote file request
+message DownloadRemoteFileRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  string path = 3; // 文件路径 | [EN] File path
+  uint64 offset = 4; // 起始偏移，用于断点续传 | [EN] Start offset for resumable download
+}
+
+// 上传远程文件请求：按 offset 分块上传
+// [EN] Upload remote file request, uploaded in chunks by offset
+message UploadRemoteFileRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  string path = 3; // 目标路径 | [EN] Destination path
+  bytes data = 4; // 本块文件内容 | [EN] File chunk content
+  bool overwrite = 5; // 是否覆盖 | [EN] Whether to overwrite
+  uint64 offset = 6; // 写入起始偏移，0 表示从头开始 | [EN] Write start offset, 0 means from the beginning
+  bool eof = 7; // 是否为最后一块 | [EN] Whether this is the final chunk
+}
+
+// 打开远程终端请求
+// [EN] Open remote shell request
+message OpenRemoteShellRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  uint32 cols = 3; // 终端列数 | [EN] Terminal columns
+  uint32 rows = 4; // 终端行数 | [EN] Terminal rows
+}
+
+// 写入远程终端请求
+// [EN] Send remote shell input request
+message SendRemoteShellInputRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string shell_id = 2; // 终端标识 | [EN] Shell identifier
+  string actor = 3; // 操作人 | [EN] Actor
+  bytes data = 4; // 输入字节 | [EN] Input bytes
+}
+
+// 读取远程终端输出请求：after 为已读取字节偏移
+// [EN] Read remote shell output request: after is the byte offset already consumed
+message ReadRemoteShellOutputRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string shell_id = 2; // 终端标识 | [EN] Shell identifier
+  uint64 after = 3; // 已读取偏移 | [EN] Consumed offset
+}
+
+// 关闭远程终端请求
+// [EN] Close remote shell request
+message CloseRemoteShellRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string shell_id = 2; // 终端标识 | [EN] Shell identifier
+  string actor = 3; // 操作人 | [EN] Actor
+}
+
+// 启动媒体采集请求
+// [EN] Start media capture request
+message StartRemoteMediaRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  RemoteMediaKind kind = 3; // 媒体类型 | [EN] Media kind
+  uint32 fps = 4; // 采集帧率上限 | [EN] Capture frame rate cap
+}
+
+// 停止媒体采集请求
+// [EN] Stop media capture request
+message StopRemoteMediaRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  RemoteMediaKind kind = 3; // 媒体类型 | [EN] Media kind
+}
+
+// 读取最新媒体块请求：after_seq 避免重复传输
+// [EN] Get latest media chunk request: after_seq avoids resending
+message GetRemoteMediaRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  RemoteMediaKind kind = 2; // 媒体类型 | [EN] Media kind
+  uint64 after_seq = 3; // 已持有的数据块序号 | [EN] Already-held chunk sequence
 }
 
 //===========================  Control 审计 | control_audit  ==========================//
@@ -191,15 +396,15 @@ message GetCommandRequest {
 // 查询审计记录请求：按操作者与动作过滤，按序号倒序返回最新记录
 // [EN] List audit request: filters by actor and action; newest sequence first
 message ListAuditRequest {
-  uint32 limit = 1;         // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
-  string actor = 2;         // 只看该操作者，空表示全部 | [EN] Restrict to one actor; empty means all
-  string action = 3;        // 只看该动作，空表示全部 | [EN] Restrict to one action; empty means all
+  uint32 limit = 1; // 最多返回条数，0 使用服务端默认值 | [EN] Maximum rows; 0 uses the server default
+  string actor = 2; // 只看该操作者，空表示全部 | [EN] Restrict to one actor; empty means all
+  string action = 3; // 只看该动作，空表示全部 | [EN] Restrict to one action; empty means all
 }
 
 // 查询审计记录响应
 // [EN] List audit response
 message ListAuditResponse {
-  repeated AuditRecord records = 1;  // 审计记录列表 | [EN] Audit records
+  repeated AuditRecord records = 1; // 审计记录列表 | [EN] Audit records
 }
 
 //===========================  Control 保留策略 | control_retention  ==========================//
@@ -305,6 +510,95 @@ service ControlService {
   // 读取单个处置命令：包含审批、TTL、下发与执行结果
   // [EN] Get one response command with approval, TTL, dispatch and result fields
   rpc GetCommand(GetCommandRequest) returns (CommandTask);
+
+  // ======== 远程桌面 | remote ========
+
+  // 创建远程桌面会话：默认待审批，auto_approve 时直接激活；写入审计与 REMOTE 事件
+  // [EN] Create a remote desktop session: pending approval by default, active immediately with auto_approve;
+  // audits and emits a REMOTE event
+  rpc CreateRemoteSession(CreateRemoteSessionRequest) returns (RemoteSession);
+
+  // 审批远程桌面会话：另一操作员批准或拒绝，记录审计与 REMOTE 事件
+  // [EN] Approve a remote desktop session: a second operator approves or rejects, auditing and emitting a REMOTE event
+  rpc ApproveRemoteSession(ApproveRemoteSessionRequest) returns (RemoteSession);
+
+  // 列出远程桌面会话：按 Agent 过滤并按创建时间倒序
+  // [EN] List remote desktop sessions filtered by agent, newest first
+  rpc ListRemoteSessions(ListRemoteSessionsRequest) returns (ListRemoteSessionsResponse);
+
+  // 读取单个远程桌面会话：包含审批、TTL、帧序号与错误信息
+  // [EN] Get one remote desktop session with approval, TTL, frame sequence and error fields
+  rpc GetRemoteSession(GetRemoteSessionRequest) returns (RemoteSession);
+
+  // 关闭远程桌面会话：立即结束并通知 Agent 停止采集
+  // [EN] Close a remote desktop session: ends it immediately and tells the agent to stop capture
+  rpc CloseRemoteSession(CloseRemoteSessionRequest) returns (RemoteSession);
+
+  // 读取远程桌面画面帧：返回序号大于 after_seq 的最新帧，否则返回空数据
+  // [EN] Get the latest remote frame whose sequence exceeds after_seq, or empty data when unchanged
+  rpc GetRemoteFrame(GetRemoteFrameRequest) returns (RemoteFrame);
+
+  // 发送远程桌面键鼠输入：仅活跃且允许输入的会话接受
+  // [EN] Send remote desktop input: accepted only for active sessions with input enabled
+  rpc SendRemoteInput(SendRemoteInputRequest) returns (RemoteInputAck);
+
+  // ======== 远程访问密钥与工具 | remote_toolkit ========
+
+  // 读取远程访问凭据状态：密码仅返回是否已设置，不返回明文
+  // [EN] Get remote access credential state without returning the plaintext password
+  rpc GetRemoteAccess(GetRemoteAccessRequest) returns (RemoteAccessCredential);
+
+  // 设置远程访问凭据：可启停、设置或轮换密码、指定有效期与一次性
+  // [EN] Set remote access credential: enable or disable, set or rotate the password and configure expiry and one-time use
+  rpc SetRemoteAccess(SetRemoteAccessRequest) returns (RemoteAccessCredential);
+
+  // 列出远程设备地址簿：设备代码、在线状态与访问密码状态
+  // [EN] List the remote device address book with device codes, presence and access password state
+  rpc ListRemoteDevices(ListRemoteDevicesRequest) returns (ListRemoteDevicesResponse);
+
+  // 快速连接：设备代码加访问密码直接激活远程会话并写入审计
+  // [EN] Quick connect: device code plus access password activates a remote session and audits it
+  rpc QuickConnectRemote(QuickConnectRemoteRequest) returns (RemoteSession);
+
+  // 列出远程文件目录：要求会话活跃，由 Agent 返回结果
+  // [EN] List a remote directory for an active session through the agent
+  rpc ListRemoteFiles(ListRemoteFilesRequest) returns (RemoteFileListResult);
+
+  // 下载远程文件：返回文件内容与大小
+  // [EN] Download a remote file returning content and size
+  rpc DownloadRemoteFile(DownloadRemoteFileRequest) returns (RemoteFileData);
+
+  // 上传远程文件：写入 Agent 目标路径并返回写入字节数
+  // [EN] Upload a remote file to the agent target path and return bytes written
+  rpc UploadRemoteFile(UploadRemoteFileRequest) returns (RemoteFileUploadAck);
+
+  // 打开远程终端：由 Agent 启动 shell 并返回工作目录与 shell 名称
+  // [EN] Open a remote shell on the agent returning the working directory and shell name
+  rpc OpenRemoteShell(OpenRemoteShellRequest) returns (RemoteShellOpened);
+
+  // 写入远程终端：向指定 shell 的标准输入发送字节
+  // [EN] Write bytes to the standard input of a remote shell
+  rpc SendRemoteShellInput(SendRemoteShellInputRequest) returns (RemoteInputAck);
+
+  // 读取远程终端输出：按偏移增量返回并携带退出状态
+  // [EN] Read incremental remote shell output from an offset with exit status
+  rpc ReadRemoteShellOutput(ReadRemoteShellOutputRequest) returns (RemoteShellOutput);
+
+  // 关闭远程终端：结束 shell 进程并清理输出缓存
+  // [EN] Close a remote shell, terminating the process and clearing buffered output
+  rpc CloseRemoteShell(CloseRemoteShellRequest) returns (RemoteInputAck);
+
+  // 启动媒体采集：摄像头返回 PNG 帧，麦克风返回 PCM 片段
+  // [EN] Start media capture: camera returns PNG frames and microphone returns PCM slices
+  rpc StartRemoteMedia(StartRemoteMediaRequest) returns (RemoteMediaResult);
+
+  // 停止媒体采集：通知 Agent 释放摄像头或麦克风
+  // [EN] Stop media capture, releasing the camera or microphone on the agent
+  rpc StopRemoteMedia(StopRemoteMediaRequest) returns (RemoteInputAck);
+
+  // 读取最新媒体块：返回序号大于 after_seq 的最新数据块
+  // [EN] Get the latest media chunk whose sequence exceeds after_seq
+  rpc GetRemoteMedia(GetRemoteMediaRequest) returns (RemoteMediaChunk);
 
   // ======== 审计 | audit ========
 

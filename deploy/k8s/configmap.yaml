@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ransom-guard-config
+  namespace: ransom-guard
+data:
+  MASTER_ADDR: master.ransom-guard.svc.cluster.local:19090
+  TUNNEL_GRPC_ADDR: tunnel-edge.ransom-guard.svc.cluster.local:19443
+  TUNNEL_DOMAIN: tunnel.example.com

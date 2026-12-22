@@ -7,13 +7,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::protocol::*;
 
 use super::auth::Identity;
-use super::{auth, errors, proxy, sse, AppState, ControlOptions};
+use super::{auth, errors, proxy, sse, web, AppState, ControlOptions};
 
 pub async fn router(options: ControlOptions) -> Result<Router, String> {
     let client = proxy::connect(&options.master_addr, Some(&options.master_tls)).await?;
@@ -29,6 +30,15 @@ pub async fn router(options: ControlOptions) -> Result<Router, String> {
     }
     let state = AppState { client, auth };
     let app = Router::new()
+        .route("/", get(web::index))
+        .route("/console", get(web::index))
+        .route("/devices", get(web::index))
+        .route("/sessions", get(web::index))
+        .route("/alerts", get(web::index))
+        .route("/commands", get(web::index))
+        .route("/audit", get(web::index))
+        .route("/assets/*path", get(web::asset))
+        .route("/favicon.ico", get(favicon))
         .route("/api/v1/healthz", get(healthz))
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/agents", get(list_agents))
@@ -43,16 +53,84 @@ pub async fn router(options: ControlOptions) -> Result<Router, String> {
         .route("/api/v1/commands", get(list_commands).post(create_command))
         .route("/api/v1/commands/:command_id", get(get_command))
         .route("/api/v1/commands/:command_id/approve", post(approve_command))
+        .route(
+            "/api/v1/remote/sessions",
+            get(list_remote_sessions).post(create_remote_session),
+        )
+        .route("/api/v1/remote/sessions/:session_id", get(get_remote_session))
+        .route(
+            "/api/v1/remote/sessions/:session_id/approve",
+            post(approve_remote_session),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/close",
+            post(close_remote_session),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/frame",
+            get(get_remote_frame),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/input",
+            post(send_remote_input),
+        )
+        .route("/api/v1/remote/devices", get(list_remote_devices))
+        .route(
+            "/api/v1/remote/access/:agent_id",
+            get(get_remote_access).post(set_remote_access),
+        )
+        .route("/api/v1/remote/quick-connect", post(quick_connect_remote))
+        .route(
+            "/api/v1/remote/sessions/:session_id/files",
+            get(list_remote_files),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/files/download",
+            get(download_remote_file),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/files/upload",
+            post(upload_remote_file),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/shell",
+            post(open_remote_shell),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/shell/:shell_id/input",
+            post(send_remote_shell_input),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/shell/:shell_id/output",
+            get(read_remote_shell_output),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/shell/:shell_id/close",
+            post(close_remote_shell),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/media",
+            get(get_remote_media).post(start_remote_media),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/media/stop",
+            post(stop_remote_media),
+        )
         .route("/api/v1/audit", get(list_audit))
         .route("/api/v1/retention", get(get_retention))
         .route("/api/v1/retention/run", post(run_retention))
         .route("/api/v1/stream", get(stream))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
         ))
         .with_state(state);
     Ok(app)
+}
+
+async fn favicon() -> Response {
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
@@ -501,6 +579,651 @@ async fn approve_command(
             actor,
             approve,
             reason,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RemoteSessionQuery {
+    pub agent_id: Option<String>,
+    pub limit: Option<u32>,
+}
+
+async fn list_remote_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<RemoteSessionQuery>,
+) -> Response {
+    let mut client = state.client.clone();
+    match client
+        .list_remote_sessions(ListRemoteSessionsRequest {
+            agent_id: query.agent_id.unwrap_or_default(),
+            limit: query.limit.unwrap_or(0),
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn create_remote_session(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Response {
+    let agent_id = body
+        .get("agentId")
+        .or_else(|| body.get("agent_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let raw_actor = body
+        .get("actor")
+        .and_then(|v| v.as_str())
+        .unwrap_or("anonymous");
+    let actor = identity.actor(raw_actor);
+    let ttl_secs = body
+        .get("ttlSecs")
+        .or_else(|| body.get("ttl_secs"))
+        .and_then(value_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let auto_approve = body
+        .get("autoApprove")
+        .or_else(|| body.get("auto_approve"))
+        .map(value_bool)
+        .unwrap_or(false);
+    let fps = body
+        .get("fps")
+        .and_then(value_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let input_enabled = body
+        .get("inputEnabled")
+        .or_else(|| body.get("input_enabled"))
+        .map(value_bool)
+        .unwrap_or(true);
+    let mut client = state.client.clone();
+    match client
+        .create_remote_session(CreateRemoteSessionRequest {
+            agent_id,
+            reason,
+            actor,
+            ttl_secs,
+            auto_approve,
+            fps,
+            input_enabled,
+        })
+        .await
+    {
+        Ok(resp) => (StatusCode::CREATED, Json(resp.into_inner())).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn get_remote_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    let mut client = state.client.clone();
+    match client
+        .get_remote_session(GetRemoteSessionRequest { session_id })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn approve_remote_session(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_actor = body.get("actor").and_then(|v| v.as_str()).unwrap_or("");
+    let actor = identity.actor_strict(raw_actor);
+    let approve = body.get("approve").map(value_bool).unwrap_or(false);
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut client = state.client.clone();
+    match client
+        .approve_remote_session(ApproveRemoteSessionRequest {
+            session_id,
+            actor,
+            approve,
+            reason,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn close_remote_session(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_actor = body
+        .get("actor")
+        .and_then(|v| v.as_str())
+        .unwrap_or("anonymous");
+    let actor = identity.actor(raw_actor);
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut client = state.client.clone();
+    match client
+        .close_remote_session(CloseRemoteSessionRequest {
+            session_id,
+            actor,
+            reason,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RemoteFrameQuery {
+    pub after_seq: Option<u64>,
+}
+
+async fn get_remote_frame(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<RemoteFrameQuery>,
+) -> Response {
+    let mut client = state.client.clone();
+    match client
+        .get_remote_frame(GetRemoteFrameRequest {
+            session_id,
+            after_seq: query.after_seq.unwrap_or(0),
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn send_remote_input(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let event_value = body.get("event").cloned().unwrap_or(body);
+    let event: RemoteInputEvent = match serde_json::from_value(event_value) {
+        Ok(ev) => ev,
+        Err(e) => return errors::json_error(StatusCode::BAD_REQUEST, &format!("远程输入事件非法: {e}")),
+    };
+    let raw_actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .send_remote_input(SendRemoteInputRequest {
+            session_id,
+            event: Some(event),
+            actor: raw_actor,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn list_remote_devices(State(state): State<AppState>) -> Response {
+    let mut client = state.client.clone();
+    match client.list_remote_devices(ListRemoteDevicesRequest {}).await {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn get_remote_access(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let mut client = state.client.clone();
+    match client
+        .get_remote_access(GetRemoteAccessRequest { agent_id })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn set_remote_access(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(agent_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let enabled = body.get("enabled").map(value_bool).unwrap_or(true);
+    let password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let rotate = body
+        .get("rotate")
+        .map(value_bool)
+        .unwrap_or(password.trim().is_empty());
+    let ttl_secs = body
+        .get("ttlSecs")
+        .or_else(|| body.get("ttl_secs"))
+        .and_then(value_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let one_time = body
+        .get("oneTime")
+        .or_else(|| body.get("one_time"))
+        .map(value_bool)
+        .unwrap_or(false);
+    let actor = identity.actor("admin");
+    let mut client = state.client.clone();
+    match client
+        .set_remote_access(SetRemoteAccessRequest {
+            agent_id,
+            actor,
+            enabled,
+            password,
+            rotate,
+            ttl_secs,
+            one_time,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn quick_connect_remote(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Response {
+    let device_code = body
+        .get("deviceCode")
+        .or_else(|| body.get("device_code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ttl_secs = body
+        .get("ttlSecs")
+        .or_else(|| body.get("ttl_secs"))
+        .and_then(value_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let fps = body
+        .get("fps")
+        .and_then(value_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let input_enabled = body
+        .get("inputEnabled")
+        .or_else(|| body.get("input_enabled"))
+        .map(value_bool)
+        .unwrap_or(true);
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .quick_connect_remote(QuickConnectRemoteRequest {
+            device_code,
+            password,
+            reason,
+            actor,
+            ttl_secs,
+            fps,
+            input_enabled,
+        })
+        .await
+    {
+        Ok(resp) => (StatusCode::CREATED, Json(resp.into_inner())).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RemotePathQuery {
+    pub path: Option<String>,
+    pub offset: Option<u64>,
+}
+
+async fn list_remote_files(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Query(query): Query<RemotePathQuery>,
+) -> Response {
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .list_remote_files(ListRemoteFilesRequest {
+            session_id,
+            actor,
+            path: query.path.unwrap_or_default(),
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn download_remote_file(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Query(query): Query<RemotePathQuery>,
+) -> Response {
+    let path = query.path.unwrap_or_default();
+    if path.trim().is_empty() {
+        return errors::json_error(StatusCode::BAD_REQUEST, "path 不能为空");
+    }
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .download_remote_file(DownloadRemoteFileRequest {
+            session_id,
+            actor,
+            path,
+            offset: query.offset.unwrap_or(0),
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn upload_remote_file(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let path = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if path.trim().is_empty() {
+        return errors::json_error(StatusCode::BAD_REQUEST, "path 不能为空");
+    }
+    let encoded = body
+        .get("dataBase64")
+        .or_else(|| body.get("data_base64"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let data = match base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(d) => d,
+        Err(e) => return errors::json_error(StatusCode::BAD_REQUEST, &format!("文件数据 base64 非法: {e}")),
+    };
+    let overwrite = body.get("overwrite").map(value_bool).unwrap_or(true);
+    let offset = body
+        .get("offset")
+        .and_then(value_u64)
+        .unwrap_or(0);
+    let eof = body.get("eof").map(value_bool).unwrap_or(true);
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .upload_remote_file(UploadRemoteFileRequest {
+            session_id,
+            actor,
+            path,
+            data,
+            overwrite,
+            offset,
+            eof,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn open_remote_shell(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let cols = body
+        .get("cols")
+        .and_then(value_u64)
+        .unwrap_or(120)
+        .min(u32::MAX as u64) as u32;
+    let rows = body
+        .get("rows")
+        .and_then(value_u64)
+        .unwrap_or(40)
+        .min(u32::MAX as u64) as u32;
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .open_remote_shell(OpenRemoteShellRequest {
+            session_id,
+            actor,
+            cols,
+            rows,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn send_remote_shell_input(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path((session_id, shell_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let encoded = body
+        .get("dataBase64")
+        .or_else(|| body.get("data_base64"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let data = match base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(d) => d,
+        Err(e) => return errors::json_error(StatusCode::BAD_REQUEST, &format!("终端输入 base64 非法: {e}")),
+    };
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .send_remote_shell_input(SendRemoteShellInputRequest {
+            session_id,
+            shell_id,
+            actor,
+            data,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ShellOutputQuery {
+    pub after: Option<u64>,
+}
+
+async fn read_remote_shell_output(
+    State(state): State<AppState>,
+    Path((session_id, shell_id)): Path<(String, String)>,
+    Query(query): Query<ShellOutputQuery>,
+) -> Response {
+    let mut client = state.client.clone();
+    match client
+        .read_remote_shell_output(ReadRemoteShellOutputRequest {
+            session_id,
+            shell_id,
+            after: query.after.unwrap_or(0),
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn close_remote_shell(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path((session_id, shell_id)): Path<(String, String)>,
+) -> Response {
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .close_remote_shell(CloseRemoteShellRequest {
+            session_id,
+            shell_id,
+            actor,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+fn parse_media_kind(raw: Option<&Value>) -> Result<RemoteMediaKind, String> {
+    let text = match raw {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0).to_string(),
+        _ => String::new(),
+    };
+    match text.as_str() {
+        "camera" | "video" | "1" | "remote_media_kind_camera" => Ok(RemoteMediaKind::Camera),
+        "mic" | "microphone" | "audio" | "2" | "remote_media_kind_microphone" => {
+            Ok(RemoteMediaKind::Microphone)
+        }
+        other => Err(format!("媒体类型非法: {other}")),
+    }
+}
+
+async fn start_remote_media(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let kind = match parse_media_kind(body.get("kind")) {
+        Ok(k) => k,
+        Err(e) => return errors::json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let fps = body
+        .get("fps")
+        .and_then(value_u64)
+        .unwrap_or(2)
+        .min(u32::MAX as u64) as u32;
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .start_remote_media(StartRemoteMediaRequest {
+            session_id,
+            actor,
+            kind: kind as i32,
+            fps,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn stop_remote_media(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let kind = match parse_media_kind(body.get("kind")) {
+        Ok(k) => k,
+        Err(e) => return errors::json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .stop_remote_media(StopRemoteMediaRequest {
+            session_id,
+            actor,
+            kind: kind as i32,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RemoteMediaQuery {
+    pub kind: Option<String>,
+    pub after_seq: Option<u64>,
+}
+
+async fn get_remote_media(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<RemoteMediaQuery>,
+) -> Response {
+    let kind = match query.kind.as_deref() {
+        Some("camera") | Some("video") | Some("1") => RemoteMediaKind::Camera,
+        Some("mic") | Some("microphone") | Some("audio") | Some("2") => {
+            RemoteMediaKind::Microphone
+        }
+        other => {
+            return errors::json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("媒体类型非法: {}", other.unwrap_or("")),
+            )
+        }
+    };
+    let mut client = state.client.clone();
+    match client
+        .get_remote_media(GetRemoteMediaRequest {
+            session_id,
+            kind: kind as i32,
+            after_seq: query.after_seq.unwrap_or(0),
         })
         .await
     {

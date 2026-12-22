@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: master
+  namespace: ransom-guard
+spec:
+  selector:
+    app: master
+  ports:
+    - name: grpc
+      port: 19090
+      targetPort: 19090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: master
+  namespace: ransom-guard
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: master
+  template:
+    metadata:
+      labels:
+        app: master
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: master
+          image: ransom-guard:local
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/ransom-guard-master
+          args:
+            - --listen
+            - 0.0.0.0:19090
+            - --db
+            - $(DATABASE_URL)
+            - --tls-cert
+            - /etc/ransom-guard/pki/server.crt
+            - --tls-key
+            - /etc/ransom-guard/pki/server.key
+            - --tls-ca
+            - /etc/ransom-guard/pki/ca.crt
+            - --tls-revoked
+            - /etc/ransom-guard/pki/revoked.txt
+            - --retention-alerts-days
+            - "30"
+            - --retention-audit-days
+            - "90"
+            - --retention-commands-days
+            - "90"
+            - --retention-hunts-days
+            - "30"
+            - --retention-interval-secs
+            - "3600"
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ransom-guard-db
+                  key: DATABASE_URL
+          ports:
+            - name: grpc
+              containerPort: 19090
+          readinessProbe:
+            tcpSocket:
+              port: 19090
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 19090
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/ransom-guard/pki
+              readOnly: true
+      volumes:
+        - name: pki
+          secret:
+            secretName: ransom-guard-pki
+            defaultMode: 0444

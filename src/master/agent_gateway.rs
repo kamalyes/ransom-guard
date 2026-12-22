@@ -93,6 +93,7 @@ impl AgentGateway for MasterAgentGateway {
             let mut agent_id: Option<String> = None;
             let mut delivered_hunts: HashSet<String> = HashSet::new();
             let mut delivered_commands: HashSet<String> = HashSet::new();
+            let mut delivered_remotes: HashSet<String> = HashSet::new();
             'conn: loop {
                 tokio::select! {
                     msg = inbound.message() => {
@@ -134,6 +135,22 @@ impl AgentGateway for MasterAgentGateway {
                                                         Ok(false) => {}
                                                         Err(e) => {
                                                             eprintln!("标记命令已下发失败: {e}");
+                                                        }
+                                                    }
+                                                }
+                                                // 补发活跃的远程桌面会话
+                                                for session in state.pending_remote_sessions_for(&id) {
+                                                    if delivered_remotes.insert(session.session_id.clone()) {
+                                                        let start = RemoteStart {
+                                                            session_id: session.session_id.clone(),
+                                                            nonce: session.nonce.clone(),
+                                                            fps: session.fps,
+                                                            ttl_secs: session.ttl_secs,
+                                                            input_enabled: session.input_enabled,
+                                                            expires_at_unix: session.expires_at_unix,
+                                                        };
+                                                        if !send(&tx, MasterPayload::RemoteStart(start)).await {
+                                                            break 'conn;
                                                         }
                                                     }
                                                 }
@@ -229,6 +246,59 @@ impl AgentGateway for MasterAgentGateway {
                                             }
                                         }
                                     }
+                                    Some(AgentPayload::RemoteFrame(frame)) => {
+                                        if let Err(status) = ensure_identity(bound_identity.as_deref(), &frame.agent_id) {
+                                            let _ = tx.send(Err(status)).await;
+                                            break 'conn;
+                                        }
+                                        if let Err(e) = state.record_remote_frame(frame) {
+                                            eprintln!("记录远程桌面帧失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteStatus(update)) => {
+                                        if let Err(status) = ensure_identity(bound_identity.as_deref(), &update.agent_id) {
+                                            let _ = tx.send(Err(status)).await;
+                                            break 'conn;
+                                        }
+                                        if let Err(e) = state.record_remote_status(update) {
+                                            eprintln!("记录远程桌面状态失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteFileListResult(result)) => {
+                                        if let Err(e) = state.record_remote_file_list(result) {
+                                            eprintln!("记录远程文件列表失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteFileData(data)) => {
+                                        if let Err(e) = state.record_remote_file_data(data) {
+                                            eprintln!("记录远程文件数据失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteFileUploadAck(ack)) => {
+                                        if let Err(e) = state.record_remote_file_upload_ack(ack) {
+                                            eprintln!("记录远程文件上传确认失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteShellOpened(opened)) => {
+                                        if let Err(e) = state.record_remote_shell_opened(opened) {
+                                            eprintln!("记录远程终端打开结果失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteShellOutput(output)) => {
+                                        if let Err(e) = state.record_remote_shell_output(output) {
+                                            eprintln!("记录远程终端输出失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteMediaResult(result)) => {
+                                        if let Err(e) = state.record_remote_media_result(result) {
+                                            eprintln!("记录媒体采集结果失败: {e}");
+                                        }
+                                    }
+                                    Some(AgentPayload::RemoteMediaChunk(chunk)) => {
+                                        if let Err(e) = state.record_remote_media_chunk(chunk) {
+                                            eprintln!("记录媒体数据块失败: {e}");
+                                        }
+                                    }
                                     Some(AgentPayload::AuditBatch(batch)) => {
                                         if let Err(status) = ensure_identity(bound_identity.as_deref(), &batch.agent_id) {
                                             let _ = tx.send(Err(status)).await;
@@ -312,6 +382,108 @@ impl AgentGateway for MasterAgentGateway {
                                                     }
                                                     Ok(false) => {}
                                                     Err(e) => eprintln!("标记命令已下发失败: {e}"),
+                                                }
+                                            }
+                                        }
+                                    }
+                                    EventKind::Remote => {
+                                        if let (Some(id), Some(session)) = (&agent_id, event.remote_session) {
+                                            if &session.agent_id == id {
+                                                let status = RemoteSessionStatus::try_from(session.status)
+                                                    .unwrap_or(RemoteSessionStatus::Unspecified);
+                                                if status == RemoteSessionStatus::Active {
+                                                    if !delivered_remotes.contains(&session.session_id) {
+                                                        let start = RemoteStart {
+                                                            session_id: session.session_id.clone(),
+                                                            nonce: session.nonce.clone(),
+                                                            fps: session.fps,
+                                                            ttl_secs: session.ttl_secs,
+                                                            input_enabled: session.input_enabled,
+                                                            expires_at_unix: session.expires_at_unix,
+                                                        };
+                                                        if send(&tx, MasterPayload::RemoteStart(start)).await {
+                                                            delivered_remotes.insert(session.session_id);
+                                                        } else {
+                                                            break 'conn;
+                                                        }
+                                                    }
+                                                } else if delivered_remotes.remove(&session.session_id) {
+                                                    let stop = RemoteStop {
+                                                        session_id: session.session_id.clone(),
+                                                        reason: session.error.clone(),
+                                                    };
+                                                    if !send(&tx, MasterPayload::RemoteStop(stop)).await {
+                                                        break 'conn;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    EventKind::RemoteInput => {
+                                        if let (Some(id), Some(input)) = (&agent_id, event.remote_input) {
+                                            if &input.agent_id == id {
+                                                if !send(&tx, MasterPayload::RemoteInput(input)).await {
+                                                    break 'conn;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    EventKind::RemoteFile => {
+                                        if let (Some(id), Some(dispatch)) = (&agent_id, event.remote_file_dispatch) {
+                                            let payload = match dispatch.payload {
+                                                Some(remote_file_dispatch::Payload::List(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteFileList(req))
+                                                }
+                                                Some(remote_file_dispatch::Payload::Download(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteFileDownload(req))
+                                                }
+                                                Some(remote_file_dispatch::Payload::Upload(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteFileUpload(req))
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(payload) = payload {
+                                                if !send(&tx, payload).await {
+                                                    break 'conn;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    EventKind::RemoteShell => {
+                                        if let (Some(id), Some(dispatch)) = (&agent_id, event.remote_shell_dispatch) {
+                                            let payload = match dispatch.payload {
+                                                Some(remote_shell_dispatch::Payload::Open(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteShellOpen(req))
+                                                }
+                                                Some(remote_shell_dispatch::Payload::Input(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteShellInput(req))
+                                                }
+                                                Some(remote_shell_dispatch::Payload::Close(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteShellClose(req))
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(payload) = payload {
+                                                if !send(&tx, payload).await {
+                                                    break 'conn;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    EventKind::RemoteMedia => {
+                                        if let (Some(id), Some(dispatch)) = (&agent_id, event.remote_media_dispatch) {
+                                            let payload = match dispatch.payload {
+                                                Some(remote_media_dispatch::Payload::Start(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteMediaStart(req))
+                                                }
+                                                Some(remote_media_dispatch::Payload::Stop(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteMediaStop(req))
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(payload) = payload {
+                                                if !send(&tx, payload).await {
+                                                    break 'conn;
                                                 }
                                             }
                                         }

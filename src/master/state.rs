@@ -31,6 +31,14 @@ const DEFAULT_COMMAND_TTL_SECS: i64 = 300;
 const MAX_COMMAND_TTL_SECS: i64 = 86_400;
 const DEFAULT_HUNT_TTL_SECS: i64 = 3600;
 const MAX_AGENT_AUDIT_BATCH: usize = 200;
+const DEFAULT_REMOTE_TTL_SECS: i64 = 300;
+const MAX_REMOTE_TTL_SECS: i64 = 3600;
+const DEFAULT_REMOTE_FPS: u32 = 5;
+const MAX_REMOTE_FPS: u32 = 15;
+/// 单块远程文件传输上限：按 offset 分块与断点续传
+pub const MAX_REMOTE_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REMOTE_SHELL_BUFFER: usize = 1024 * 1024;
+const REMOTE_REQUEST_MAP_LIMIT: usize = 256;
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -124,6 +132,29 @@ struct PolicyState {
     reported_at: i64,
 }
 
+/// 远程访问密码状态：只保存加盐哈希，明文仅在设置响应中返回一次
+#[derive(Clone, Debug)]
+struct RemoteAccessEntry {
+    enabled: bool,
+    salt: String,
+    password_hash: String,
+    password_updated_at_unix: i64,
+    expires_at_unix: i64,
+    one_time: bool,
+    last_used_at_unix: i64,
+    updated_by: String,
+}
+
+/// 远程终端输出缓存
+#[derive(Clone, Debug)]
+struct RemoteShellBuffer {
+    session_id: String,
+    agent_id: String,
+    data: Vec<u8>,
+    eof: bool,
+    error: String,
+}
+
 struct Inner {
     store: Option<PgStore>,
     agents: HashMap<String, AgentSummary>,
@@ -136,6 +167,16 @@ struct Inner {
     hunts: Vec<HuntTask>,
     hunt_results: Vec<HuntResultChunk>,
     commands: Vec<CommandTask>,
+    remote_sessions: Vec<RemoteSession>,
+    remote_frames: HashMap<String, RemoteFrame>,
+    remote_access: HashMap<String, RemoteAccessEntry>,
+    remote_file_lists: HashMap<String, RemoteFileListResult>,
+    remote_file_data: HashMap<String, RemoteFileData>,
+    remote_file_upload_acks: HashMap<String, RemoteFileUploadAck>,
+    remote_shell_opens: HashMap<String, RemoteShellOpened>,
+    remote_shells: HashMap<String, RemoteShellBuffer>,
+    remote_media_results: HashMap<String, RemoteMediaResult>,
+    remote_media_chunks: HashMap<String, RemoteMediaChunk>,
     audits: Vec<AuditRecord>,
     audit_last_hash: String,
     audit_last_seq: u64,
@@ -194,6 +235,16 @@ impl Inner {
             hunts: loaded.hunts,
             hunt_results: loaded.hunt_results,
             commands: loaded.commands,
+            remote_sessions: Vec::new(),
+            remote_frames: HashMap::new(),
+            remote_access: HashMap::new(),
+            remote_file_lists: HashMap::new(),
+            remote_file_data: HashMap::new(),
+            remote_file_upload_acks: HashMap::new(),
+            remote_shell_opens: HashMap::new(),
+            remote_shells: HashMap::new(),
+            remote_media_results: HashMap::new(),
+            remote_media_chunks: HashMap::new(),
             audits: loaded.audits,
             audit_last_hash,
             audit_last_seq,
@@ -406,6 +457,11 @@ fn blank_event(kind: EventKind) -> ControlEvent {
         command: None,
         audit: None,
         hunt_result: None,
+        remote_session: None,
+        remote_input: None,
+        remote_shell_dispatch: None,
+        remote_media_dispatch: None,
+        remote_file_dispatch: None,
     }
 }
 
@@ -543,6 +599,163 @@ fn is_terminal_hunt(status: HuntStatus) -> bool {
             | HuntStatus::Failed
             | HuntStatus::Expired
     )
+}
+
+fn remote_status_key(status: RemoteSessionStatus) -> &'static str {
+    match status {
+        RemoteSessionStatus::Unspecified => "unspecified",
+        RemoteSessionStatus::PendingApproval => "pending_approval",
+        RemoteSessionStatus::Active => "active",
+        RemoteSessionStatus::Rejected => "rejected",
+        RemoteSessionStatus::Ended => "ended",
+        RemoteSessionStatus::Expired => "expired",
+        RemoteSessionStatus::Failed => "failed",
+    }
+}
+
+fn is_terminal_remote(status: RemoteSessionStatus) -> bool {
+    matches!(
+        status,
+        RemoteSessionStatus::Rejected
+            | RemoteSessionStatus::Ended
+            | RemoteSessionStatus::Expired
+            | RemoteSessionStatus::Failed
+    )
+}
+
+fn device_code_for(agent_id: &str) -> String {
+    let digest = Sha256::digest(format!("ransom-guard-device:{agent_id}").as_bytes());
+    let mut code = String::with_capacity(9);
+    for b in digest.iter() {
+        code.push(char::from(b'0' + (b % 10)));
+        if code.len() == 9 {
+            break;
+        }
+    }
+    code
+}
+
+fn normalize_device_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn hash_remote_password(agent_id: &str, salt: &str, password: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ransom-guard-remote-password:");
+    hasher.update(agent_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(password.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn gen_remote_password() -> String {
+    let token = gen_token("pw");
+    token
+        .trim_start_matches("pw-")
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn remote_media_key(session_id: &str, kind: RemoteMediaKind) -> String {
+    format!("{session_id}:{}", kind as i32)
+}
+
+fn cleanup_remote_session_locked(inner: &mut Inner, session_id: &str) {
+    inner.remote_frames.remove(session_id);
+    let shell_ids: Vec<String> = inner
+        .remote_shells
+        .iter()
+        .filter(|(_, b)| b.session_id == session_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for shell_id in shell_ids {
+        inner.remote_shells.remove(&shell_id);
+        inner.remote_shell_opens.remove(&shell_id);
+    }
+    let media_prefix = format!("{session_id}:");
+    let media_keys: Vec<String> = inner
+        .remote_media_chunks
+        .keys()
+        .filter(|k| k.starts_with(&media_prefix))
+        .cloned()
+        .collect();
+    for key in media_keys {
+        inner.remote_media_chunks.remove(&key);
+    }
+    let result_keys: Vec<String> = inner
+        .remote_media_results
+        .iter()
+        .filter(|(_, r)| r.session_id == session_id)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in result_keys {
+        inner.remote_media_results.remove(&key);
+    }
+}
+
+fn active_remote_session(inner: &Inner, session_id: &str) -> Result<RemoteSession, StateError> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(StateError::invalid("session_id 不能为空"));
+    }
+    let session = inner
+        .remote_sessions
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .cloned()
+        .ok_or_else(|| StateError::not_found(format!("远程桌面会话不存在: {session_id}")))?;
+    let status = RemoteSessionStatus::try_from(session.status)
+        .unwrap_or(RemoteSessionStatus::Unspecified);
+    if status != RemoteSessionStatus::Active {
+        return Err(StateError::FailedPrecondition(format!(
+            "远程会话未激活: {}",
+            remote_status_key(status)
+        )));
+    }
+    Ok(session)
+}
+
+fn credential_view(agent_id: &str, entry: Option<&RemoteAccessEntry>) -> RemoteAccessCredential {
+    match entry {
+        Some(e) => RemoteAccessCredential {
+            agent_id: agent_id.to_string(),
+            device_code: device_code_for(agent_id),
+            enabled: e.enabled,
+            password_set: !e.password_hash.is_empty(),
+            password_updated_at_unix: e.password_updated_at_unix,
+            expires_at_unix: e.expires_at_unix,
+            one_time: e.one_time,
+            last_used_at_unix: e.last_used_at_unix,
+            updated_by: e.updated_by.clone(),
+            plain_password: String::new(),
+        },
+        None => RemoteAccessCredential {
+            agent_id: agent_id.to_string(),
+            device_code: device_code_for(agent_id),
+            enabled: false,
+            password_set: false,
+            password_updated_at_unix: 0,
+            expires_at_unix: 0,
+            one_time: false,
+            last_used_at_unix: 0,
+            updated_by: String::new(),
+            plain_password: String::new(),
+        },
+    }
+}
+
+fn bounded_insert<T>(map: &mut HashMap<String, T>, key: String, value: T) {
+    if map.len() >= REMOTE_REQUEST_MAP_LIMIT {
+        map.clear();
+    }
+    map.insert(key, value);
 }
 
 impl SharedState {
@@ -1219,7 +1432,7 @@ impl SharedState {
         Ok(hunt)
     }
 
-    fn expire_due_locked(inner: &mut Inner) -> Result<(), StateError> {
+    fn expire_due_locked(mut inner: &mut Inner) -> Result<(), StateError> {
         let now = now_unix();
         let expired_hunts: Vec<String> = inner
             .hunts
@@ -1303,6 +1516,55 @@ impl SharedState {
             let mut event = blank_event(EventKind::Command);
             event.command = Some(updated);
             send_event(inner, event);
+        }
+
+        let expired_remotes: Vec<String> = inner
+            .remote_sessions
+            .iter()
+            .filter(|s| {
+                matches!(
+                    RemoteSessionStatus::try_from(s.status).unwrap_or(RemoteSessionStatus::Unspecified),
+                    RemoteSessionStatus::PendingApproval | RemoteSessionStatus::Active
+                ) && s.expires_at_unix > 0
+                    && now >= s.expires_at_unix
+            })
+            .map(|s| s.session_id.clone())
+            .collect();
+        for session_id in expired_remotes {
+            let Some(session) = inner
+                .remote_sessions
+                .iter()
+                .find(|s| s.session_id == session_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let mut updated = session.clone();
+            updated.status = RemoteSessionStatus::Expired as i32;
+            updated.ended_at_unix = now;
+            if updated.error.trim().is_empty() {
+                updated.error = "远程桌面会话已过期（TTL）".to_string();
+            }
+            if let Some(slot) = inner
+                .remote_sessions
+                .iter_mut()
+                .find(|s| s.session_id == session_id)
+            {
+                *slot = updated.clone();
+            }
+            cleanup_remote_session_locked(&mut inner, &session_id);
+            let audit = prepare_audit(
+                &inner.audit_last_hash,
+                next_audit_seq(inner),
+                "system",
+                "remote.expire",
+                &session_id,
+                &format!("agent={} ttl_expired_at={}", updated.agent_id, updated.expires_at_unix),
+            );
+            let mut event = blank_event(EventKind::Remote);
+            event.remote_session = Some(updated);
+            send_event(&inner, event);
+            commit_audit(inner, audit);
         }
         Ok(())
     }
@@ -1845,6 +2107,1360 @@ impl SharedState {
         let mut event = blank_event(EventKind::Command);
         event.command = Some(updated);
         send_event(&inner, event);
+        commit_audit(&mut inner, audit);
+        Ok(())
+    }
+
+    /// 创建远程桌面会话：默认待审批，auto_approve 时直接激活
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_remote_session(
+        &self,
+        agent_id: &str,
+        reason: &str,
+        actor: &str,
+        ttl_secs: u32,
+        auto_approve: bool,
+        fps: u32,
+        input_enabled: bool,
+    ) -> Result<RemoteSession, StateError> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err(StateError::invalid("agent_id 不能为空"));
+        }
+        let actor = if actor.trim().is_empty() {
+            "anonymous"
+        } else {
+            actor.trim()
+        };
+        let now = now_unix();
+        let ttl = if ttl_secs == 0 {
+            DEFAULT_REMOTE_TTL_SECS
+        } else {
+            let ttl = ttl_secs as i64;
+            if ttl > MAX_REMOTE_TTL_SECS {
+                return Err(StateError::invalid(format!(
+                    "ttl_secs 不能超过 {MAX_REMOTE_TTL_SECS} 秒"
+                )));
+            }
+            ttl
+        };
+        let fps = if fps == 0 {
+            DEFAULT_REMOTE_FPS
+        } else {
+            fps.min(MAX_REMOTE_FPS)
+        };
+        let status = if auto_approve {
+            RemoteSessionStatus::Active
+        } else {
+            RemoteSessionStatus::PendingApproval
+        };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let Some(agent) = inner.agents.get(agent_id) else {
+            return Err(StateError::not_found(format!("Agent 未注册: {agent_id}")));
+        };
+        if effective_status(agent, now) != AgentStatus::Online {
+            return Err(StateError::FailedPrecondition(format!(
+                "Agent 离线，无法发起远程桌面: {agent_id}"
+            )));
+        }
+        let session_id = gen_token("rem");
+        let session = RemoteSession {
+            session_id: session_id.clone(),
+            agent_id: agent_id.to_string(),
+            status: status as i32,
+            requested_by: actor.to_string(),
+            approved_by: if auto_approve {
+                "auto".to_string()
+            } else {
+                String::new()
+            },
+            reason: reason.trim().to_string(),
+            nonce: gen_nonce(),
+            ttl_secs: ttl as u32,
+            fps,
+            input_enabled,
+            created_at_unix: now,
+            approved_at_unix: if auto_approve { now } else { 0 },
+            started_at_unix: 0,
+            ended_at_unix: 0,
+            expires_at_unix: now + ttl,
+            width: 0,
+            height: 0,
+            frame_seq: 0,
+            last_frame_at_unix: 0,
+            error: String::new(),
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.create",
+            &session_id,
+            &format!(
+                "agent={} auto_approve={} ttl={} fps={} input={}",
+                agent_id, auto_approve, ttl, fps, input_enabled
+            ),
+        );
+        inner.remote_sessions.push(session.clone());
+        let mut event = blank_event(EventKind::Remote);
+        event.remote_session = Some(session.clone());
+        send_event(&inner, event);
+        commit_audit(&mut inner, audit);
+        Ok(session)
+    }
+
+    /// 审批远程桌面会话：另一操作员批准或拒绝
+    pub fn approve_remote_session(
+        &self,
+        session_id: &str,
+        actor: &str,
+        approve: bool,
+        reason: &str,
+    ) -> Result<RemoteSession, StateError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(StateError::invalid("session_id 不能为空"));
+        }
+        let actor = actor.trim();
+        if actor.is_empty() {
+            return Err(StateError::invalid("审批人不能为空"));
+        }
+        let now = now_unix();
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let Some(session) = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+        else {
+            return Err(StateError::not_found(format!("远程桌面会话不存在: {session_id}")));
+        };
+        let status = RemoteSessionStatus::try_from(session.status)
+            .unwrap_or(RemoteSessionStatus::Unspecified);
+        if status != RemoteSessionStatus::PendingApproval {
+            return Err(StateError::FailedPrecondition(match status {
+                RemoteSessionStatus::Expired => format!("远程桌面会话 {session_id} 已过期，无法审批"),
+                other => format!(
+                    "远程桌面会话 {session_id} 当前状态不允许审批: {}",
+                    remote_status_key(other)
+                ),
+            }));
+        }
+        if session.requested_by.trim() == actor {
+            return Err(StateError::PermissionDenied(
+                "审批人不能与申请人相同（双人复核）".into(),
+            ));
+        }
+        let mut updated = session.clone();
+        updated.approved_by = actor.to_string();
+        updated.approved_at_unix = now;
+        if approve {
+            updated.status = RemoteSessionStatus::Active as i32;
+            updated.expires_at_unix = now + updated.ttl_secs as i64;
+        } else {
+            updated.status = RemoteSessionStatus::Rejected as i32;
+            updated.ended_at_unix = now;
+            updated.error = if reason.trim().is_empty() {
+                "审批被拒绝".to_string()
+            } else {
+                reason.trim().to_string()
+            };
+        }
+        if !reason.trim().is_empty() {
+            updated.reason = if updated.reason.trim().is_empty() {
+                reason.trim().to_string()
+            } else {
+                format!("{}；审批: {}", updated.reason.trim(), reason.trim())
+            };
+        }
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            if approve { "remote.approve" } else { "remote.reject" },
+            session_id,
+            &truncate_text(reason.trim(), 200),
+        );
+        if let Some(slot) = inner
+            .remote_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            *slot = updated.clone();
+        }
+        let mut event = blank_event(EventKind::Remote);
+        event.remote_session = Some(updated.clone());
+        send_event(&inner, event);
+        commit_audit(&mut inner, audit);
+        Ok(updated)
+    }
+
+    pub fn list_remote_sessions(
+        &self,
+        agent_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<RemoteSession>, StateError> {
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let max = if limit == 0 {
+            LIST_LIMIT_DEFAULT
+        } else {
+            (limit as usize).min(LIST_LIMIT_MAX)
+        };
+        let mut sessions: Vec<RemoteSession> = inner
+            .remote_sessions
+            .iter()
+            .filter(|s| agent_id.map(|id| s.agent_id == id).unwrap_or(true))
+            .cloned()
+            .collect();
+        sessions.sort_by(|a, b| {
+            b.created_at_unix
+                .cmp(&a.created_at_unix)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        sessions.truncate(max);
+        Ok(sessions)
+    }
+
+    pub fn get_remote_session(&self, session_id: &str) -> Result<RemoteSession, StateError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(StateError::invalid("session_id 不能为空"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+            .ok_or_else(|| StateError::not_found(format!("远程桌面会话不存在: {session_id}")))
+    }
+
+    pub fn close_remote_session(
+        &self,
+        session_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> Result<RemoteSession, StateError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(StateError::invalid("session_id 不能为空"));
+        }
+        let actor = if actor.trim().is_empty() {
+            "anonymous"
+        } else {
+            actor.trim()
+        };
+        let now = now_unix();
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let Some(session) = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+        else {
+            return Err(StateError::not_found(format!("远程桌面会话不存在: {session_id}")));
+        };
+        let status = RemoteSessionStatus::try_from(session.status)
+            .unwrap_or(RemoteSessionStatus::Unspecified);
+        if is_terminal_remote(status) {
+            return Ok(session);
+        }
+        let mut updated = session.clone();
+        updated.status = RemoteSessionStatus::Ended as i32;
+        updated.ended_at_unix = now;
+        updated.error = if reason.trim().is_empty() {
+            "操作员结束远程桌面会话".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.close",
+            session_id,
+            &truncate_text(reason.trim(), 200),
+        );
+        if let Some(slot) = inner
+            .remote_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            *slot = updated.clone();
+        }
+        cleanup_remote_session_locked(&mut inner, session_id);
+        let mut event = blank_event(EventKind::Remote);
+        event.remote_session = Some(updated.clone());
+        send_event(&inner, event);
+        commit_audit(&mut inner, audit);
+        Ok(updated)
+    }
+
+    /// 注册/重连后需要下发的活跃远程桌面会话
+    pub fn pending_remote_sessions_for(&self, agent_id: &str) -> Vec<RemoteSession> {
+        let mut inner = self.inner.lock().unwrap();
+        let _ = Self::expire_due_locked(&mut inner);
+        let now = now_unix();
+        let mut out: Vec<RemoteSession> = inner
+            .remote_sessions
+            .iter()
+            .filter(|s| {
+                s.agent_id == agent_id
+                    && RemoteSessionStatus::try_from(s.status)
+                        .map(|st| st == RemoteSessionStatus::Active)
+                        .unwrap_or(false)
+                    && (s.expires_at_unix == 0 || now < s.expires_at_unix)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.created_at_unix);
+        out
+    }
+
+    /// 接收 Agent 的远程桌面采集状态回报
+    pub fn record_remote_status(&self, update: RemoteStatusUpdate) -> Result<(), StateError> {
+        let session_id = update.session_id.trim().to_string();
+        let agent_id = update.agent_id.trim().to_string();
+        if session_id.is_empty() || agent_id.is_empty() {
+            return Err(StateError::invalid("session_id 与 agent_id 不能为空"));
+        }
+        let now = now_unix();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(session) = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if session.agent_id != agent_id {
+            return Err(StateError::invalid("远程桌面状态中的 agent_id 与目标不一致"));
+        }
+        let status = RemoteSessionStatus::try_from(session.status)
+            .unwrap_or(RemoteSessionStatus::Unspecified);
+        if is_terminal_remote(status) {
+            return Ok(());
+        }
+        let mut updated = session.clone();
+        if update.success {
+            if updated.started_at_unix == 0 {
+                updated.started_at_unix = now;
+            }
+            if update.width > 0 {
+                updated.width = update.width;
+            }
+            if update.height > 0 {
+                updated.height = update.height;
+            }
+            updated.status = RemoteSessionStatus::Active as i32;
+            updated.error.clear();
+        } else {
+            updated.status = RemoteSessionStatus::Failed as i32;
+            updated.ended_at_unix = now;
+            updated.error = if update.error.trim().is_empty() {
+                "Agent 启动远程桌面失败".to_string()
+            } else {
+                update.error.trim().to_string()
+            };
+        }
+        if let Some(slot) = inner
+            .remote_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            *slot = updated.clone();
+        }
+        if !update.success {
+            cleanup_remote_session_locked(&mut inner, &session_id);
+        }
+        let detail = if update.success {
+            format!(
+                "success agent={agent_id} size={}x{}",
+                updated.width, updated.height
+            )
+        } else {
+            format!(
+                "failed agent={agent_id} error={}",
+                truncate_text(&updated.error, 200)
+            )
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            &format!("agent:{agent_id}"),
+            if update.success {
+                "remote.start"
+            } else {
+                "remote.fail"
+            },
+            &session_id,
+            &detail,
+        );
+        let mut event = blank_event(EventKind::Remote);
+        event.remote_session = Some(updated);
+        send_event(&inner, event);
+        commit_audit(&mut inner, audit);
+        Ok(())
+    }
+
+    /// 接收 Agent 上传的远程桌面画面帧：Master 统一分配帧序号并缓存最新帧
+    pub fn record_remote_frame(&self, frame: RemoteFrame) -> Result<(), StateError> {
+        let session_id = frame.session_id.trim().to_string();
+        let agent_id = frame.agent_id.trim().to_string();
+        if session_id.is_empty() || agent_id.is_empty() {
+            return Err(StateError::invalid("远程桌面帧缺少 session_id 或 agent_id"));
+        }
+        if frame.width == 0 || frame.height == 0 || frame.data.is_empty() {
+            return Err(StateError::invalid("远程桌面帧尺寸或数据为空"));
+        }
+        let now = now_unix();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(session) = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if session.agent_id != agent_id {
+            return Err(StateError::invalid("远程桌面帧 agent_id 与目标不一致"));
+        }
+        let status = RemoteSessionStatus::try_from(session.status)
+            .unwrap_or(RemoteSessionStatus::Unspecified);
+        if status != RemoteSessionStatus::Active {
+            return Ok(());
+        }
+        let next_seq = session.frame_seq + 1;
+        let first = session.started_at_unix == 0;
+        let stored = RemoteFrame {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            seq: next_seq,
+            width: frame.width,
+            height: frame.height,
+            data: frame.data,
+            captured_at_unix: if frame.captured_at_unix > 0 {
+                frame.captured_at_unix
+            } else {
+                now
+            },
+        };
+        if let Some(slot) = inner
+            .remote_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            slot.width = stored.width;
+            slot.height = stored.height;
+            slot.frame_seq = next_seq;
+            slot.last_frame_at_unix = now;
+            if slot.started_at_unix == 0 {
+                slot.started_at_unix = now;
+            }
+        }
+        inner.remote_frames.insert(session_id.clone(), stored);
+        if first {
+            if let Some(updated) = inner
+                .remote_sessions
+                .iter()
+                .find(|s| s.session_id == session_id)
+                .cloned()
+            {
+                let mut event = blank_event(EventKind::Remote);
+                event.remote_session = Some(updated);
+                send_event(&inner, event);
+            }
+        }
+        Ok(())
+    }
+
+    /// 读取最新远程桌面画面帧：仅当序号大于 after_seq 时携带图像数据
+    pub fn get_remote_frame(&self, session_id: &str, after_seq: u64) -> Result<RemoteFrame, StateError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(StateError::invalid("session_id 不能为空"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let Some(session) = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+        else {
+            return Err(StateError::not_found(format!("远程桌面会话不存在: {session_id}")));
+        };
+        if let Some(frame) = inner.remote_frames.get(session_id) {
+            if frame.seq > after_seq {
+                return Ok(frame.clone());
+            }
+        }
+        Ok(RemoteFrame {
+            session_id: session.session_id,
+            agent_id: session.agent_id,
+            seq: session.frame_seq,
+            width: session.width,
+            height: session.height,
+            data: Vec::new(),
+            captured_at_unix: session.last_frame_at_unix,
+        })
+    }
+
+    /// 转发远程桌面键鼠输入：仅活跃且开启输入的会话接受
+    pub fn send_remote_input(
+        &self,
+        session_id: &str,
+        _actor: &str,
+        event: RemoteInputEvent,
+    ) -> Result<(), StateError> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(StateError::invalid("session_id 不能为空"));
+        }
+        let kind =
+            RemoteInputKind::try_from(event.kind).unwrap_or(RemoteInputKind::Unspecified);
+        if kind == RemoteInputKind::Unspecified {
+            return Err(StateError::invalid("远程输入事件类型不能为空"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let Some(session) = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .cloned()
+        else {
+            return Err(StateError::not_found(format!("远程桌面会话不存在: {session_id}")));
+        };
+        let status = RemoteSessionStatus::try_from(session.status)
+            .unwrap_or(RemoteSessionStatus::Unspecified);
+        if status != RemoteSessionStatus::Active {
+            return Err(StateError::FailedPrecondition(format!(
+                "远程桌面会话未激活: {}",
+                remote_status_key(status)
+            )));
+        }
+        if !session.input_enabled {
+            return Err(StateError::PermissionDenied(
+                "当前远程桌面会话为只看模式，未开启键鼠输入".into(),
+            ));
+        }
+        let mut input = event;
+        if input.x < 0 {
+            input.x = 0;
+        }
+        if input.y < 0 {
+            input.y = 0;
+        }
+        let mut ev = blank_event(EventKind::RemoteInput);
+        ev.remote_input = Some(RemoteInput {
+            session_id: session_id.to_string(),
+            event: Some(input),
+            agent_id: session.agent_id,
+        });
+        send_event(&inner, ev);
+        Ok(())
+    }
+
+    /// 列出远程设备地址簿：设备代码、在线状态与访问密钥状态
+    pub fn list_remote_devices(&self) -> Vec<RemoteDevice> {
+        let mut inner = self.inner.lock().unwrap();
+        let _ = Self::expire_due_locked(&mut inner);
+        let now = now_unix();
+        let mut devices: Vec<RemoteDevice> = inner
+            .agents
+            .values()
+            .map(|agent| {
+                let entry = inner.remote_access.get(&agent.agent_id);
+                RemoteDevice {
+                    agent_id: agent.agent_id.clone(),
+                    device_code: device_code_for(&agent.agent_id),
+                    hostname: agent.hostname.clone(),
+                    os: agent.os.clone(),
+                    online: effective_status(agent, now) == AgentStatus::Online,
+                    access_enabled: entry.map(|e| e.enabled).unwrap_or(false),
+                    password_set: entry.map(|e| !e.password_hash.is_empty()).unwrap_or(false),
+                    expires_at_unix: entry.map(|e| e.expires_at_unix).unwrap_or(0),
+                    one_time: entry.map(|e| e.one_time).unwrap_or(false),
+                }
+            })
+            .collect();
+        devices.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        devices
+    }
+
+    /// 读取远程访问凭据状态：不返回明文密码
+    pub fn get_remote_access(&self, agent_id: &str) -> Result<RemoteAccessCredential, StateError> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err(StateError::invalid("agent_id 不能为空"));
+        }
+        let inner = self.inner.lock().unwrap();
+        if !inner.agents.contains_key(agent_id) {
+            return Err(StateError::not_found(format!("Agent 未注册: {agent_id}")));
+        }
+        Ok(credential_view(agent_id, inner.remote_access.get(agent_id)))
+    }
+
+    /// 设置远程访问凭据：支持启停、设置或轮换密码、有效期与一次性
+    pub fn set_remote_access(
+        &self,
+        agent_id: &str,
+        actor: &str,
+        enabled: bool,
+        password: &str,
+        rotate: bool,
+        ttl_secs: u32,
+        one_time: bool,
+    ) -> Result<RemoteAccessCredential, StateError> {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return Err(StateError::invalid("agent_id 不能为空"));
+        }
+        let actor = if actor.trim().is_empty() {
+            "anonymous"
+        } else {
+            actor.trim()
+        };
+        let explicit = password.trim();
+        if !explicit.is_empty() && explicit.chars().count() < 4 {
+            return Err(StateError::invalid("访问密码至少 4 位"));
+        }
+        let now = now_unix();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.agents.contains_key(agent_id) {
+            return Err(StateError::not_found(format!("Agent 未注册: {agent_id}")));
+        }
+        let existing = inner.remote_access.get(agent_id).cloned();
+        let mut plain_password = String::new();
+        let (salt, password_hash, password_updated_at_unix) = if !explicit.is_empty() {
+            let salt = gen_nonce().chars().take(16).collect::<String>();
+            let hash = hash_remote_password(agent_id, &salt, explicit);
+            plain_password = explicit.to_string();
+            (salt, hash, now)
+        } else if rotate || existing.as_ref().map(|e| e.password_hash.is_empty()).unwrap_or(true) {
+            let generated = gen_remote_password();
+            let salt = gen_nonce().chars().take(16).collect::<String>();
+            let hash = hash_remote_password(agent_id, &salt, &generated);
+            plain_password = generated;
+            (salt, hash, now)
+        } else {
+            let e = existing.as_ref().unwrap();
+            (e.salt.clone(), e.password_hash.clone(), e.password_updated_at_unix)
+        };
+        let expires_at_unix = if ttl_secs > 0 {
+            now + ttl_secs as i64
+        } else {
+            0
+        };
+        let entry = RemoteAccessEntry {
+            enabled,
+            salt,
+            password_hash,
+            password_updated_at_unix,
+            expires_at_unix,
+            one_time,
+            last_used_at_unix: existing.map(|e| e.last_used_at_unix).unwrap_or(0),
+            updated_by: actor.to_string(),
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.access",
+            agent_id,
+            &format!(
+                "enabled={} rotated={} expires_at={} one_time={}",
+                enabled,
+                !plain_password.is_empty(),
+                expires_at_unix,
+                one_time
+            ),
+        );
+        let view = credential_view(agent_id, Some(&entry));
+        inner.remote_access.insert(agent_id.to_string(), entry);
+        commit_audit(&mut inner, audit);
+        let mut view = view;
+        view.plain_password = plain_password;
+        Ok(view)
+    }
+
+    /// 快速连接：设备代码加访问密码直接创建已激活会话
+    pub fn quick_connect_remote(
+        &self,
+        device_code: &str,
+        password: &str,
+        reason: &str,
+        actor: &str,
+        ttl_secs: u32,
+        fps: u32,
+        input_enabled: bool,
+    ) -> Result<RemoteSession, StateError> {
+        let raw_code = device_code.trim();
+        if raw_code.is_empty() {
+            return Err(StateError::invalid("设备代码不能为空"));
+        }
+        if password.trim().is_empty() {
+            return Err(StateError::invalid("访问密码不能为空"));
+        }
+        let normalized = normalize_device_code(raw_code);
+        let actor = if actor.trim().is_empty() {
+            "anonymous"
+        } else {
+            actor.trim()
+        };
+        let now = now_unix();
+        let ttl = if ttl_secs == 0 {
+            DEFAULT_REMOTE_TTL_SECS
+        } else {
+            let ttl = ttl_secs as i64;
+            if ttl > MAX_REMOTE_TTL_SECS {
+                return Err(StateError::invalid(format!(
+                    "ttl_secs 不能超过 {MAX_REMOTE_TTL_SECS} 秒"
+                )));
+            }
+            ttl
+        };
+        let fps = if fps == 0 {
+            DEFAULT_REMOTE_FPS
+        } else {
+            fps.min(MAX_REMOTE_FPS)
+        };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let agent_id = inner
+            .agents
+            .keys()
+            .find(|id| {
+                normalize_device_code(&device_code_for(id)) == normalized
+                    || normalize_device_code(id) == normalized
+            })
+            .cloned()
+            .ok_or_else(|| StateError::not_found(format!("未找到设备: {raw_code}")))?;
+        let Some(entry) = inner.remote_access.get(&agent_id).cloned() else {
+            return Err(StateError::PermissionDenied(
+                "该设备未启用访问密钥，请先在管理端设置访问密码".into(),
+            ));
+        };
+        if !entry.enabled {
+            return Err(StateError::PermissionDenied("访问密钥已停用".into()));
+        }
+        if entry.expires_at_unix > 0 && now >= entry.expires_at_unix {
+            return Err(StateError::PermissionDenied("访问密码已过期".into()));
+        }
+        if entry.password_hash.is_empty() {
+            return Err(StateError::PermissionDenied("该设备尚未设置访问密码".into()));
+        }
+        let candidate = hash_remote_password(&agent_id, &entry.salt, password.trim());
+        if candidate != entry.password_hash {
+            return Err(StateError::PermissionDenied("访问密码错误".into()));
+        }
+        let Some(agent) = inner.agents.get(&agent_id) else {
+            return Err(StateError::not_found(format!("Agent 未注册: {agent_id}")));
+        };
+        if effective_status(agent, now) != AgentStatus::Online {
+            return Err(StateError::FailedPrecondition(format!(
+                "Agent 离线，无法远程连接: {agent_id}"
+            )));
+        }
+        let session_id = gen_token("rem");
+        let session = RemoteSession {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            status: RemoteSessionStatus::Active as i32,
+            requested_by: actor.to_string(),
+            approved_by: "access-key".to_string(),
+            reason: reason.trim().to_string(),
+            nonce: gen_nonce(),
+            ttl_secs: ttl as u32,
+            fps,
+            input_enabled,
+            created_at_unix: now,
+            approved_at_unix: now,
+            started_at_unix: 0,
+            ended_at_unix: 0,
+            expires_at_unix: now + ttl,
+            width: 0,
+            height: 0,
+            frame_seq: 0,
+            last_frame_at_unix: 0,
+            error: String::new(),
+        };
+        if let Some(slot) = inner.remote_access.get_mut(&agent_id) {
+            slot.last_used_at_unix = now;
+            if slot.one_time {
+                slot.enabled = false;
+                slot.password_hash.clear();
+                slot.salt.clear();
+            }
+        }
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.quick_connect",
+            &session_id,
+            &format!(
+                "agent={} ttl={} fps={} input={} one_time={}",
+                agent_id, ttl, fps, input_enabled, entry.one_time
+            ),
+        );
+        inner.remote_sessions.push(session.clone());
+        let mut event = blank_event(EventKind::Remote);
+        event.remote_session = Some(session.clone());
+        send_event(&inner, event);
+        commit_audit(&mut inner, audit);
+        Ok(session)
+    }
+
+    /// 请求 Agent 列目录：返回 request_id 供轮询结果
+    pub fn request_remote_file_list(
+        &self,
+        session_id: &str,
+        actor: &str,
+        path: &str,
+    ) -> Result<String, StateError> {
+        let actor = if actor.trim().is_empty() { "anonymous" } else { actor.trim() };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let request_id = gen_token("rfl");
+        let request = RemoteFileListRequest {
+            request_id: request_id.clone(),
+            session_id: session.session_id.clone(),
+            agent_id: session.agent_id.clone(),
+            path: path.trim().to_string(),
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.file.list",
+            &session.session_id,
+            &format!("agent={} path={}", session.agent_id, truncate_text(path.trim(), 200)),
+        );
+        let mut ev = blank_event(EventKind::RemoteFile);
+        ev.remote_file_dispatch = Some(RemoteFileDispatch {
+            payload: Some(remote_file_dispatch::Payload::List(request)),
+        });
+        send_event(&inner, ev);
+        commit_audit(&mut inner, audit);
+        Ok(request_id)
+    }
+
+    /// 记录 Agent 返回的目录列表结果
+    pub fn record_remote_file_list(&self, result: RemoteFileListResult) -> Result<(), StateError> {
+        let request_id = result.request_id.trim().to_string();
+        if request_id.is_empty() {
+            return Err(StateError::invalid("远程文件列表缺少 request_id"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        bounded_insert(&mut inner.remote_file_lists, request_id, result);
+        Ok(())
+    }
+
+    /// 取出目录列表结果
+    pub fn take_remote_file_list(&self, request_id: &str) -> Option<RemoteFileListResult> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.remote_file_lists.remove(request_id.trim())
+    }
+
+    /// 请求下载文件分块：offset 支持断点续传
+    pub fn request_remote_file_download(
+        &self,
+        session_id: &str,
+        actor: &str,
+        path: &str,
+        offset: u64,
+    ) -> Result<String, StateError> {
+        if path.trim().is_empty() {
+            return Err(StateError::invalid("path 不能为空"));
+        }
+        let actor = if actor.trim().is_empty() { "anonymous" } else { actor.trim() };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let request_id = gen_token("rfd");
+        let request = RemoteFileDownloadRequest {
+            request_id: request_id.clone(),
+            session_id: session.session_id.clone(),
+            agent_id: session.agent_id.clone(),
+            path: path.trim().to_string(),
+            offset,
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.file.download",
+            &session.session_id,
+            &format!(
+                "agent={} path={} offset={offset}",
+                session.agent_id,
+                truncate_text(path.trim(), 200)
+            ),
+        );
+        let mut ev = blank_event(EventKind::RemoteFile);
+        ev.remote_file_dispatch = Some(RemoteFileDispatch {
+            payload: Some(remote_file_dispatch::Payload::Download(request)),
+        });
+        send_event(&inner, ev);
+        commit_audit(&mut inner, audit);
+        Ok(request_id)
+    }
+
+    pub fn record_remote_file_data(&self, data: RemoteFileData) -> Result<(), StateError> {
+        let request_id = data.request_id.trim().to_string();
+        if request_id.is_empty() {
+            return Err(StateError::invalid("远程文件数据缺少 request_id"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        bounded_insert(&mut inner.remote_file_data, request_id, data);
+        Ok(())
+    }
+
+    pub fn take_remote_file_data(&self, request_id: &str) -> Option<RemoteFileData> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.remote_file_data.remove(request_id.trim())
+    }
+
+    /// 请求上传文件分块：offset 支持断点续传
+    pub fn request_remote_file_upload(
+        &self,
+        session_id: &str,
+        actor: &str,
+        path: &str,
+        data: Vec<u8>,
+        overwrite: bool,
+        offset: u64,
+        eof: bool,
+    ) -> Result<String, StateError> {
+        if path.trim().is_empty() {
+            return Err(StateError::invalid("path 不能为空"));
+        }
+        if data.len() > MAX_REMOTE_FILE_BYTES {
+            return Err(StateError::invalid(format!(
+                "单块上传不能超过 {MAX_REMOTE_FILE_BYTES} 字节"
+            )));
+        }
+        let actor = if actor.trim().is_empty() { "anonymous" } else { actor.trim() };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let request_id = gen_token("rfu");
+        let request = RemoteFileUploadRequest {
+            request_id: request_id.clone(),
+            session_id: session.session_id.clone(),
+            agent_id: session.agent_id.clone(),
+            path: path.trim().to_string(),
+            data,
+            overwrite,
+            offset,
+            eof,
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.file.upload",
+            &session.session_id,
+            &format!(
+                "agent={} path={} offset={offset} eof={eof}",
+                session.agent_id,
+                truncate_text(path.trim(), 200)
+            ),
+        );
+        let mut ev = blank_event(EventKind::RemoteFile);
+        ev.remote_file_dispatch = Some(RemoteFileDispatch {
+            payload: Some(remote_file_dispatch::Payload::Upload(request)),
+        });
+        send_event(&inner, ev);
+        commit_audit(&mut inner, audit);
+        Ok(request_id)
+    }
+
+    pub fn record_remote_file_upload_ack(
+        &self,
+        ack: RemoteFileUploadAck,
+    ) -> Result<(), StateError> {
+        let request_id = ack.request_id.trim().to_string();
+        if request_id.is_empty() {
+            return Err(StateError::invalid("远程上传确认缺少 request_id"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        bounded_insert(&mut inner.remote_file_upload_acks, request_id, ack);
+        Ok(())
+    }
+
+    pub fn take_remote_file_upload_ack(&self, request_id: &str) -> Option<RemoteFileUploadAck> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.remote_file_upload_acks.remove(request_id.trim())
+    }
+
+    /// 请求 Agent 打开远程终端：返回 request_id 作为 shell_id
+    pub fn open_remote_shell(
+        &self,
+        session_id: &str,
+        actor: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<String, StateError> {
+        let actor = if actor.trim().is_empty() { "anonymous" } else { actor.trim() };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let request_id = gen_token("rsh");
+        let open = RemoteShellOpen {
+            request_id: request_id.clone(),
+            session_id: session.session_id.clone(),
+            agent_id: session.agent_id.clone(),
+            cols: cols.clamp(20, 240),
+            rows: rows.clamp(5, 120),
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.shell.open",
+            &session.session_id,
+            &format!("agent={} shell={request_id}", session.agent_id),
+        );
+        let mut ev = blank_event(EventKind::RemoteShell);
+        ev.remote_shell_dispatch = Some(RemoteShellDispatch {
+            payload: Some(remote_shell_dispatch::Payload::Open(open)),
+        });
+        send_event(&inner, ev);
+        commit_audit(&mut inner, audit);
+        Ok(request_id)
+    }
+
+    /// 记录 Agent 返回的终端打开结果
+    pub fn record_remote_shell_opened(&self, opened: RemoteShellOpened) -> Result<(), StateError> {
+        let shell_id = opened.request_id.trim().to_string();
+        if shell_id.is_empty() {
+            return Err(StateError::invalid("远程终端打开结果缺少 request_id"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let agent_id = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == opened.session_id)
+            .map(|s| s.agent_id.clone())
+            .unwrap_or_default();
+        if opened.success {
+            bounded_insert(
+                &mut inner.remote_shells,
+                shell_id.clone(),
+                RemoteShellBuffer {
+                    session_id: opened.session_id.clone(),
+                    agent_id,
+                    data: Vec::new(),
+                    eof: false,
+                    error: String::new(),
+                },
+            );
+        }
+        bounded_insert(&mut inner.remote_shell_opens, shell_id, opened);
+        Ok(())
+    }
+
+    pub fn take_remote_shell_opened(&self, request_id: &str) -> Option<RemoteShellOpened> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.remote_shell_opens.remove(request_id.trim())
+    }
+
+    /// 向远程终端写入输入
+    pub fn send_remote_shell_input(
+        &self,
+        session_id: &str,
+        shell_id: &str,
+        actor: &str,
+        data: Vec<u8>,
+    ) -> Result<(), StateError> {
+        if data.len() > 64 * 1024 {
+            return Err(StateError::invalid("终端单次输入不能超过 64 KiB"));
+        }
+        let _ = actor;
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let Some(buffer) = inner.remote_shells.get(shell_id.trim()) else {
+            return Err(StateError::not_found(format!("远程终端不存在: {shell_id}")));
+        };
+        if buffer.session_id != session.session_id {
+            return Err(StateError::invalid("远程终端与当前会话不匹配"));
+        }
+        let mut ev = blank_event(EventKind::RemoteShell);
+        ev.remote_shell_dispatch = Some(RemoteShellDispatch {
+            payload: Some(remote_shell_dispatch::Payload::Input(RemoteShellInput {
+                request_id: shell_id.trim().to_string(),
+                session_id: session.session_id.clone(),
+                agent_id: session.agent_id,
+                data,
+            })),
+        });
+        send_event(&inner, ev);
+        Ok(())
+    }
+
+    /// 记录 Agent 回传的终端输出
+    pub fn record_remote_shell_output(&self, output: RemoteShellOutput) -> Result<(), StateError> {
+        let shell_id = output.request_id.trim().to_string();
+        if shell_id.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(buffer) = inner.remote_shells.get_mut(&shell_id) else {
+            return Ok(());
+        };
+        if !output.data.is_empty() && buffer.data.len() < MAX_REMOTE_SHELL_BUFFER {
+            let remain = MAX_REMOTE_SHELL_BUFFER - buffer.data.len();
+            let take = output.data.len().min(remain);
+            buffer.data.extend_from_slice(&output.data[..take]);
+        }
+        if output.eof {
+            buffer.eof = true;
+        }
+        if !output.error.trim().is_empty() {
+            buffer.error = output.error.trim().to_string();
+        }
+        Ok(())
+    }
+
+    /// 按偏移读取远程终端输出
+    pub fn read_remote_shell_output(
+        &self,
+        session_id: &str,
+        shell_id: &str,
+        after: u64,
+    ) -> Result<RemoteShellOutput, StateError> {
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let Some(buffer) = inner.remote_shells.get(shell_id.trim()) else {
+            return Err(StateError::not_found(format!("远程终端不存在: {shell_id}")));
+        };
+        if buffer.session_id != session.session_id {
+            return Err(StateError::invalid("远程终端与当前会话不匹配"));
+        }
+        let start = (after as usize).min(buffer.data.len());
+        Ok(RemoteShellOutput {
+            request_id: shell_id.trim().to_string(),
+            session_id: session.session_id,
+            data: buffer.data[start..].to_vec(),
+            eof: buffer.eof,
+            error: buffer.error.clone(),
+            offset: start as u64,
+        })
+    }
+
+    /// 关闭远程终端：通知 Agent 结束进程并清理输出缓存
+    pub fn close_remote_shell(
+        &self,
+        session_id: &str,
+        shell_id: &str,
+        actor: &str,
+    ) -> Result<(), StateError> {
+        let actor = if actor.trim().is_empty() { "anonymous" } else { actor.trim() };
+        let mut inner = self.inner.lock().unwrap();
+        let session = active_remote_session(&inner, session_id)?;
+        let shell_id = shell_id.trim().to_string();
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.shell.close",
+            &session.session_id,
+            &format!("shell={shell_id}"),
+        );
+        let mut ev = blank_event(EventKind::RemoteShell);
+        ev.remote_shell_dispatch = Some(RemoteShellDispatch {
+            payload: Some(remote_shell_dispatch::Payload::Close(RemoteShellClose {
+                request_id: shell_id.clone(),
+                session_id: session.session_id.clone(),
+                agent_id: session.agent_id.clone(),
+            })),
+        });
+        send_event(&inner, ev);
+        inner.remote_shells.remove(&shell_id);
+        inner.remote_shell_opens.remove(&shell_id);
+        commit_audit(&mut inner, audit);
+        Ok(())
+    }
+
+    /// 启动摄像头或麦克风采集：返回 request_id 供轮询启动结果
+    pub fn start_remote_media(
+        &self,
+        session_id: &str,
+        actor: &str,
+        kind: RemoteMediaKind,
+        fps: u32,
+    ) -> Result<String, StateError> {
+        if kind == RemoteMediaKind::Unspecified {
+            return Err(StateError::invalid("媒体类型不能为空"));
+        }
+        let actor = if actor.trim().is_empty() { "anonymous" } else { actor.trim() };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let request_id = gen_token("rma");
+        let start = RemoteMediaStart {
+            request_id: request_id.clone(),
+            session_id: session.session_id.clone(),
+            agent_id: session.agent_id.clone(),
+            kind: kind as i32,
+            fps: fps.clamp(1, 10),
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.media.start",
+            &session.session_id,
+            &format!("agent={} kind={kind:?} fps={}", session.agent_id, start.fps),
+        );
+        let mut ev = blank_event(EventKind::RemoteMedia);
+        ev.remote_media_dispatch = Some(RemoteMediaDispatch {
+            payload: Some(remote_media_dispatch::Payload::Start(start)),
+        });
+        send_event(&inner, ev);
+        commit_audit(&mut inner, audit);
+        Ok(request_id)
+    }
+
+    pub fn record_remote_media_result(
+        &self,
+        result: RemoteMediaResult,
+    ) -> Result<(), StateError> {
+        let request_id = result.request_id.trim().to_string();
+        if request_id.is_empty() {
+            return Err(StateError::invalid("媒体结果缺少 request_id"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        bounded_insert(&mut inner.remote_media_results, request_id, result);
+        Ok(())
+    }
+
+    pub fn take_remote_media_result(&self, request_id: &str) -> Option<RemoteMediaResult> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.remote_media_results.remove(request_id.trim())
+    }
+
+    /// 记录 Agent 上传的媒体块：只保留每种媒体最新块
+    pub fn record_remote_media_chunk(&self, chunk: RemoteMediaChunk) -> Result<(), StateError> {
+        let session_id = chunk.session_id.trim().to_string();
+        let kind = RemoteMediaKind::try_from(chunk.kind).unwrap_or(RemoteMediaKind::Unspecified);
+        if session_id.is_empty() || kind == RemoteMediaKind::Unspecified {
+            return Err(StateError::invalid("媒体块缺少 session_id 或 kind"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(session) = inner
+            .remote_sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+        else {
+            return Ok(());
+        };
+        if RemoteSessionStatus::try_from(session.status).unwrap_or(RemoteSessionStatus::Unspecified)
+            != RemoteSessionStatus::Active
+        {
+            return Ok(());
+        }
+        let key = remote_media_key(&session_id, kind);
+        if let Some(existing) = inner.remote_media_chunks.get(&key) {
+            if chunk.seq <= existing.seq {
+                return Ok(());
+            }
+        }
+        bounded_insert(&mut inner.remote_media_chunks, key, chunk);
+        Ok(())
+    }
+
+    /// 读取最新媒体块：序号不大于 after_seq 时返回空数据
+    pub fn get_remote_media(
+        &self,
+        session_id: &str,
+        kind: RemoteMediaKind,
+        after_seq: u64,
+    ) -> Result<RemoteMediaChunk, StateError> {
+        if kind == RemoteMediaKind::Unspecified {
+            return Err(StateError::invalid("媒体类型不能为空"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let key = remote_media_key(&session.session_id, kind);
+        if let Some(chunk) = inner.remote_media_chunks.get(&key) {
+            if chunk.seq > after_seq {
+                return Ok(chunk.clone());
+            }
+            return Ok(RemoteMediaChunk {
+                request_id: chunk.request_id.clone(),
+                session_id: chunk.session_id.clone(),
+                kind: chunk.kind,
+                seq: chunk.seq,
+                data: Vec::new(),
+                width: chunk.width,
+                height: chunk.height,
+                mime: chunk.mime.clone(),
+                error: chunk.error.clone(),
+            });
+        }
+        Ok(RemoteMediaChunk {
+            request_id: String::new(),
+            session_id: session.session_id,
+            kind: kind as i32,
+            seq: 0,
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+            mime: String::new(),
+            error: String::new(),
+        })
+    }
+
+    /// 停止媒体采集：通知 Agent 释放设备并清理缓存
+    pub fn stop_remote_media(
+        &self,
+        session_id: &str,
+        actor: &str,
+        kind: RemoteMediaKind,
+    ) -> Result<(), StateError> {
+        if kind == RemoteMediaKind::Unspecified {
+            return Err(StateError::invalid("媒体类型不能为空"));
+        }
+        let actor = if actor.trim().is_empty() { "anonymous" } else { actor.trim() };
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let request_id = gen_token("rms");
+        let stop = RemoteMediaStop {
+            request_id,
+            session_id: session.session_id.clone(),
+            agent_id: session.agent_id.clone(),
+            kind: kind as i32,
+        };
+        let audit = prepare_audit(
+            &inner.audit_last_hash,
+            next_audit_seq(&inner),
+            actor,
+            "remote.media.stop",
+            &session.session_id,
+            &format!("agent={} kind={kind:?}", session.agent_id),
+        );
+        let mut ev = blank_event(EventKind::RemoteMedia);
+        ev.remote_media_dispatch = Some(RemoteMediaDispatch {
+            payload: Some(remote_media_dispatch::Payload::Stop(stop)),
+        });
+        send_event(&inner, ev);
+        inner.remote_media_chunks.remove(&remote_media_key(&session.session_id, kind));
         commit_audit(&mut inner, audit);
         Ok(())
     }

@@ -46,6 +46,8 @@ pub struct AgentOptions {
     pub demo_data: bool,
     /// 连接 Master 的 TLS/mTLS 客户端配置
     pub tls: TlsClientOptions,
+    /// 可选 Tunnel Edge 出站隧道配置
+    pub tunnel: Option<crate::tunnel::TunnelClientOptions>,
 }
 
 impl Default for AgentOptions {
@@ -67,6 +69,7 @@ impl Default for AgentOptions {
             work_dir: None,
             demo_data: false,
             tls: TlsClientOptions::default(),
+            tunnel: None,
         }
     }
 }
@@ -76,6 +79,73 @@ fn hostname() -> String {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "localhost".to_string())
+}
+
+/// 从命令行参数与环境变量构造 Agent 配置（供主程序 --mode agent 复用）
+pub fn options_from_args(args: &[String]) -> AgentOptions {
+    use crate::app::args::{arg_or_env, arg_u64_or_env, flag_value, has_flag, opt_value};
+
+    let defaults = AgentOptions::default();
+    let agent_id = opt_value(args, "--agent-id", "RANSOM_GUARD_AGENT_ID")
+        .unwrap_or_else(|| defaults.agent_id.clone());
+    let tunnel = opt_value(args, "--tunnel-addr", "RANSOM_GUARD_TUNNEL_ADDR").map(|edge_addr| {
+        let tunnel_defaults = crate::tunnel::TunnelClientOptions::default();
+        crate::tunnel::TunnelClientOptions {
+            edge_addr,
+            agent_id: agent_id.clone(),
+            tunnel_id: opt_value(args, "--tunnel-id", "RANSOM_GUARD_TUNNEL_ID")
+                .unwrap_or(tunnel_defaults.tunnel_id),
+            subdomain: opt_value(
+                args,
+                "--tunnel-subdomain",
+                "RANSOM_GUARD_TUNNEL_SUBDOMAIN",
+            )
+            .unwrap_or(tunnel_defaults.subdomain),
+            local_addr: opt_value(args, "--tunnel-local", "RANSOM_GUARD_TUNNEL_LOCAL")
+                .unwrap_or(tunnel_defaults.local_addr),
+            token: opt_value(args, "--tunnel-token", "RANSOM_GUARD_TUNNEL_TOKEN")
+                .unwrap_or_default(),
+            tls: TlsClientOptions {
+                ca: opt_value(args, "--tunnel-tls-ca", "RANSOM_GUARD_TUNNEL_TLS_CA"),
+                cert: opt_value(args, "--tunnel-tls-cert", "RANSOM_GUARD_TUNNEL_TLS_CERT"),
+                key: opt_value(args, "--tunnel-tls-key", "RANSOM_GUARD_TUNNEL_TLS_KEY"),
+                server_name: opt_value(
+                    args,
+                    "--tunnel-tls-server-name",
+                    "RANSOM_GUARD_TUNNEL_TLS_SERVER_NAME",
+                ),
+            },
+        }
+    });
+    AgentOptions {
+        master_addr: arg_or_env(
+            args,
+            "--master",
+            "RANSOM_GUARD_MASTER_ADDR",
+            &defaults.master_addr,
+        ),
+        agent_id,
+        heartbeat_secs: arg_u64_or_env(
+            args,
+            "--heartbeat-secs",
+            "RANSOM_GUARD_HEARTBEAT_SECS",
+            5,
+        ),
+        demo_alert: has_flag(args, "--demo-alert"),
+        run_secs: flag_value(args, "--run-secs").and_then(|v| v.parse().ok()),
+        outbox_path: opt_value(args, "--outbox", "RANSOM_GUARD_AGENT_OUTBOX"),
+        policy_dir: opt_value(args, "--policy-dir", "RANSOM_GUARD_AGENT_POLICY_DIR"),
+        work_dir: opt_value(args, "--work-dir", "RANSOM_GUARD_AGENT_WORK_DIR"),
+        demo_data: has_flag(args, "--demo-data"),
+        tls: TlsClientOptions {
+            ca: opt_value(args, "--tls-ca", "RANSOM_GUARD_TLS_CA"),
+            cert: opt_value(args, "--tls-cert", "RANSOM_GUARD_TLS_CERT"),
+            key: opt_value(args, "--tls-key", "RANSOM_GUARD_TLS_KEY"),
+            server_name: opt_value(args, "--tls-server-name", "RANSOM_GUARD_TLS_SERVER_NAME"),
+        },
+        tunnel,
+        ..defaults
+    }
 }
 
 fn now_unix() -> i64 {
@@ -141,6 +211,13 @@ pub async fn run(options: AgentOptions) -> Result<(), String> {
     );
 
     options.tls.validate()?;
+    let tunnel_task = options.tunnel.clone().map(|tunnel| {
+        tokio::spawn(async move {
+            if let Err(e) = crate::tunnel::client::run(tunnel).await {
+                eprintln!("tunnel 客户端退出: {e}");
+            }
+        })
+    });
     let endpoint = options.master_addr.trim().to_string();
     let shutdown_at = options
         .run_secs
@@ -186,6 +263,9 @@ pub async fn run(options: AgentOptions) -> Result<(), String> {
         }
     }
 
+    if let Some(task) = tunnel_task {
+        task.abort();
+    }
     let _ = outbox.enqueue_audit(
         "agent.shutdown",
         &format!("agent {} 退出", options.agent_id),
@@ -205,7 +285,12 @@ async fn connect_and_run(
     let endpoint = endpoint.to_string();
     let connect = async {
         let channel = tls::connect_channel(&endpoint, Some(&options.tls)).await?;
-        Ok::<_, String>(AgentGatewayClient::new(channel))
+        let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+        Ok::<_, String>(
+            AgentGatewayClient::new(channel)
+                .max_decoding_message_size(max)
+                .max_encoding_message_size(max),
+        )
     };
     let mut client = match tokio::time::timeout(Duration::from_secs(3), connect).await {
         Ok(Ok(c)) => c,
@@ -265,6 +350,9 @@ async fn connect_and_run(
     };
     tokio::pin!(shutdown);
     let mut registered = false;
+    let mut remote_runtime = crate::remote::RemoteRuntime::new();
+    let mut toolkit = crate::remote::toolkit::AgentToolkit::new();
+    let settings = crate::config::load_settings_with_warnings().0;
 
     loop {
         tokio::select! {
@@ -388,6 +476,204 @@ async fn connect_and_run(
                         if let Err(e) = flush_outbox(&tx, outbox, &options.agent_id).await {
                             return ConnOutcome::Disconnected { registered, error: e };
                         }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteStart(start)) })) => {
+                        toolkit.stop_all();
+                        match remote_runtime.start(
+                            start.clone(),
+                            &options.agent_id,
+                            tx.clone(),
+                            options.demo_data,
+                            &settings,
+                        ) {
+                            Ok(()) => {
+                                println!(
+                                    "agent {} started remote desktop session {}",
+                                    options.agent_id, start.session_id
+                                );
+                                let _ = outbox.enqueue_audit(
+                                    "remote.start",
+                                    &format!(
+                                        "session_id={} fps={} input={}",
+                                        start.session_id, start.fps, start.input_enabled
+                                    ),
+                                    now_unix(),
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "agent {} rejected remote session {}: {e}",
+                                    options.agent_id, start.session_id
+                                );
+                                let _ = outbox.enqueue_audit(
+                                    "remote.denied",
+                                    &format!("session_id={} error={e}", start.session_id),
+                                    now_unix(),
+                                );
+                                let status = AgentHello {
+                                    payload: Some(AgentPayload::RemoteStatus(RemoteStatusUpdate {
+                                        session_id: start.session_id.clone(),
+                                        agent_id: options.agent_id.clone(),
+                                        success: false,
+                                        width: 0,
+                                        height: 0,
+                                        error: e,
+                                    })),
+                                };
+                                if tx.send(status).await.is_err() {
+                                    return ConnOutcome::Disconnected {
+                                        registered,
+                                        error: "发送远程桌面状态失败".into(),
+                                    };
+                                }
+                            }
+                        }
+                        if let Err(e) = flush_outbox(&tx, outbox, &options.agent_id).await {
+                            return ConnOutcome::Disconnected { registered, error: e };
+                        }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteStop(stop)) })) => {
+                        remote_runtime.stop(&stop.session_id);
+                        toolkit.stop_session(&stop.session_id);
+                        println!(
+                            "agent {} stopped remote desktop session {} reason={}",
+                            options.agent_id, stop.session_id, stop.reason
+                        );
+                        let _ = outbox.enqueue_audit(
+                            "remote.stop",
+                            &format!("session_id={} reason={}", stop.session_id, stop.reason),
+                            now_unix(),
+                        );
+                        if let Err(e) = flush_outbox(&tx, outbox, &options.agent_id).await {
+                            return ConnOutcome::Disconnected { registered, error: e };
+                        }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteInput(input)) })) => {
+                        remote_runtime.input(input);
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteFileList(req)) })) => {
+                        let active = crate::remote::toolkit::session_active(&remote_runtime, &req.session_id);
+                        let result = if active {
+                            crate::remote::toolkit::file_list(req.clone())
+                        } else {
+                            RemoteFileListResult {
+                                request_id: req.request_id.clone(),
+                                session_id: req.session_id.clone(),
+                                path: req.path.clone(),
+                                entries: Vec::new(),
+                                error: "远程会话未激活".to_string(),
+                            }
+                        };
+                        let hello = AgentHello {
+                            payload: Some(AgentPayload::RemoteFileListResult(result)),
+                        };
+                        if tx.send(hello).await.is_err() {
+                            return ConnOutcome::Disconnected { registered, error: "发送文件列表失败".into() };
+                        }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteFileDownload(req)) })) => {
+                        let active = crate::remote::toolkit::session_active(&remote_runtime, &req.session_id);
+                        let data = if active {
+                            crate::remote::toolkit::file_download(req.clone())
+                        } else {
+                            RemoteFileData {
+                                request_id: req.request_id.clone(),
+                                session_id: req.session_id.clone(),
+                                path: req.path.clone(),
+                                data: Vec::new(),
+                                size: 0,
+                                eof: false,
+                                error: "远程会话未激活".to_string(),
+                                offset: req.offset,
+                                next_offset: req.offset,
+                            }
+                        };
+                        let hello = AgentHello {
+                            payload: Some(AgentPayload::RemoteFileData(data)),
+                        };
+                        if tx.send(hello).await.is_err() {
+                            return ConnOutcome::Disconnected { registered, error: "发送文件下载数据失败".into() };
+                        }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteFileUpload(req)) })) => {
+                        let active = crate::remote::toolkit::session_active(&remote_runtime, &req.session_id);
+                        let ack = if active {
+                            crate::remote::toolkit::file_upload(req.clone())
+                        } else {
+                            RemoteFileUploadAck {
+                                request_id: req.request_id.clone(),
+                                session_id: req.session_id.clone(),
+                                path: req.path.clone(),
+                                success: false,
+                                bytes_written: 0,
+                                error: "远程会话未激活".to_string(),
+                                offset: req.offset,
+                                next_offset: req.offset,
+                                eof: false,
+                                total_size: 0,
+                            }
+                        };
+                        let hello = AgentHello {
+                            payload: Some(AgentPayload::RemoteFileUploadAck(ack)),
+                        };
+                        if tx.send(hello).await.is_err() {
+                            return ConnOutcome::Disconnected { registered, error: "发送文件上传确认失败".into() };
+                        }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteShellOpen(req)) })) => {
+                        let active = crate::remote::toolkit::session_active(&remote_runtime, &req.session_id);
+                        let opened = if active {
+                            toolkit.open_shell(&req, tx.clone())
+                        } else {
+                            RemoteShellOpened {
+                                request_id: req.request_id.clone(),
+                                session_id: req.session_id.clone(),
+                                success: false,
+                                cwd: String::new(),
+                                shell: String::new(),
+                                error: "远程会话未激活".to_string(),
+                            }
+                        };
+                        let hello = AgentHello {
+                            payload: Some(AgentPayload::RemoteShellOpened(opened)),
+                        };
+                        if tx.send(hello).await.is_err() {
+                            return ConnOutcome::Disconnected { registered, error: "发送终端打开结果失败".into() };
+                        }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteShellInput(req)) })) => {
+                        toolkit.shell_input(&req);
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteShellClose(req)) })) => {
+                        toolkit.close_shell(&req);
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteMediaStart(req)) })) => {
+                        let active = crate::remote::toolkit::session_active(&remote_runtime, &req.session_id);
+                        if active {
+                            toolkit.start_media(&req, tx.clone(), options.demo_data);
+                        } else {
+                            let kind = RemoteMediaKind::try_from(req.kind)
+                                .unwrap_or(RemoteMediaKind::Unspecified);
+                            let result = RemoteMediaResult {
+                                request_id: req.request_id.clone(),
+                                session_id: req.session_id.clone(),
+                                kind: kind as i32,
+                                success: false,
+                                width: 0,
+                                height: 0,
+                                mime: String::new(),
+                                error: "远程会话未激活".to_string(),
+                            };
+                            let hello = AgentHello {
+                                payload: Some(AgentPayload::RemoteMediaResult(result)),
+                            };
+                            if tx.send(hello).await.is_err() {
+                                return ConnOutcome::Disconnected { registered, error: "发送媒体启动结果失败".into() };
+                            }
+                        }
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteMediaStop(req)) })) => {
+                        toolkit.stop_media(&req);
                     }
                     Ok(Some(MasterHello { payload: None })) => {}
                     Ok(None) => {

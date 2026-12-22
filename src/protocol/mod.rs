@@ -6,6 +6,9 @@
 tonic::include_proto!("ransomguard.api");
 include!(concat!(env!("OUT_DIR"), "/ransomguard.api.serde.rs"));
 
+/// gRPC 单条消息上限：远程桌面 PNG 帧可能超过 tonic 默认 4 MiB
+pub const GRPC_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
 /// 规范化服务地址：允许只写 host:port
 pub fn ensure_http_url(addr: &str) -> String {
     let addr = addr.trim();

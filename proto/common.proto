@@ -22,11 +22,11 @@ package ransomguard.api;
 // 严重级别：与本地 `Severity` 一一对应，数值越大越严重，0 保留为未指定
 // [EN] Severity, aligned one-to-one with the local Severity type; higher is worse and 0 is reserved for unspecified
 enum Severity {
-  SEVERITY_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
-  SEVERITY_INFO = 1;         // 提示 | [EN] Informational
-  SEVERITY_MEDIUM = 2;       // 中危 | [EN] Medium
-  SEVERITY_HIGH = 3;         // 高危 | [EN] High
-  SEVERITY_CRITICAL = 4;     // 严重：触发全屏红色预警 | [EN] Critical, triggers the full-screen red alert
+  SEVERITY_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  SEVERITY_INFO = 1; // 提示 | [EN] Informational
+  SEVERITY_MEDIUM = 2; // 中危 | [EN] Medium
+  SEVERITY_HIGH = 3; // 高危 | [EN] High
+  SEVERITY_CRITICAL = 4; // 严重：触发全屏红色预警 | [EN] Critical, triggers the full-screen red alert
 }
 
 // ---- Agent 状态 | AgentStatus ----
@@ -34,9 +34,9 @@ enum Severity {
 // Agent 在线状态：由 Master 按最近心跳时间计算
 // [EN] Agent presence, derived by the Master from the latest heartbeat
 enum AgentStatus {
-  AGENT_STATUS_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
-  AGENT_STATUS_ONLINE = 1;       // 在线 | [EN] Online
-  AGENT_STATUS_OFFLINE = 2;      // 离线 | [EN] Offline
+  AGENT_STATUS_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  AGENT_STATUS_ONLINE = 1; // 在线 | [EN] Online
+  AGENT_STATUS_OFFLINE = 2; // 离线 | [EN] Offline
 }
 
 // ---- 告警状态 | AlertStatus ----
@@ -44,8 +44,8 @@ enum AgentStatus {
 // 告警处理状态
 // [EN] Alert handling status
 enum AlertStatus {
-  ALERT_STATUS_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
-  ALERT_STATUS_OPEN = 1;         // 待处理 | [EN] Open
+  ALERT_STATUS_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  ALERT_STATUS_OPEN = 1; // 待处理 | [EN] Open
   ALERT_STATUS_ACKNOWLEDGED = 2; // 已确认 | [EN] Acknowledged
 }
 
@@ -54,14 +54,48 @@ enum AlertStatus {
 // Control 事件流推送的增量事件类型，决定 ControlEvent 里哪个字段有效
 // [EN] Kind of incremental event pushed over the Control stream; selects which field of ControlEvent is set
 enum EventKind {
-  EVENT_KIND_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
-  EVENT_KIND_AGENT = 1;        // Agent 上下线或摘要变更，读 agent | [EN] Agent presence or summary change, read agent
-  EVENT_KIND_ALERT = 2;        // 新告警或告警状态变更，读 alert | [EN] New or updated alert, read alert
-  EVENT_KIND_POLICY = 3;       // 策略发布或回滚，读 policy | [EN] Policy published or rolled back, read policy
-  EVENT_KIND_OVERVIEW = 4;     // 集群总览刷新，读 overview | [EN] Overview refreshed, read overview
-  EVENT_KIND_HUNT = 5;         // Hunt 创建、进度或结果更新，读 hunt / hunt_result | [EN] Hunt created, progress or results changed, read hunt / hunt_result
-  EVENT_KIND_COMMAND = 6;      // 处置命令创建、审批、下发或结果更新，读 command | [EN] Command created, approved, dispatched or completed, read command
-  EVENT_KIND_AUDIT = 7;        // 新增审计记录，读 audit | [EN] New audit record, read audit
+  EVENT_KIND_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  EVENT_KIND_AGENT = 1; // Agent 上下线或摘要变更，读 agent | [EN] Agent presence or summary change, read agent
+  EVENT_KIND_ALERT = 2; // 新告警或告警状态变更，读 alert | [EN] New or updated alert, read alert
+  EVENT_KIND_POLICY = 3; // 策略发布或回滚，读 policy | [EN] Policy published or rolled back, read policy
+  EVENT_KIND_OVERVIEW = 4; // 集群总览刷新，读 overview | [EN] Overview refreshed, read overview
+  EVENT_KIND_HUNT = 5; // Hunt 创建、进度或结果更新，读 hunt / hunt_result | [EN] Hunt created, progress or results changed, read hunt / hunt_result
+  EVENT_KIND_COMMAND = 6; // 处置命令创建、审批、下发或结果更新，读 command | [EN] Command created, approved, dispatched or completed, read command
+  EVENT_KIND_AUDIT = 7; // 新增审计记录，读 audit | [EN] New audit record, read audit
+  EVENT_KIND_REMOTE = 8; // 远程桌面会话创建、审批、启动、结束或失败，读 remote_session | [EN] Remote desktop session created, approved, started, ended or failed, read remote_session
+  EVENT_KIND_REMOTE_INPUT = 9; // 远程桌面键鼠输入转发，读 remote_input | [EN] Remote desktop input forwarding, read remote_input
+  EVENT_KIND_REMOTE_SHELL = 10; // 远程终端指令下发，读 remote_shell_dispatch | [EN] Remote shell dispatch, read remote_shell_dispatch
+  EVENT_KIND_REMOTE_MEDIA = 11; // 摄像头与麦克风指令下发，读 remote_media_dispatch | [EN] Camera and microphone dispatch, read remote_media_dispatch
+  EVENT_KIND_REMOTE_FILE = 12; // 远程文件指令下发，读 remote_file_dispatch | [EN] Remote file dispatch, read remote_file_dispatch
+}
+
+// ---- 远程桌面会话状态 | RemoteSessionStatus ----
+
+// 远程桌面会话状态机：审批、活跃、终态
+// [EN] Remote desktop session state machine covering approval, active and terminal states
+enum RemoteSessionStatus {
+  REMOTE_SESSION_STATUS_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  REMOTE_SESSION_STATUS_PENDING_APPROVAL = 1; // 等待另一操作员审批 | [EN] Waiting for a second operator to approve
+  REMOTE_SESSION_STATUS_ACTIVE = 2; // 已批准并允许采集与输入 | [EN] Approved for capture and input
+  REMOTE_SESSION_STATUS_REJECTED = 3; // 审批被拒绝 | [EN] Rejected during approval
+  REMOTE_SESSION_STATUS_ENDED = 4; // 操作员主动结束 | [EN] Ended by an operator
+  REMOTE_SESSION_STATUS_EXPIRED = 5; // 超过 TTL 自动结束 | [EN] Expired by TTL
+  REMOTE_SESSION_STATUS_FAILED = 6; // Agent 启动或采集失败 | [EN] Failed to start or capture on the agent
+}
+
+// ---- 远程桌面输入类型 | RemoteInputKind ----
+
+// 远程桌面输入事件类型
+// [EN] Remote desktop input event kind
+enum RemoteInputKind {
+  REMOTE_INPUT_KIND_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  REMOTE_INPUT_KIND_MOUSE_MOVE = 1; // 鼠标移动到绝对坐标 x/y | [EN] Mouse move to absolute x/y
+  REMOTE_INPUT_KIND_MOUSE_DOWN = 2; // 鼠标按键按下，button 区分左右中 | [EN] Mouse button down, button selects left/middle/right
+  REMOTE_INPUT_KIND_MOUSE_UP = 3; // 鼠标按键抬起 | [EN] Mouse button up
+  REMOTE_INPUT_KIND_MOUSE_WHEEL = 4; // 滚轮，delta_x/delta_y 为滚动行数 | [EN] Wheel scroll with delta_x/delta_y in lines
+  REMOTE_INPUT_KIND_KEY_DOWN = 5; // 特殊键按下，key 为键名，modifiers 为修饰键位图 | [EN] Special key down, key is the key name and modifiers is a bitmask
+  REMOTE_INPUT_KIND_KEY_UP = 6; // 特殊键抬起 | [EN] Special key up
+  REMOTE_INPUT_KIND_TEXT = 7; // 文本输入，text 为 Unicode 文本 | [EN] Text input, text carries Unicode content
 }
 
 // ---- 策略同步状态 | PolicySyncState ----
@@ -69,10 +103,10 @@ enum EventKind {
 // 单个 Agent 相对当前生效策略的同步状态，用于漂移汇总
 // [EN] Per-agent synchronisation state against the active policy, used for drift reporting
 enum PolicySyncState {
-  POLICY_SYNC_STATE_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
-  POLICY_SYNC_STATE_IN_SYNC = 1;      // 已应用当前生效版本 | [EN] Active version applied
-  POLICY_SYNC_STATE_PENDING = 2;      // 尚未回报或仍在等待应用 | [EN] Not reported yet or still applying
-  POLICY_SYNC_STATE_FAILED = 3;       // 应用当前生效版本失败，带原因 | [EN] Failed to apply the active version, with reason
+  POLICY_SYNC_STATE_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  POLICY_SYNC_STATE_IN_SYNC = 1; // 已应用当前生效版本 | [EN] Active version applied
+  POLICY_SYNC_STATE_PENDING = 2; // 尚未回报或仍在等待应用 | [EN] Not reported yet or still applying
+  POLICY_SYNC_STATE_FAILED = 3; // 应用当前生效版本失败，带原因 | [EN] Failed to apply the active version, with reason
 }
 
 // ---- Hunt 状态 | HuntStatus ----
@@ -80,13 +114,13 @@ enum PolicySyncState {
 // Hunt 任务生命周期状态
 // [EN] Hunt task lifecycle status
 enum HuntStatus {
-  HUNT_STATUS_UNSPECIFIED = 0;  // 未指定 | [EN] Unspecified
-  HUNT_STATUS_PENDING = 1;      // 已创建，等待目标 Agent 执行 | [EN] Created, waiting for target agents
-  HUNT_STATUS_RUNNING = 2;      // 已有 Agent 回传结果，尚未全部完成 | [EN] Some agents reported, others still running
-  HUNT_STATUS_COMPLETED = 3;    // 全部目标 Agent 已完成 | [EN] All target agents completed
-  HUNT_STATUS_PARTIAL = 4;      // 到期时仅部分目标完成 | [EN] Only part of the targets completed before expiry
-  HUNT_STATUS_FAILED = 5;       // 全部目标执行失败 | [EN] Every target failed
-  HUNT_STATUS_EXPIRED = 6;      // 已过期，未完成的目标不再接收结果 | [EN] Expired; pending targets no longer accepted
+  HUNT_STATUS_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  HUNT_STATUS_PENDING = 1; // 已创建，等待目标 Agent 执行 | [EN] Created, waiting for target agents
+  HUNT_STATUS_RUNNING = 2; // 已有 Agent 回传结果，尚未全部完成 | [EN] Some agents reported, others still running
+  HUNT_STATUS_COMPLETED = 3; // 全部目标 Agent 已完成 | [EN] All target agents completed
+  HUNT_STATUS_PARTIAL = 4; // 到期时仅部分目标完成 | [EN] Only part of the targets completed before expiry
+  HUNT_STATUS_FAILED = 5; // 全部目标执行失败 | [EN] Every target failed
+  HUNT_STATUS_EXPIRED = 6; // 已过期，未完成的目标不再接收结果 | [EN] Expired; pending targets no longer accepted
 }
 
 // ---- 处置命令类型 | CommandKind ----
@@ -94,10 +128,10 @@ enum HuntStatus {
 // 远程处置命令类型：Agent 执行前必须经过本地护栏
 // [EN] Remote response command kind; the agent enforces local guardrails before execution
 enum CommandKind {
-  COMMAND_KIND_UNSPECIFIED = 0;        // 未指定 | [EN] Unspecified
-  COMMAND_KIND_KILL_PROCESS = 1;       // 结束进程，params 需 pid 与可选 expected_exe | [EN] Kill a process; params need pid and optional expected_exe
-  COMMAND_KIND_BLOCK_IP = 2;           // 封禁出站 IP，params 需 ip | [EN] Block an outbound IP; params need ip
-  COMMAND_KIND_COLLECT_FORENSICS = 3;  // 采集本地取证包，params 可选 label | [EN] Collect a local forensics bundle; params may carry label
+  COMMAND_KIND_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  COMMAND_KIND_KILL_PROCESS = 1; // 结束进程，params 需 pid 与可选 expected_exe | [EN] Kill a process; params need pid and optional expected_exe
+  COMMAND_KIND_BLOCK_IP = 2; // 封禁出站 IP，params 需 ip | [EN] Block an outbound IP; params need ip
+  COMMAND_KIND_COLLECT_FORENSICS = 3; // 采集本地取证包，params 可选 label | [EN] Collect a local forensics bundle; params may carry label
 }
 
 // ---- 处置命令状态 | CommandStatus ----
@@ -105,14 +139,14 @@ enum CommandKind {
 // 处置命令状态机：审批、下发、执行与终态
 // [EN] Command state machine covering approval, dispatch, execution and terminal states
 enum CommandStatus {
-  COMMAND_STATUS_UNSPECIFIED = 0;        // 未指定 | [EN] Unspecified
-  COMMAND_STATUS_PENDING_APPROVAL = 1;   // 等待另一操作员审批 | [EN] Waiting for a second operator to approve
-  COMMAND_STATUS_APPROVED = 2;           // 已批准，等待下发 | [EN] Approved, waiting for dispatch
-  COMMAND_STATUS_SENT = 3;               // 已通过 Agent 长连接下发 | [EN] Dispatched over the agent stream
-  COMMAND_STATUS_SUCCEEDED = 4;          // Agent 执行成功 | [EN] Executed successfully on the agent
-  COMMAND_STATUS_FAILED = 5;             // Agent 执行失败或被本地护栏拒绝 | [EN] Failed or rejected by agent guardrails
-  COMMAND_STATUS_REJECTED = 6;           // 审批被拒绝 | [EN] Rejected during approval
-  COMMAND_STATUS_EXPIRED = 7;            // 超过 TTL 自动失效，不补发 | [EN] Expired by TTL and never redelivered
+  COMMAND_STATUS_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  COMMAND_STATUS_PENDING_APPROVAL = 1; // 等待另一操作员审批 | [EN] Waiting for a second operator to approve
+  COMMAND_STATUS_APPROVED = 2; // 已批准，等待下发 | [EN] Approved, waiting for dispatch
+  COMMAND_STATUS_SENT = 3; // 已通过 Agent 长连接下发 | [EN] Dispatched over the agent stream
+  COMMAND_STATUS_SUCCEEDED = 4; // Agent 执行成功 | [EN] Executed successfully on the agent
+  COMMAND_STATUS_FAILED = 5; // Agent 执行失败或被本地护栏拒绝 | [EN] Failed or rejected by agent guardrails
+  COMMAND_STATUS_REJECTED = 6; // 审批被拒绝 | [EN] Rejected during approval
+  COMMAND_STATUS_EXPIRED = 7; // 超过 TTL 自动失效，不补发 | [EN] Expired by TTL and never redelivered
 }
 
 // ##############################################################################################################
@@ -128,23 +162,23 @@ enum CommandStatus {
 // [EN] Agent summary: registration profile, presence, latest heartbeat and policy version; lists and streams
 // carry only this shape
 message AgentSummary {
-  string agent_id = 1;                    // Agent 唯一标识，注册后不变 | [EN] Stable agent identifier assigned at registration
-  string hostname = 2;                    // 主机名 | [EN] Hostname
-  string os = 3;                          // 操作系统（macos / windows / linux）| [EN] Operating system
-  string arch = 4;                        // CPU 架构（aarch64 / x86_64）| [EN] CPU architecture
-  string version = 5;                     // Agent 版本号 | [EN] Agent version
-  map<string, string> labels = 6;         // 自定义标签（环境、部门等）| [EN] Custom labels such as environment or team
-  AgentStatus status = 7;                 // 在线状态 | [EN] Presence status
-  int64 last_seen_unix = 8;               // 最近心跳 Unix 秒 | [EN] Latest heartbeat in Unix seconds
-  uint64 policy_version = 9;              // Agent 回报已应用的策略版本 | [EN] Policy version the agent reports as applied
-  uint32 alert_count = 10;                // 累计上报告警数 | [EN] Total alerts reported
-  int64 registered_at_unix = 11;          // 首次注册 Unix 秒 | [EN] First registration in Unix seconds
+  string agent_id = 1; // Agent 唯一标识，注册后不变 | [EN] Stable agent identifier assigned at registration
+  string hostname = 2; // 主机名 | [EN] Hostname
+  string os = 3; // 操作系统（macos / windows / linux）| [EN] Operating system
+  string arch = 4; // CPU 架构（aarch64 / x86_64）| [EN] CPU architecture
+  string version = 5; // Agent 版本号 | [EN] Agent version
+  map<string, string> labels = 6; // 自定义标签（环境、部门等）| [EN] Custom labels such as environment or team
+  AgentStatus status = 7; // 在线状态 | [EN] Presence status
+  int64 last_seen_unix = 8; // 最近心跳 Unix 秒 | [EN] Latest heartbeat in Unix seconds
+  uint64 policy_version = 9; // Agent 回报已应用的策略版本 | [EN] Policy version the agent reports as applied
+  uint32 alert_count = 10; // 累计上报告警数 | [EN] Total alerts reported
+  int64 registered_at_unix = 11; // 首次注册 Unix 秒 | [EN] First registration in Unix seconds
 }
 
 // Agent 详情：摘要加上最近告警，供单机下钻
 // [EN] Agent detail: the summary plus recent alerts for drilling into one host
 message AgentDetail {
-  AgentSummary summary = 1;               // Agent 摘要 | [EN] Agent summary
+  AgentSummary summary = 1; // Agent 摘要 | [EN] Agent summary
   repeated AlertSummary recent_alerts = 2; // 最近告警，按时间倒序 | [EN] Recent alerts, newest first
 }
 
@@ -153,18 +187,18 @@ message AgentDetail {
 // 告警摘要：Master 入库时由 AlertItem 补齐编号、接收时间与状态
 // [EN] Alert summary: the Master fills in the id, receive time and status when ingesting an AlertItem
 message AlertSummary {
-  string alert_uuid = 1;                  // 告警唯一标识，由 Agent 生成 | [EN] Alert identifier generated by the agent
-  string agent_id = 2;                    // 上报的 Agent | [EN] Reporting agent
-  Severity severity = 3;                  // 严重级别 | [EN] Severity
-  string category = 4;                    // 告警分类（文件 / 进程 / 网络等）| [EN] Category such as file, process or network
-  string title = 5;                       // 告警标题 | [EN] Alert title
-  string detail = 6;                      // 告警详情，含进程与操作线索 | [EN] Details including process and action clues
-  int64 occurred_at_unix = 7;             // Agent 侧发生时间 Unix 秒 | [EN] When it happened on the agent, Unix seconds
-  int64 received_at_unix = 8;             // Master 接收时间 Unix 秒 | [EN] When the Master received it, Unix seconds
-  AlertStatus status = 9;                 // 处理状态 | [EN] Handling status
-  string dedup_key = 10;                  // 去重键，同一事件的重复上报据此合并 | [EN] Dedup key used to merge repeated reports
-  string auto_action = 11;                // Agent 自动处置结果摘要 | [EN] Summary of automatic response actions
-  repeated string attack = 12;            // MITRE ATT&CK 技术编号（如 T1490 / T1486）| [EN] MITRE ATT&CK technique IDs
+  string alert_uuid = 1; // 告警唯一标识，由 Agent 生成 | [EN] Alert identifier generated by the agent
+  string agent_id = 2; // 上报的 Agent | [EN] Reporting agent
+  Severity severity = 3; // 严重级别 | [EN] Severity
+  string category = 4; // 告警分类（文件 / 进程 / 网络等）| [EN] Category such as file, process or network
+  string title = 5; // 告警标题 | [EN] Alert title
+  string detail = 6; // 告警详情，含进程与操作线索 | [EN] Details including process and action clues
+  int64 occurred_at_unix = 7; // Agent 侧发生时间 Unix 秒 | [EN] When it happened on the agent, Unix seconds
+  int64 received_at_unix = 8; // Master 接收时间 Unix 秒 | [EN] When the Master received it, Unix seconds
+  AlertStatus status = 9; // 处理状态 | [EN] Handling status
+  string dedup_key = 10; // 去重键，同一事件的重复上报据此合并 | [EN] Dedup key used to merge repeated reports
+  string auto_action = 11; // Agent 自动处置结果摘要 | [EN] Summary of automatic response actions
+  repeated string attack = 12; // MITRE ATT&CK 技术编号（如 T1490 / T1486）| [EN] MITRE ATT&CK technique IDs
 }
 
 // ---- 策略 | Policy ----
@@ -173,12 +207,12 @@ message AlertSummary {
 // [EN] Policy version: each publish creates a new version, active marks the effective one; a rollback reactivates
 // an older version
 message PolicyVersion {
-  uint64 version = 1;                     // 从 1 递增的版本号 | [EN] Version number starting at 1
-  string content_hash = 2;                // 策略内容 SHA-256 摘要，Agent 据此判断是否需要重载 | [EN] SHA-256 of content so agents know whether to reload
-  string content = 3;                     // 策略原文（YAML）| [EN] Raw policy content, YAML
-  bool active = 4;                        // 是否为当前生效版本 | [EN] Whether this version is currently active
-  int64 created_at_unix = 5;              // 发布时间 Unix 秒 | [EN] Publish time in Unix seconds
-  string created_by = 6;                  // 发布人（操作审计用）| [EN] Publisher, for audit
+  uint64 version = 1; // 从 1 递增的版本号 | [EN] Version number starting at 1
+  string content_hash = 2; // 策略内容 SHA-256 摘要，Agent 据此判断是否需要重载 | [EN] SHA-256 of content so agents know whether to reload
+  string content = 3; // 策略原文（YAML）| [EN] Raw policy content, YAML
+  bool active = 4; // 是否为当前生效版本 | [EN] Whether this version is currently active
+  int64 created_at_unix = 5; // 发布时间 Unix 秒 | [EN] Publish time in Unix seconds
+  string created_by = 6; // 发布人（操作审计用）| [EN] Publisher, for audit
 }
 
 // ---- 总览 | Overview ----
@@ -186,13 +220,13 @@ message PolicyVersion {
 // 集群总览：Control 首屏与 SSE overview 事件共用
 // [EN] Cluster overview shared by the Control landing page and SSE overview events
 message Overview {
-  uint32 total_agents = 1;                        // 已注册 Agent 总数 | [EN] Total registered agents
-  uint32 online_agents = 2;                       // 在线 Agent 数 | [EN] Online agents
-  uint32 total_alerts = 3;                        // 累计告警数 | [EN] Total alerts
-  uint32 open_alerts = 4;                         // 待处理告警数 | [EN] Open alerts
-  map<string, uint32> alerts_by_severity = 5;     // 严重级别名 → 告警数 | [EN] Severity name to alert count
-  uint64 active_policy_version = 6;               // 当前生效策略版本，无策略为 0 | [EN] Effective policy version, 0 when none
-  int64 updated_at_unix = 7;                      // 总览计算时间 Unix 秒 | [EN] When the overview was computed, Unix seconds
+  uint32 total_agents = 1; // 已注册 Agent 总数 | [EN] Total registered agents
+  uint32 online_agents = 2; // 在线 Agent 数 | [EN] Online agents
+  uint32 total_alerts = 3; // 累计告警数 | [EN] Total alerts
+  uint32 open_alerts = 4; // 待处理告警数 | [EN] Open alerts
+  map<string, uint32> alerts_by_severity = 5; // 严重级别名 → 告警数 | [EN] Severity name to alert count
+  uint64 active_policy_version = 6; // 当前生效策略版本，无策略为 0 | [EN] Effective policy version, 0 when none
+  int64 updated_at_unix = 7; // 总览计算时间 Unix 秒 | [EN] When the overview was computed, Unix seconds
 }
 
 // ---- 策略漂移 | PolicyDrift ----
@@ -200,22 +234,22 @@ message Overview {
 // 单个 Agent 的策略同步状态：已应用版本、当前生效版本与最近失败原因
 // [EN] One agent's policy synchronisation state: applied version, active version and latest failure
 message PolicySyncStatus {
-  string agent_id = 1;                // Agent 唯一标识 | [EN] Agent identifier
-  uint64 applied_version = 2;         // Agent 回报已应用的版本，0 表示未应用 | [EN] Version the agent reports as applied, 0 when none
-  uint64 active_version = 3;          // Master 当前生效版本 | [EN] Currently active version on the Master
-  PolicySyncState state = 4;          // 同步状态 | [EN] Synchronisation state
-  string last_error = 5;              // 应用当前生效版本失败时的原因 | [EN] Failure reason when applying the active version failed
-  int64 reported_at_unix = 6;         // 最近一次策略回执时间 Unix 秒 | [EN] Last policy acknowledgement in Unix seconds
+  string agent_id = 1; // Agent 唯一标识 | [EN] Agent identifier
+  uint64 applied_version = 2; // Agent 回报已应用的版本，0 表示未应用 | [EN] Version the agent reports as applied, 0 when none
+  uint64 active_version = 3; // Master 当前生效版本 | [EN] Currently active version on the Master
+  PolicySyncState state = 4; // 同步状态 | [EN] Synchronisation state
+  string last_error = 5; // 应用当前生效版本失败时的原因 | [EN] Failure reason when applying the active version failed
+  int64 reported_at_unix = 6; // 最近一次策略回执时间 Unix 秒 | [EN] Last policy acknowledgement in Unix seconds
 }
 
 // 策略漂移汇总：当前生效版本、各状态 Agent 计数与明细
 // [EN] Policy drift summary: active version, per-state counts and per-agent details
 message PolicyDrift {
-  uint64 active_version = 1;                    // 当前生效策略版本，无策略为 0 | [EN] Active policy version, 0 when none
-  uint32 in_sync = 2;                           // 已同步 Agent 数 | [EN] Agents in sync
-  uint32 pending = 3;                           // 等待应用 Agent 数 | [EN] Agents pending
-  uint32 failed = 4;                            // 应用失败 Agent 数 | [EN] Agents failed
-  repeated PolicySyncStatus agents = 5;         // 每个 Agent 的同步明细 | [EN] Per-agent synchronisation details
+  uint64 active_version = 1; // 当前生效策略版本，无策略为 0 | [EN] Active policy version, 0 when none
+  uint32 in_sync = 2; // 已同步 Agent 数 | [EN] Agents in sync
+  uint32 pending = 3; // 等待应用 Agent 数 | [EN] Agents pending
+  uint32 failed = 4; // 应用失败 Agent 数 | [EN] Agents failed
+  repeated PolicySyncStatus agents = 5; // 每个 Agent 的同步明细 | [EN] Per-agent synchronisation details
 }
 
 // ---- Hunt | Hunt ----
@@ -223,54 +257,54 @@ message PolicyDrift {
 // Hunt 目标选择器：全部、按标签或指定 Agent；未指定任何条件时视为全部
 // [EN] Hunt target selector: all agents, by labels or explicit ids; an empty selector means all agents
 message HuntSelector {
-  bool target_all = 1;                    // 选择全部 Agent | [EN] Select every agent
-  map<string, string> labels = 2;         // 标签全部匹配才命中 | [EN] Every label must match
-  repeated string agent_ids = 3;          // 指定 Agent 标识列表 | [EN] Explicit agent identifiers
+  bool target_all = 1; // 选择全部 Agent | [EN] Select every agent
+  map<string, string> labels = 2; // 标签全部匹配才命中 | [EN] Every label must match
+  repeated string agent_ids = 3; // 指定 Agent 标识列表 | [EN] Explicit agent identifiers
 }
 
 // Hunt 任务：查询关键字、选择器、进度与结果统计
 // [EN] Hunt task: query keyword, selector, progress and result counters
 message HuntTask {
-  string hunt_id = 1;                     // Hunt 唯一标识 | [EN] Hunt identifier
-  string query = 2;                       // 本地检索关键字 | [EN] Keyword searched locally
-  HuntSelector selector = 3;              // 目标选择器 | [EN] Target selector
-  HuntStatus status = 4;                  // 任务状态 | [EN] Task status
-  string created_by = 5;                  // 创建人 | [EN] Creator
-  int64 created_at_unix = 6;              // 创建时间 Unix 秒 | [EN] Creation time in Unix seconds
-  int64 expires_at_unix = 7;              // 过期时间 Unix 秒，0 表示使用默认 TTL | [EN] Expiry in Unix seconds, 0 uses default TTL
-  uint32 total_targets = 8;               // 目标 Agent 总数 | [EN] Total target agents
-  uint32 completed_targets = 9;           // 已完成 Agent 数 | [EN] Completed target agents
-  uint32 result_count = 10;               // 已回传命中条数 | [EN] Total result items received
+  string hunt_id = 1; // Hunt 唯一标识 | [EN] Hunt identifier
+  string query = 2; // 本地检索关键字 | [EN] Keyword searched locally
+  HuntSelector selector = 3; // 目标选择器 | [EN] Target selector
+  HuntStatus status = 4; // 任务状态 | [EN] Task status
+  string created_by = 5; // 创建人 | [EN] Creator
+  int64 created_at_unix = 6; // 创建时间 Unix 秒 | [EN] Creation time in Unix seconds
+  int64 expires_at_unix = 7; // 过期时间 Unix 秒，0 表示使用默认 TTL | [EN] Expiry in Unix seconds, 0 uses default TTL
+  uint32 total_targets = 8; // 目标 Agent 总数 | [EN] Total target agents
+  uint32 completed_targets = 9; // 已完成 Agent 数 | [EN] Completed target agents
+  uint32 result_count = 10; // 已回传命中条数 | [EN] Total result items received
 }
 
 // Hunt 单条命中：类型、标题、详情与可扩展字段
 // [EN] One hunt hit: kind, title, detail and extensible fields
 message HuntResultItem {
-  string kind = 1;                        // 命中类型（process / connection / service / event / alert / ioc）| [EN] Hit kind
-  string title = 2;                       // 展示标题 | [EN] Display title
-  string detail = 3;                      // 命中详情 | [EN] Hit details
-  map<string, string> fields = 4;         // 结构化字段，便于导出 | [EN] Structured fields for export
+  string kind = 1; // 命中类型（process / connection / service / event / alert / ioc）| [EN] Hit kind
+  string title = 2; // 展示标题 | [EN] Display title
+  string detail = 3; // 命中详情 | [EN] Hit details
+  map<string, string> fields = 4; // 结构化字段，便于导出 | [EN] Structured fields for export
 }
 
 // Hunt 结果分块：Agent 按 seq 分块回传，done 标记最后一块
 // [EN] Hunt result chunk: the agent streams chunks ordered by seq; done marks the last chunk
 message HuntResultChunk {
-  string hunt_id = 1;                     // 所属 Hunt | [EN] Owning hunt
-  string agent_id = 2;                    // 回传的 Agent | [EN] Reporting agent
-  uint64 seq = 3;                         // 分块序号，从 0 开始 | [EN] Chunk sequence starting at 0
-  bool done = 4;                          // 是否为最后一块 | [EN] Whether this is the final chunk
-  uint32 total = 5;                       // 本 Agent 命中总数 | [EN] Total hits on this agent
-  bool truncated = 6;                     // 是否因上限被截断 | [EN] Whether hits were truncated by the cap
-  repeated HuntResultItem items = 7;      // 本块命中项 | [EN] Items in this chunk
-  string error = 8;                       // 执行失败原因，成功时为空 | [EN] Execution error, empty on success
-  int64 reported_at_unix = 9;             // 回传时间 Unix 秒 | [EN] Report time in Unix seconds
+  string hunt_id = 1; // 所属 Hunt | [EN] Owning hunt
+  string agent_id = 2; // 回传的 Agent | [EN] Reporting agent
+  uint64 seq = 3; // 分块序号，从 0 开始 | [EN] Chunk sequence starting at 0
+  bool done = 4; // 是否为最后一块 | [EN] Whether this is the final chunk
+  uint32 total = 5; // 本 Agent 命中总数 | [EN] Total hits on this agent
+  bool truncated = 6; // 是否因上限被截断 | [EN] Whether hits were truncated by the cap
+  repeated HuntResultItem items = 7; // 本块命中项 | [EN] Items in this chunk
+  string error = 8; // 执行失败原因，成功时为空 | [EN] Execution error, empty on success
+  int64 reported_at_unix = 9; // 回传时间 Unix 秒 | [EN] Report time in Unix seconds
 }
 
 // Hunt 详情：任务进度与全部分块结果
 // [EN] Hunt detail: task progress plus every result chunk
 message HuntDetail {
-  HuntTask hunt = 1;                      // Hunt 任务 | [EN] Hunt task
-  repeated HuntResultChunk results = 2;   // 结果分块，按 Agent 与 seq 排序 | [EN] Result chunks ordered by agent and seq
+  HuntTask hunt = 1; // Hunt 任务 | [EN] Hunt task
+  repeated HuntResultChunk results = 2; // 结果分块，按 Agent 与 seq 排序 | [EN] Result chunks ordered by agent and seq
 }
 
 // ---- 处置命令 | Command ----
@@ -278,22 +312,22 @@ message HuntDetail {
 // 处置命令：目标 Agent、类型、参数、审批信息、TTL、一次性 nonce 与执行结果
 // [EN] Response command: target agent, kind, params, approval metadata, TTL, one-time nonce and result
 message CommandTask {
-  string command_id = 1;                  // 命令唯一标识 | [EN] Command identifier
-  string agent_id = 2;                    // 目标 Agent | [EN] Target agent
-  CommandKind kind = 3;                   // 命令类型 | [EN] Command kind
-  map<string, string> params = 4;         // 命令参数（pid / expected_exe / ip / label）| [EN] Command parameters
-  CommandStatus status = 5;               // 命令状态 | [EN] Command status
-  string requested_by = 6;                // 申请人 | [EN] Requester
-  string approved_by = 7;                 // 审批人或 auto | [EN] Approver or auto
-  string reason = 8;                      // 申请或审批理由 | [EN] Request or approval reason
-  string nonce = 9;                       // 一次性 nonce，Agent 去重与防重放 | [EN] One-time nonce for dedup and replay protection
-  int64 created_at_unix = 10;             // 创建时间 Unix 秒 | [EN] Creation time in Unix seconds
-  int64 approved_at_unix = 11;            // 审批时间 Unix 秒 | [EN] Approval time in Unix seconds
-  int64 expires_at_unix = 12;             // 过期时间 Unix 秒，到期不补发 | [EN] Expiry in Unix seconds; expired commands are never redelivered
-  int64 sent_at_unix = 13;                // 下发给 Agent 的时间 Unix 秒 | [EN] Dispatch time in Unix seconds
-  int64 completed_at_unix = 14;           // 执行完成时间 Unix 秒 | [EN] Completion time in Unix seconds
-  string result = 15;                     // 执行成功摘要 | [EN] Success summary
-  string error = 16;                      // 失败或被拒绝原因 | [EN] Failure or rejection reason
+  string command_id = 1; // 命令唯一标识 | [EN] Command identifier
+  string agent_id = 2; // 目标 Agent | [EN] Target agent
+  CommandKind kind = 3; // 命令类型 | [EN] Command kind
+  map<string, string> params = 4; // 命令参数（pid / expected_exe / ip / label）| [EN] Command parameters
+  CommandStatus status = 5; // 命令状态 | [EN] Command status
+  string requested_by = 6; // 申请人 | [EN] Requester
+  string approved_by = 7; // 审批人或 auto | [EN] Approver or auto
+  string reason = 8; // 申请或审批理由 | [EN] Request or approval reason
+  string nonce = 9; // 一次性 nonce，Agent 去重与防重放 | [EN] One-time nonce for dedup and replay protection
+  int64 created_at_unix = 10; // 创建时间 Unix 秒 | [EN] Creation time in Unix seconds
+  int64 approved_at_unix = 11; // 审批时间 Unix 秒 | [EN] Approval time in Unix seconds
+  int64 expires_at_unix = 12; // 过期时间 Unix 秒，到期不补发 | [EN] Expiry in Unix seconds; expired commands are never redelivered
+  int64 sent_at_unix = 13; // 下发给 Agent 的时间 Unix 秒 | [EN] Dispatch time in Unix seconds
+  int64 completed_at_unix = 14; // 执行完成时间 Unix 秒 | [EN] Completion time in Unix seconds
+  string result = 15; // 执行成功摘要 | [EN] Success summary
+  string error = 16; // 失败或被拒绝原因 | [EN] Failure or rejection reason
 }
 
 // ---- 审计 | Audit ----
@@ -301,23 +335,23 @@ message CommandTask {
 // 审计记录：Master 审计哈希链中的一条记录，hash 覆盖上一条 hash
 // [EN] Audit record in the Master hash chain; hash covers the previous record's hash
 message AuditRecord {
-  uint64 seq = 1;                         // 从 1 递增的序号 | [EN] Sequence starting at 1
-  string actor = 2;                       // 操作者或 agent:<id> | [EN] Actor or agent:<id>
-  string action = 3;                      // 动作标识（policy.publish / command.approve 等）| [EN] Action key
-  string target = 4;                      // 操作对象 | [EN] Target
-  string detail = 5;                      // 详情 | [EN] Details
-  int64 at_unix = 6;                      // 记录时间 Unix 秒 | [EN] Record time in Unix seconds
-  string prev_hash = 7;                   // 上一条记录哈希 | [EN] Previous record hash
-  string hash = 8;                        // 本条记录哈希 | [EN] This record's hash
+  uint64 seq = 1; // 从 1 递增的序号 | [EN] Sequence starting at 1
+  string actor = 2; // 操作者或 agent:<id> | [EN] Actor or agent:<id>
+  string action = 3; // 动作标识（policy.publish / command.approve 等）| [EN] Action key
+  string target = 4; // 操作对象 | [EN] Target
+  string detail = 5; // 详情 | [EN] Details
+  int64 at_unix = 6; // 记录时间 Unix 秒 | [EN] Record time in Unix seconds
+  string prev_hash = 7; // 上一条记录哈希 | [EN] Previous record hash
+  string hash = 8; // 本条记录哈希 | [EN] This record's hash
 }
 
 // Agent 本地审计项：离线缓存后补传，Master 按 audit_uuid 去重并归并进审计链
 // [EN] Agent-local audit item cached offline and uploaded later; the Master dedups by audit_uuid and merges it into the chain
 message AgentAuditItem {
-  string audit_uuid = 1;                  // Agent 生成的审计唯一标识 | [EN] Agent-generated audit identifier
-  string action = 2;                      // 动作标识 | [EN] Action key
-  string detail = 3;                      // 审计详情 | [EN] Audit details
-  int64 occurred_at_unix = 4;             // 端侧发生时间 Unix 秒 | [EN] Occurrence time in Unix seconds
+  string audit_uuid = 1; // Agent 生成的审计唯一标识 | [EN] Agent-generated audit identifier
+  string action = 2; // 动作标识 | [EN] Action key
+  string detail = 3; // 审计详情 | [EN] Audit details
+  int64 occurred_at_unix = 4; // 端侧发生时间 Unix 秒 | [EN] Occurrence time in Unix seconds
 }
 
 // ---- 保留策略 | Retention ----
@@ -325,35 +359,375 @@ message AgentAuditItem {
 // 保留策略配置：按天清理各类历史数据，0 表示永久保留；interval_secs 为后台清理周期
 // [EN] Retention policy: per-category age limits in days, 0 keeps forever; interval_secs is the background sweep period
 message RetentionPolicyConfig {
-  uint32 alerts_days = 1;                 // 告警保留天数，0 表示不清理 | [EN] Alert retention days, 0 disables cleanup
-  uint32 audit_days = 2;                  // 审计保留天数，0 表示不清理 | [EN] Audit retention days, 0 disables cleanup
-  uint32 commands_days = 3;               // 终态命令保留天数，0 表示不清理 | [EN] Terminal command retention days, 0 disables cleanup
-  uint32 hunts_days = 4;                  // 已结束 Hunt 与结果保留天数，0 表示不清理 | [EN] Finished hunt and result retention days, 0 disables cleanup
-  uint32 interval_secs = 5;               // 后台清理周期秒数，0 表示仅手动触发 | [EN] Background sweep interval in seconds, 0 means manual only
+  uint32 alerts_days = 1; // 告警保留天数，0 表示不清理 | [EN] Alert retention days, 0 disables cleanup
+  uint32 audit_days = 2; // 审计保留天数，0 表示不清理 | [EN] Audit retention days, 0 disables cleanup
+  uint32 commands_days = 3; // 终态命令保留天数，0 表示不清理 | [EN] Terminal command retention days, 0 disables cleanup
+  uint32 hunts_days = 4; // 已结束 Hunt 与结果保留天数，0 表示不清理 | [EN] Finished hunt and result retention days, 0 disables cleanup
+  uint32 interval_secs = 5; // 后台清理周期秒数，0 表示仅手动触发 | [EN] Background sweep interval in seconds, 0 means manual only
 }
 
 // 保留清理报告：本次清理删除计数、剩余计数与审计锚点
 // [EN] Retention sweep report: deleted and remaining counters plus the audit anchor
 message RetentionReport {
-  int64 ran_at_unix = 1;                  // 清理时间 Unix 秒 | [EN] Sweep time in Unix seconds
-  uint32 alerts_deleted = 2;              // 删除告警数 | [EN] Alerts deleted
-  uint32 commands_deleted = 3;            // 删除终态命令数 | [EN] Terminal commands deleted
-  uint32 hunts_deleted = 4;               // 删除 Hunt 数 | [EN] Hunts deleted
-  uint32 hunt_results_deleted = 5;        // 删除 Hunt 结果分块数 | [EN] Hunt result chunks deleted
-  uint32 audit_deleted = 6;               // 删除审计记录数 | [EN] Audit records deleted
-  uint64 audit_anchor_seq = 7;            // 已清理审计的最后序号 | [EN] Last sequence pruned from the audit chain
-  string audit_anchor_hash = 8;           // 已清理审计的最后哈希 | [EN] Last hash pruned from the audit chain
-  uint32 remaining_alerts = 9;            // 剩余告警数 | [EN] Remaining alerts
-  uint32 remaining_commands = 10;         // 剩余命令数 | [EN] Remaining commands
-  uint32 remaining_hunts = 11;            // 剩余 Hunt 数 | [EN] Remaining hunts
-  uint32 remaining_audits = 12;           // 剩余审计记录数 | [EN] Remaining audit records
+  int64 ran_at_unix = 1; // 清理时间 Unix 秒 | [EN] Sweep time in Unix seconds
+  uint32 alerts_deleted = 2; // 删除告警数 | [EN] Alerts deleted
+  uint32 commands_deleted = 3; // 删除终态命令数 | [EN] Terminal commands deleted
+  uint32 hunts_deleted = 4; // 删除 Hunt 数 | [EN] Hunts deleted
+  uint32 hunt_results_deleted = 5; // 删除 Hunt 结果分块数 | [EN] Hunt result chunks deleted
+  uint32 audit_deleted = 6; // 删除审计记录数 | [EN] Audit records deleted
+  uint64 audit_anchor_seq = 7; // 已清理审计的最后序号 | [EN] Last sequence pruned from the audit chain
+  string audit_anchor_hash = 8; // 已清理审计的最后哈希 | [EN] Last hash pruned from the audit chain
+  uint32 remaining_alerts = 9; // 剩余告警数 | [EN] Remaining alerts
+  uint32 remaining_commands = 10; // 剩余命令数 | [EN] Remaining commands
+  uint32 remaining_hunts = 11; // 剩余 Hunt 数 | [EN] Remaining hunts
+  uint32 remaining_audits = 12; // 剩余审计记录数 | [EN] Remaining audit records
 }
 
 // 保留策略状态：当前配置、最近一次清理报告与审计链锚点
 // [EN] Retention status: active policy, latest sweep report and the audit chain anchor
 message RetentionStatus {
-  RetentionPolicyConfig policy = 1;       // 当前保留策略 | [EN] Active retention policy
-  RetentionReport last_run = 2;           // 最近一次清理报告，未执行时为空 | [EN] Latest sweep report, absent before the first sweep
-  uint64 audit_anchor_seq = 3;            // 审计链锚点序号，0 表示尚未清理 | [EN] Audit anchor sequence, 0 when nothing pruned
-  string audit_anchor_hash = 4;           // 审计链锚点哈希 | [EN] Audit anchor hash
+  RetentionPolicyConfig policy = 1; // 当前保留策略 | [EN] Active retention policy
+  RetentionReport last_run = 2; // 最近一次清理报告，未执行时为空 | [EN] Latest sweep report, absent before the first sweep
+  uint64 audit_anchor_seq = 3; // 审计链锚点序号，0 表示尚未清理 | [EN] Audit anchor sequence, 0 when nothing pruned
+  string audit_anchor_hash = 4; // 审计链锚点哈希 | [EN] Audit anchor hash
+}
+
+// ---- 远程桌面 | Remote desktop ----
+
+// 远程桌面会话：审批信息、TTL、一次性 nonce、采集尺寸与帧序号
+// [EN] Remote desktop session: approval metadata, TTL, one-time nonce, capture dimensions and frame sequence
+message RemoteSession {
+  string session_id = 1; // 会话唯一标识 | [EN] Session identifier
+  string agent_id = 2; // 目标 Agent | [EN] Target agent
+  RemoteSessionStatus status = 3; // 会话状态 | [EN] Session status
+  string requested_by = 4; // 申请人 | [EN] Requester
+  string approved_by = 5; // 审批人或 auto | [EN] Approver or auto
+  string reason = 6; // 申请或审批理由 | [EN] Request or approval reason
+  string nonce = 7; // 一次性 nonce，防止旧会话重放 | [EN] One-time nonce preventing stale session replay
+  uint32 ttl_secs = 8; // 会话有效秒数 | [EN] Session lifetime in seconds
+  uint32 fps = 9; // 采集帧率上限 | [EN] Capture frame rate cap
+  bool input_enabled = 10; // 是否允许键鼠输入，false 为只看模式 | [EN] Whether input is allowed, false means view-only
+  int64 created_at_unix = 11; // 创建时间 Unix 秒 | [EN] Creation time in Unix seconds
+  int64 approved_at_unix = 12; // 审批时间 Unix 秒 | [EN] Approval time in Unix seconds
+  int64 started_at_unix = 13; // Agent 开始采集时间 Unix 秒 | [EN] Capture start time in Unix seconds
+  int64 ended_at_unix = 14; // 结束时间 Unix 秒 | [EN] End time in Unix seconds
+  int64 expires_at_unix = 15; // 过期时间 Unix 秒 | [EN] Expiry time in Unix seconds
+  uint32 width = 16; // 最近一帧宽度 | [EN] Latest frame width
+  uint32 height = 17; // 最近一帧高度 | [EN] Latest frame height
+  uint64 frame_seq = 18; // 最近一帧序号 | [EN] Latest frame sequence
+  int64 last_frame_at_unix = 19; // 最近一帧时间 Unix 秒 | [EN] Latest frame time in Unix seconds
+  string error = 20; // 失败或结束原因 | [EN] Failure or termination reason
+}
+
+// 远程桌面输入事件：鼠标坐标、按键、文本与修饰键位图（shift=1 ctrl=2 alt=4 meta=8）
+// [EN] Remote desktop input event: pointer coordinates, key, text and modifier bitmask (shift=1 ctrl=2 alt=4 meta=8)
+message RemoteInputEvent {
+  RemoteInputKind kind = 1; // 事件类型 | [EN] Event kind
+  int32 x = 2; // 鼠标绝对坐标 x | [EN] Absolute mouse x
+  int32 y = 3; // 鼠标绝对坐标 y | [EN] Absolute mouse y
+  int32 button = 4; // 鼠标按键 0 左 1 中 2 右 3 后退 4 前进 | [EN] Mouse button: 0 left, 1 middle, 2 right, 3 back, 4 forward
+  int32 delta_x = 5; // 横向滚动行数 | [EN] Horizontal scroll lines
+  int32 delta_y = 6; // 纵向滚动行数 | [EN] Vertical scroll lines
+  string key = 7; // 特殊键名（Escape / Return / A / F1 等）| [EN] Special key name
+  string text = 8; // 文本输入内容 | [EN] Text content
+  uint32 modifiers = 9; // 修饰键位图 | [EN] Modifier bitmask
+}
+
+// 远程桌面画面帧：PNG 编码后的屏幕画面与序号
+// [EN] Remote desktop frame: PNG-encoded screen image and sequence number
+message RemoteFrame {
+  string session_id = 1; // 所属会话 | [EN] Owning session
+  string agent_id = 2; // 采集的 Agent | [EN] Capturing agent
+  uint64 seq = 3; // 帧序号，单调递增 | [EN] Monotonic frame sequence
+  uint32 width = 4; // 图像宽度 | [EN] Image width
+  uint32 height = 5; // 图像高度 | [EN] Image height
+  bytes data = 6; // PNG 编码数据 | [EN] PNG-encoded data
+  int64 captured_at_unix = 7; // 采集时间 Unix 秒 | [EN] Capture time in Unix seconds
+}
+
+// 远程桌面状态回报：Agent 启动采集成功或失败
+// [EN] Remote desktop status report: agent capture start success or failure
+message RemoteStatusUpdate {
+  string session_id = 1; // 所属会话 | [EN] Owning session
+  string agent_id = 2; // 回报的 Agent | [EN] Reporting agent
+  bool success = 3; // 是否启动成功 | [EN] Whether capture started
+  uint32 width = 4; // 屏幕宽度 | [EN] Screen width
+  uint32 height = 5; // 屏幕高度 | [EN] Screen height
+  string error = 6; // 失败原因 | [EN] Failure reason
+}
+
+// 远程桌面启动指令：Master 下发给 Agent
+// [EN] Remote desktop start instruction from the Master to the agent
+message RemoteStart {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string nonce = 2; // 一次性 nonce | [EN] One-time nonce
+  uint32 fps = 3; // 目标帧率 | [EN] Target frame rate
+  uint32 ttl_secs = 4; // 有效秒数 | [EN] Lifetime in seconds
+  bool input_enabled = 5; // 是否允许输入 | [EN] Whether input is allowed
+  int64 expires_at_unix = 6; // 过期时间 Unix 秒 | [EN] Expiry time in Unix seconds
+}
+
+// 远程桌面停止指令：Master 通知 Agent 停止采集与输入
+// [EN] Remote desktop stop instruction telling the agent to stop capture and input
+message RemoteStop {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string reason = 2; // 停止原因 | [EN] Stop reason
+}
+
+// 远程桌面输入转发：Master 将键鼠事件路由给 Agent
+// [EN] Remote desktop input forwarding from the Master to the agent
+message RemoteInput {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  RemoteInputEvent event = 2; // 输入事件 | [EN] Input event
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+}
+
+// ---- 远程访问密钥与设备地址簿 | Remote access key and device book ----
+
+// 远程访问凭据：设备代码、密码状态与有效期，密码明文只在设置时返回一次
+// [EN] Remote access credential: device code, password status and expiry; plaintext password is returned once on set
+message RemoteAccessCredential {
+  string agent_id = 1; // 目标 Agent | [EN] Target agent
+  string device_code = 2; // 设备代码，快速连接时输入 | [EN] Device code entered for quick connect
+  bool enabled = 3; // 是否允许凭据直连 | [EN] Whether credential quick connect is enabled
+  bool password_set = 4; // 是否已设置访问密码 | [EN] Whether an access password is set
+  int64 password_updated_at_unix = 5; // 密码最近更新时间 Unix 秒 | [EN] Last password update in Unix seconds
+  int64 expires_at_unix = 6; // 密码过期时间 Unix 秒，0 表示永久 | [EN] Password expiry in Unix seconds, 0 means never
+  bool one_time = 7; // 是否一次性密码，使用后自动失效 | [EN] Whether the password is one-time and invalidated after use
+  int64 last_used_at_unix = 8; // 最近使用时间 Unix 秒 | [EN] Last use in Unix seconds
+  string updated_by = 9; // 最近设置人 | [EN] Last actor who updated the credential
+  string plain_password = 10; // 仅设置或轮换时返回的明文密码 | [EN] Plaintext password returned only on set or rotate
+}
+
+// 远程设备条目：地址簿与快速连接页展示用
+// [EN] Remote device entry shown in the address book and quick connect page
+message RemoteDevice {
+  string agent_id = 1; // Agent 标识 | [EN] Agent identifier
+  string device_code = 2; // 设备代码 | [EN] Device code
+  string hostname = 3; // 主机名 | [EN] Hostname
+  string os = 4; // 操作系统 | [EN] Operating system
+  bool online = 5; // 是否在线 | [EN] Whether online
+  bool access_enabled = 6; // 是否启用凭据直连 | [EN] Whether credential quick connect is enabled
+  bool password_set = 7; // 是否已设置访问密码 | [EN] Whether an access password is set
+  int64 expires_at_unix = 8; // 密码过期时间 Unix 秒 | [EN] Password expiry in Unix seconds
+  bool one_time = 9; // 是否一次性密码 | [EN] Whether the password is one-time
+}
+
+// ---- 远程文件 | Remote files ----
+
+// 远程文件列表请求：Master 下发给 Agent
+// [EN] Remote file listing request dispatched from the Master to the agent
+message RemoteFileListRequest {
+  string request_id = 1; // 请求标识 | [EN] Request identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  string path = 4; // 目标目录，空表示用户主目录 | [EN] Target directory, empty means the user home directory
+}
+
+// 远程文件条目
+// [EN] Remote file entry
+message RemoteFileEntry {
+  string name = 1; // 文件或目录名 | [EN] File or directory name
+  string path = 2; // 完整路径 | [EN] Full path
+  bool is_dir = 3; // 是否为目录 | [EN] Whether it is a directory
+  uint64 size = 4; // 文件字节数 | [EN] Size in bytes
+  int64 modified_at_unix = 5; // 修改时间 Unix 秒 | [EN] Modified time in Unix seconds
+}
+
+// 远程文件列表结果
+// [EN] Remote file listing result
+message RemoteFileListResult {
+  string request_id = 1; // 请求标识 | [EN] Request identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string path = 3; // 实际列出的目录 | [EN] Directory actually listed
+  repeated RemoteFileEntry entries = 4; // 条目列表，目录在前 | [EN] Entries with directories first
+  string error = 5; // 失败原因 | [EN] Failure reason
+}
+
+// 远程文件下载请求：Master 下发给 Agent
+// [EN] Remote file download request dispatched from the Master to the agent
+message RemoteFileDownloadRequest {
+  string request_id = 1; // 请求标识 | [EN] Request identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  string path = 4; // 目标文件路径 | [EN] Target file path
+  uint64 offset = 5; // 起始字节偏移，用于断点续传 | [EN] Start byte offset for resumable transfer
+}
+
+// 远程文件数据：下载分块响应，单块上限 1 MiB，按 offset 续传
+// [EN] Remote file chunk response, up to 1 MiB per chunk and resumable by offset
+message RemoteFileData {
+  string request_id = 1; // 请求标识 | [EN] Request identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string path = 3; // 文件路径 | [EN] File path
+  bytes data = 4; // 本块文件内容 | [EN] File chunk content
+  uint64 size = 5; // 完整文件大小 | [EN] Full file size
+  bool eof = 6; // 是否已到文件末尾 | [EN] Whether the end of file is reached
+  string error = 7; // 失败原因 | [EN] Failure reason
+  uint64 offset = 8; // 本块起始偏移 | [EN] Start offset of this chunk
+  uint64 next_offset = 9; // 下一块起始偏移 | [EN] Start offset of the next chunk
+}
+
+// 远程文件上传请求：Master 下发给 Agent，按 offset 分块写入
+// [EN] Remote file upload request dispatched from the Master to the agent, written in chunks by offset
+message RemoteFileUploadRequest {
+  string request_id = 1; // 请求标识 | [EN] Request identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  string path = 4; // 目标文件路径 | [EN] Target file path
+  bytes data = 5; // 本块文件内容 | [EN] File chunk content
+  bool overwrite = 6; // 是否覆盖已有文件 | [EN] Whether to overwrite an existing file
+  uint64 offset = 7; // 写入起始偏移，0 表示从头开始 | [EN] Write start offset, 0 means from the beginning
+  bool eof = 8; // 是否为最后一块 | [EN] Whether this is the final chunk
+}
+
+// 远程文件上传确认：返回本块写入结果与下一偏移，供断点续传
+// [EN] Remote file upload acknowledgement returning chunk progress and the next offset for resume
+message RemoteFileUploadAck {
+  string request_id = 1; // 请求标识 | [EN] Request identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string path = 3; // 目标文件路径 | [EN] Target file path
+  bool success = 4; // 是否写入成功 | [EN] Whether the write succeeded
+  uint64 bytes_written = 5; // 本次写入字节数 | [EN] Bytes written in this call
+  string error = 6; // 失败原因 | [EN] Failure reason
+  uint64 offset = 7; // 本次写入起始偏移 | [EN] Write start offset
+  uint64 next_offset = 8; // 下一块起始偏移 | [EN] Next write offset
+  bool eof = 9; // 是否已完成最后一块 | [EN] Whether the final chunk was written
+  uint64 total_size = 10; // 写入后远端文件大小 | [EN] Remote file size after writing
+}
+
+// 远程文件指令分发：Master 事件总线路由到 Agent
+// [EN] Remote file command dispatch routed from the Master event bus to the agent
+message RemoteFileDispatch {
+  oneof payload {
+    RemoteFileListRequest list = 1; // 列目录 | [EN] List directory
+    RemoteFileDownloadRequest download = 2; // 下载文件 | [EN] Download file
+    RemoteFileUploadRequest upload = 3; // 上传文件 | [EN] Upload file
+  }
+}
+
+// ---- 远程终端 | Remote shell ----
+
+// 打开远程终端请求：Master 下发给 Agent，request_id 同时作为 shell_id
+// [EN] Open remote shell request from the Master; request_id doubles as shell_id
+message RemoteShellOpen {
+  string request_id = 1; // 请求标识，同时作为终端标识 | [EN] Request identifier, also used as shell identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  uint32 cols = 4; // 终端列数 | [EN] Terminal columns
+  uint32 rows = 5; // 终端行数 | [EN] Terminal rows
+}
+
+// 远程终端打开结果：Agent 回传
+// [EN] Remote shell open result reported by the agent
+message RemoteShellOpened {
+  string request_id = 1; // 终端标识 | [EN] Shell identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  bool success = 3; // 是否启动成功 | [EN] Whether the shell started
+  string cwd = 4; // 工作目录 | [EN] Working directory
+  string shell = 5; // 启动的 shell 名称 | [EN] Shell executable name
+  string error = 6; // 失败原因 | [EN] Failure reason
+}
+
+// 远程终端输入：Master 下发给 Agent
+// [EN] Remote shell input from the Master to the agent
+message RemoteShellInput {
+  string request_id = 1; // 终端标识 | [EN] Shell identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  bytes data = 4; // 输入字节 | [EN] Input bytes
+}
+
+// 远程终端输出：Agent 回传或 Master 按偏移返回
+// [EN] Remote shell output reported by the agent or returned by the Master with an offset
+message RemoteShellOutput {
+  string request_id = 1; // 终端标识 | [EN] Shell identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  bytes data = 3; // 输出字节 | [EN] Output bytes
+  bool eof = 4; // 终端是否已退出 | [EN] Whether the shell has exited
+  string error = 5; // 失败原因 | [EN] Failure reason
+  uint64 offset = 6; // 本次返回数据在输出流中的起始偏移 | [EN] Start offset of the returned data in the output stream
+}
+
+// 关闭远程终端：Master 下发给 Agent
+// [EN] Close remote shell from the Master to the agent
+message RemoteShellClose {
+  string request_id = 1; // 终端标识 | [EN] Shell identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+}
+
+// 远程终端指令分发：Master 事件总线路由到 Agent
+// [EN] Remote shell command dispatch routed from the Master event bus to the agent
+message RemoteShellDispatch {
+  oneof payload {
+    RemoteShellOpen open = 1; // 打开终端 | [EN] Open shell
+    RemoteShellInput input = 2; // 写入终端 | [EN] Write to shell
+    RemoteShellClose close = 3; // 关闭终端 | [EN] Close shell
+  }
+}
+
+// ---- 摄像头与麦克风 | Camera and microphone ----
+
+// 媒体类型：摄像头视频帧或麦克风 PCM 音频
+// [EN] Media kind: camera video frames or microphone PCM audio
+enum RemoteMediaKind {
+  REMOTE_MEDIA_KIND_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
+  REMOTE_MEDIA_KIND_CAMERA = 1; // 摄像头 | [EN] Camera
+  REMOTE_MEDIA_KIND_MICROPHONE = 2; // 麦克风 | [EN] Microphone
+}
+
+// 启动媒体采集请求：Master 下发给 Agent，request_id 同时作为媒体流标识
+// [EN] Start media capture request from the Master; request_id doubles as media stream id
+message RemoteMediaStart {
+  string request_id = 1; // 请求标识，同时作为媒体流标识 | [EN] Request identifier, also used as media stream identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  RemoteMediaKind kind = 4; // 媒体类型 | [EN] Media kind
+  uint32 fps = 5; // 采集帧率上限 | [EN] Capture frame rate cap
+}
+
+// 停止媒体采集请求：Master 下发给 Agent
+// [EN] Stop media capture request from the Master to the agent
+message RemoteMediaStop {
+  string request_id = 1; // 媒体流标识 | [EN] Media stream identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  RemoteMediaKind kind = 4; // 媒体类型 | [EN] Media kind
+}
+
+// 媒体启动结果：Agent 回传
+// [EN] Media start result reported by the agent
+message RemoteMediaResult {
+  string request_id = 1; // 媒体流标识 | [EN] Media stream identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  RemoteMediaKind kind = 3; // 媒体类型 | [EN] Media kind
+  bool success = 4; // 是否启动成功 | [EN] Whether capture started
+  uint32 width = 5; // 视频宽度 | [EN] Video width
+  uint32 height = 6; // 视频高度 | [EN] Video height
+  string mime = 7; // 媒体格式，如 image/png 或 audio/pcm | [EN] Media MIME type such as image/png or audio/pcm
+  string error = 8; // 失败原因 | [EN] Failure reason
+}
+
+// 媒体数据块：摄像头为单帧图片，麦克风为 PCM 片段
+// [EN] Media chunk: one camera image frame or a microphone PCM slice
+message RemoteMediaChunk {
+  string request_id = 1; // 媒体流标识 | [EN] Media stream identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  RemoteMediaKind kind = 3; // 媒体类型 | [EN] Media kind
+  uint64 seq = 4; // 数据块序号，单调递增 | [EN] Monotonic chunk sequence
+  bytes data = 5; // 媒体数据 | [EN] Media data
+  uint32 width = 6; // 视频宽度 | [EN] Video width
+  uint32 height = 7; // 视频高度 | [EN] Video height
+  string mime = 8; // 媒体格式 | [EN] Media MIME type
+  string error = 9; // 失败原因 | [EN] Failure reason
+}
+
+// 媒体指令分发：Master 事件总线路由到 Agent
+// [EN] Media command dispatch routed from the Master event bus to the agent
+message RemoteMediaDispatch {
+  oneof payload {
+    RemoteMediaStart start = 1; // 启动采集 | [EN] Start capture
+    RemoteMediaStop stop = 2; // 停止采集 | [EN] Stop capture
+  }
 }

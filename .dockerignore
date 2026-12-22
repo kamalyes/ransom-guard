@@ -1,0 +1,12 @@
+.git
+.DS_Store
+target
+dist
+pki
+deploy/k8s/pki
+web/node_modules
+web/dist
+*.db
+*.db-wal
+*.db-shm
+*.log

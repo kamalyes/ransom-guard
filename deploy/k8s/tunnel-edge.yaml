@@ -1,0 +1,106 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: tunnel-edge
+  namespace: ransom-guard
+spec:
+  selector:
+    app: tunnel-edge
+  ports:
+    - name: grpc
+      port: 19443
+      targetPort: 19443
+    - name: http
+      port: 18080
+      targetPort: 18080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tunnel-edge
+  namespace: ransom-guard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tunnel-edge
+  template:
+    metadata:
+      labels:
+        app: tunnel-edge
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: tunnel-edge
+          image: ransom-guard:local
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/ransom-guard
+          args:
+            - --mode
+            - tunnel-edge
+            - --grpc-listen
+            - 0.0.0.0:19443
+            - --http-listen
+            - 0.0.0.0:18080
+            - --domain
+            - $(TUNNEL_DOMAIN)
+            - --token
+            - $(TUNNEL_TOKEN)
+            - --tls-cert
+            - /etc/ransom-guard/pki/server.crt
+            - --tls-key
+            - /etc/ransom-guard/pki/server.key
+            - --tls-ca
+            - /etc/ransom-guard/pki/ca.crt
+            - --tls-revoked
+            - /etc/ransom-guard/pki/revoked.txt
+          env:
+            - name: TUNNEL_DOMAIN
+              valueFrom:
+                configMapKeyRef:
+                  name: ransom-guard-config
+                  key: TUNNEL_DOMAIN
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ransom-guard-tunnel
+                  key: token
+          ports:
+            - name: grpc
+              containerPort: 19443
+            - name: http
+              containerPort: 18080
+          readinessProbe:
+            httpGet:
+              path: /_tunnel/healthz
+              port: 18080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /_tunnel/healthz
+              port: 18080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/ransom-guard/pki
+              readOnly: true
+      volumes:
+        - name: pki
+          secret:
+            secretName: ransom-guard-pki
+            defaultMode: 0444

@@ -15130,6 +15130,7 @@ fn card_frame_h(
             let w = ui.available_width();
             ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
                 ui.set_width(w);
+                ui.set_max_width(w);
                 if min_height > 0.0 {
                     // 外框上下内边距 16*2；set_min_height 作用于整个内容区（含标题）
                     ui.set_min_height((min_height - 32.0).max(0.0));

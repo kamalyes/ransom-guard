@@ -10,6 +10,7 @@ pub mod http;
 pub mod oidc;
 pub mod proxy;
 pub mod sse;
+pub mod web;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

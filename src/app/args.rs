@@ -12,6 +12,14 @@ pub fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+/// 读取可选字符串参数：参数优先，其次环境变量，空白视为未设置
+pub fn opt_value(args: &[String], flag: &str, env_key: &str) -> Option<String> {
+    flag_value(args, flag)
+        .or_else(|| std::env::var(env_key).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// 参数优先，其次环境变量，最后默认值
 pub fn arg_or_env(args: &[String], flag: &str, env_key: &str, default: &str) -> String {
     flag_value(args, flag)

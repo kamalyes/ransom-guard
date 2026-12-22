@@ -11,6 +11,8 @@ use ransom_guard::master::{self, state::SharedState};
 use ransom_guard::protocol::*;
 use ransom_guard::security::pki;
 use ransom_guard::security::tls::{self, TlsAcceptor, TlsClientOptions, TlsServerOptions};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -172,7 +174,9 @@ async fn run_demo() -> Result<(), String> {
         tls::ALPN_H2,
     )?);
     let master_task = tokio::spawn(async move {
-        let _ = master::serve_listener_with_tls(master_listener, state, Some(acceptor)).await;
+        if let Err(e) = master::serve_listener_with_tls(master_listener, state, Some(acceptor)).await {
+            eprintln!("master task exited: {e}");
+        }
     });
     wait_tcp(master_addr).await?;
 
@@ -200,7 +204,9 @@ async fn run_demo() -> Result<(), String> {
         },
     };
     let control_task = tokio::spawn(async move {
-        let _ = controlapi::serve_listener(control_listener, control_options).await;
+        if let Err(e) = controlapi::serve_listener(control_listener, control_options).await {
+            eprintln!("control task exited: {e}");
+        }
     });
     wait_tcp(control_addr).await?;
 
@@ -225,6 +231,7 @@ async fn run_demo() -> Result<(), String> {
             key: Some(agent_key_path.display().to_string()),
             server_name: None,
         },
+        tunnel: None,
     };
     let agent_task = tokio::spawn(async move {
         let _ = agent::run(agent_options).await;
@@ -454,6 +461,421 @@ async fn run_demo() -> Result<(), String> {
         command_done.command_id, command_done.status, command_done.result
     );
 
+    // 远程桌面：operator 申请、approver 审批，Agent 合成帧回传，转发输入后关闭
+    let session: RemoteSession = operator
+        .post(
+            "/api/v1/remote/sessions",
+            serde_json::json!({
+                "agentId": "demo-agent-01",
+                "reason": "演示远程桌面",
+                "actor": "spoof",
+                "ttlSecs": 60,
+                "autoApprove": false,
+                "fps": 5,
+                "inputEnabled": true
+            }),
+        )
+        .await?;
+    if session.status != RemoteSessionStatus::PendingApproval as i32 {
+        return Err(format!(
+            "演练校验失败：远程桌面会话应待审批，实际 status={}",
+            session.status
+        ));
+    }
+    let remote_approve_path = format!("/api/v1/remote/sessions/{}/approve", session.session_id);
+    let operator_remote_approve = operator
+        .post_status(&remote_approve_path, serde_json::json!({"approve": true}))
+        .await?;
+    if operator_remote_approve != 403 {
+        return Err(format!(
+            "演练校验失败：operator 审批远程桌面应返回 403，实际 {operator_remote_approve}"
+        ));
+    }
+    let remote_active: RemoteSession = approver
+        .post(
+            &remote_approve_path,
+            serde_json::json!({"approve": true, "actor": "spoof", "reason": "演示远程审批"}),
+        )
+        .await?;
+    if remote_active.status != RemoteSessionStatus::Active as i32 {
+        return Err(format!(
+            "演练校验失败：远程桌面会话审批后应活跃，实际 status={}",
+            remote_active.status
+        ));
+    }
+    let mut remote_frame: Option<RemoteFrame> = None;
+    for _ in 0..80 {
+        let frame: RemoteFrame = operator
+            .get(format!(
+                "/api/v1/remote/sessions/{}/frame?after_seq=0",
+                session.session_id
+            ))
+            .await?;
+        if !frame.data.is_empty() && frame.seq > 0 {
+            remote_frame = Some(frame);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let Some(remote_frame) = remote_frame else {
+        return Err("演练校验失败：远程桌面未在超时内收到画面帧".to_string());
+    };
+    let input_ack: RemoteInputAck = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/input", session.session_id),
+            serde_json::json!({
+                "event": {
+                    "kind": "REMOTE_INPUT_KIND_MOUSE_MOVE",
+                    "x": 16,
+                    "y": 24
+                }
+            }),
+        )
+        .await?;
+    if !input_ack.accepted {
+        return Err(format!(
+            "演练校验失败：远程桌面输入未被接受: {}",
+            input_ack.error
+        ));
+    }
+    // 远程文件：列目录、分块下载并校验断点续传、分块上传
+    let temp_dir = std::env::temp_dir();
+    let demo_file = temp_dir.join(format!("rg-demo-download-{}.bin", std::process::id()));
+    let demo_upload = temp_dir.join(format!("rg-demo-upload-{}.bin", std::process::id()));
+    let file_data: Vec<u8> = (0..(2 * 1024 * 1024 + 321))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(&demo_file, &file_data).map_err(|e| format!("写入演示文件失败: {e}"))?;
+    let file_name = demo_file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let list_url = format!(
+        "/api/v1/remote/sessions/{}/files?path={}",
+        session.session_id,
+        url_encode_path(&temp_dir.to_string_lossy())
+    );
+    let listing: RemoteFileListResult = operator.get(list_url).await?;
+    if !listing.error.is_empty() || !listing.entries.iter().any(|e| e.name == file_name) {
+        return Err(format!("演练校验失败：远程文件列表异常 {}", listing.error));
+    }
+    let mut downloaded = Vec::new();
+    let mut offset: u64 = 0;
+    let mut chunks = 0;
+    loop {
+        let chunk: RemoteFileData = operator
+            .get(format!(
+                "/api/v1/remote/sessions/{}/files/download?path={}&offset={}",
+                session.session_id,
+                url_encode_path(&demo_file.to_string_lossy()),
+                offset
+            ))
+            .await?;
+        if !chunk.error.is_empty() {
+            return Err(format!("演练校验失败：远程文件下载失败 {}", chunk.error));
+        }
+        if chunk.offset != offset || chunk.next_offset != offset + chunk.data.len() as u64 {
+            return Err(format!(
+                "演练校验失败：下载偏移不连续 offset={} next={}",
+                chunk.offset, chunk.next_offset
+            ));
+        }
+        downloaded.extend_from_slice(&chunk.data);
+        offset = chunk.next_offset;
+        chunks += 1;
+        if chunk.eof {
+            break;
+        }
+    }
+    if downloaded != file_data {
+        return Err("演练校验失败：远程下载内容与源文件不一致".to_string());
+    }
+    // 断点续传：直接从 1 MiB 偏移拉取尾块
+    let resume: RemoteFileData = operator
+        .get(format!(
+            "/api/v1/remote/sessions/{}/files/download?path={}&offset={}",
+            session.session_id,
+            url_encode_path(&demo_file.to_string_lossy()),
+            1024 * 1024
+        ))
+        .await?;
+    if resume.offset != 1024 * 1024
+        || resume.data != file_data[1024 * 1024..1024 * 1024 + resume.data.len()]
+    {
+        return Err("演练校验失败：远程文件断点续传偏移不正确".to_string());
+    }
+    let split = 700 * 1024;
+    let upload_ack_1: RemoteFileUploadAck = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/files/upload", session.session_id),
+            serde_json::json!({
+                "path": demo_upload.to_string_lossy(),
+                "dataBase64": STANDARD.encode(&file_data[..split]),
+                "overwrite": true,
+                "offset": 0,
+                "eof": false
+            }),
+        )
+        .await?;
+    if !upload_ack_1.success || upload_ack_1.next_offset as usize != split {
+        return Err(format!(
+            "演练校验失败：上传首块失败 {}",
+            upload_ack_1.error
+        ));
+    }
+    let upload_ack_2: RemoteFileUploadAck = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/files/upload", session.session_id),
+            serde_json::json!({
+                "path": demo_upload.to_string_lossy(),
+                "dataBase64": STANDARD.encode(&file_data[split..]),
+                "overwrite": false,
+                "offset": split,
+                "eof": true
+            }),
+        )
+        .await?;
+    if !upload_ack_2.success || upload_ack_2.total_size as usize != file_data.len() {
+        return Err(format!(
+            "演练校验失败：上传续传失败 {}",
+            upload_ack_2.error
+        ));
+    }
+    let uploaded = std::fs::read(&demo_upload).map_err(|e| format!("读取上传文件失败: {e}"))?;
+    if uploaded != file_data {
+        return Err("演练校验失败：远程上传内容与源文件不一致".to_string());
+    }
+    let _ = std::fs::remove_file(&demo_file);
+    let _ = std::fs::remove_file(&demo_upload);
+
+    // 远程终端：打开 shell、写入命令并等待回显、关闭
+    let opened: RemoteShellOpened = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/shell", session.session_id),
+            serde_json::json!({"cols": 120, "rows": 40}),
+        )
+        .await?;
+    if !opened.success {
+        return Err(format!("演练校验失败：远程终端启动失败 {}", opened.error));
+    }
+    let _: RemoteInputAck = operator
+        .post(
+            format!(
+                "/api/v1/remote/sessions/{}/shell/{}/input",
+                session.session_id, opened.request_id
+            ),
+            serde_json::json!({"dataBase64": STANDARD.encode("echo rg-shell-ok\n")}),
+        )
+        .await?;
+    let mut shell_out = Vec::new();
+    for _ in 0..80 {
+        let output: RemoteShellOutput = operator
+            .get(format!(
+                "/api/v1/remote/sessions/{}/shell/{}/output?after={}",
+                session.session_id,
+                opened.request_id,
+                shell_out.len()
+            ))
+            .await?;
+        if !output.data.is_empty() {
+            shell_out.extend_from_slice(&output.data);
+            if String::from_utf8_lossy(&shell_out).contains("rg-shell-ok") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !String::from_utf8_lossy(&shell_out).contains("rg-shell-ok") {
+        return Err("演练校验失败：远程终端未返回命令输出".to_string());
+    }
+    let _: RemoteInputAck = operator
+        .post(
+            format!(
+                "/api/v1/remote/sessions/{}/shell/{}/close",
+                session.session_id, opened.request_id
+            ),
+            serde_json::json!({}),
+        )
+        .await?;
+
+    // 摄像头与麦克风：演示模式合成帧与 PCM
+    let camera_start: RemoteMediaResult = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/media", session.session_id),
+            serde_json::json!({"kind": "camera", "fps": 2}),
+        )
+        .await?;
+    if !camera_start.success {
+        return Err(format!(
+            "演练校验失败：摄像头启动失败 {}",
+            camera_start.error
+        ));
+    }
+    let mut camera_seq = 0u64;
+    for _ in 0..80 {
+        let chunk: RemoteMediaChunk = operator
+            .get(format!(
+                "/api/v1/remote/sessions/{}/media?kind=camera&after_seq={camera_seq}",
+                session.session_id
+            ))
+            .await?;
+        if !chunk.data.is_empty() {
+            camera_seq = chunk.seq;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if camera_seq == 0 {
+        return Err("演练校验失败：摄像头未回传画面".to_string());
+    }
+    let _: RemoteInputAck = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/media/stop", session.session_id),
+            serde_json::json!({"kind": "camera"}),
+        )
+        .await?;
+    let mic_start: RemoteMediaResult = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/media", session.session_id),
+            serde_json::json!({"kind": "mic"}),
+        )
+        .await?;
+    if !mic_start.success {
+        return Err(format!("演练校验失败：麦克风启动失败 {}", mic_start.error));
+    }
+    let mut mic_seq = 0u64;
+    for _ in 0..80 {
+        let chunk: RemoteMediaChunk = operator
+            .get(format!(
+                "/api/v1/remote/sessions/{}/media?kind=mic&after_seq={mic_seq}",
+                session.session_id
+            ))
+            .await?;
+        if !chunk.data.is_empty() {
+            mic_seq = chunk.seq;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if mic_seq == 0 {
+        return Err("演练校验失败：麦克风未回传音频".to_string());
+    }
+    let _: RemoteInputAck = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/media/stop", session.session_id),
+            serde_json::json!({"kind": "mic"}),
+        )
+        .await?;
+
+    let closed: RemoteSession = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/close", session.session_id),
+            serde_json::json!({"reason": "演示结束"}),
+        )
+        .await?;
+    println!(
+        "remote session {} status={} size={}x{} frame_seq={} input_accepted={} closed_status={}",
+        session.session_id,
+        remote_active.status,
+        remote_frame.width,
+        remote_frame.height,
+        remote_frame.seq,
+        input_ack.accepted,
+        closed.status
+    );
+    println!(
+        "remote files chunks={} resume_offset={} upload_size={} shell_bytes={} camera_seq={} mic_seq={}",
+        chunks,
+        resume.offset,
+        upload_ack_2.total_size,
+        shell_out.len(),
+        camera_seq,
+        mic_seq
+    );
+
+    // 访问密钥与快速连接：错误密码 403，正确密码直接激活会话
+    let devices: ListRemoteDevicesResponse = operator.get("/api/v1/remote/devices").await?;
+    let demo_device = devices
+        .devices
+        .iter()
+        .find(|d| d.agent_id == "demo-agent-01")
+        .cloned()
+        .ok_or_else(|| "演练校验失败：设备地址簿缺少演示 Agent".to_string())?;
+    let credential: RemoteAccessCredential = operator
+        .post(
+            "/api/v1/remote/access/demo-agent-01",
+            serde_json::json!({"enabled": true, "rotate": true, "ttlSecs": 3600, "oneTime": false}),
+        )
+        .await?;
+    if credential.plain_password.is_empty() || !credential.password_set {
+        return Err("演练校验失败：访问密钥未生成".to_string());
+    }
+    let bad_status = operator
+        .post_status(
+            "/api/v1/remote/quick-connect",
+            serde_json::json!({
+                "deviceCode": demo_device.device_code,
+                "password": "wrong-password",
+                "reason": "演示错误密码"
+            }),
+        )
+        .await?;
+    if bad_status != 403 {
+        return Err(format!(
+            "演练校验失败：错误访问密码应返回 403，实际 {bad_status}"
+        ));
+    }
+    let quick: RemoteSession = operator
+        .post(
+            "/api/v1/remote/quick-connect",
+            serde_json::json!({
+                "deviceCode": demo_device.device_code,
+                "password": credential.plain_password,
+                "reason": "演示快速连接",
+                "ttlSecs": 60,
+                "fps": 2,
+                "inputEnabled": true
+            }),
+        )
+        .await?;
+    if quick.status != RemoteSessionStatus::Active as i32 || quick.approved_by != "access-key" {
+        return Err(format!(
+            "演练校验失败：快速连接应直接激活，实际 status={} approved_by={}",
+            quick.status, quick.approved_by
+        ));
+    }
+    let mut quick_frame = false;
+    for _ in 0..80 {
+        let frame: RemoteFrame = operator
+            .get(format!(
+                "/api/v1/remote/sessions/{}/frame?after_seq=0",
+                quick.session_id
+            ))
+            .await?;
+        if !frame.data.is_empty() && frame.seq > 0 {
+            quick_frame = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !quick_frame {
+        return Err("演练校验失败：快速连接会话未收到画面帧".to_string());
+    }
+    let _: RemoteSession = operator
+        .post(
+            format!("/api/v1/remote/sessions/{}/close", quick.session_id),
+            serde_json::json!({"reason": "演示快速连接结束"}),
+        )
+        .await?;
+    println!(
+        "remote quick-connect device={} code={} status={} approved_by={} wrong_password_status={}",
+        demo_device.agent_id,
+        demo_device.device_code,
+        quick.status,
+        quick.approved_by,
+        bad_status
+    );
+
     // 保留策略：查看策略配置并手动触发清理（admin 权限）
     let retention: RetentionStatus = viewer.get("/api/v1/retention").await?;
     if let Some(cfg) = &retention.policy {
@@ -499,6 +921,19 @@ async fn run_demo() -> Result<(), String> {
     master_task.abort();
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(())
+}
+
+fn url_encode_path(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
 }
 
 async fn wait_tcp(addr: std::net::SocketAddr) -> Result<(), String> {

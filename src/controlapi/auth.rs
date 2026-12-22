@@ -310,7 +310,14 @@ pub async fn require_token(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if request.uri().path() == HEALTH_PATH {
+    let path = request.uri().path();
+    if path == HEALTH_PATH
+        || path == "/"
+        || path == "/console"
+        || path == "/favicon.ico"
+        || path.starts_with("/assets/")
+        || matches!(path, "/devices" | "/sessions" | "/alerts" | "/commands" | "/audit")
+    {
         return next.run(request).await;
     }
     let header = request

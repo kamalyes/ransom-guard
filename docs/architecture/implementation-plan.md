@@ -227,10 +227,10 @@ src/
 ├── protocol/mod.rs               # prost + pbjson 生成绑定与 JSON 辅助
 ├── security/                     # P8c：pki（ECDSA P-256 证书签发/解析/PKI CLI）、tls（异步 rustls 传输层/HTTPS/gRPC 连接）
 ├── bin/
-│   ├── ransom-guard-agent.rs     # Agent 出站守护（outbox、策略、Hunt、命令、mTLS）
 │   ├── ransom-guard-master.rs    # Master mTLS gRPC（--db 可选 PostgreSQL、pki 子命令、保留策略）
 │   ├── ransom-guard-control.rs   # Control 无状态 HTTPS/HTTP/SSE 边缘（mTLS 连 Master、RBAC/OIDC）
 │   └── ransom-guard-demo-cluster.rs # 一键演练：mTLS Master + HTTPS/RBAC Control + 模拟 Agent（P8c 全链路）
+├── main.rs                       # 主程序：Standalone / Panel / Agent（含 Tunnel）/ Tunnel Edge
 ├── agent/                        # mod、outbox（SQLite）、policy_sync、hunt、commands
 ├── master/                       # state（保留策略/审计锚点）、agent_gateway（证书身份绑定）、control_service、pg、store
 ├── controlapi/                   # http、proxy、sse、auth（RBAC）、oidc（JWT/JWKS）、errors

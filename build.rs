@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proto/common.proto",
         "proto/agent.proto",
         "proto/control.proto",
+        "proto/tunnel.proto",
     ];
     tonic_build::configure()
         .build_server(true)
@@ -28,12 +29,95 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for p in protos {
         println!("cargo:rerun-if-changed={p}");
     }
+    emit_web_assets(&out_dir)?;
     println!("cargo:rerun-if-changed=build.rs");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         compile_windows_resources(&out_dir)?;
     }
     Ok(())
+}
+
+/// 将 web/dist 中的 React 控制台构建产物嵌入二进制，避免运行时依赖外部静态目录
+fn emit_web_assets(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    let dist = manifest_dir.join("web").join("dist");
+    let index_path = dist.join("index.html");
+    let mut generated = String::new();
+    generated.push_str("pub struct WebAsset {\n    pub content_type: &'static str,\n    pub bytes: &'static [u8],\n}\n\n");
+    generated.push_str("pub fn lookup(path: &str) -> Option<WebAsset> {\n    match path {\n");
+    let mut files = Vec::new();
+    collect_files(&dist, &dist, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (url, file) in &files {
+        let mime = asset_mime(url);
+        let absolute = file.to_string_lossy();
+        generated.push_str(&format!(
+            "        {:?} => Some(WebAsset {{ content_type: {:?}, bytes: include_bytes!({:?}) }}),\n",
+            url, mime, absolute
+        ));
+    }
+    generated.push_str("        _ => None,\n    }\n}\n\n");
+    if index_path.is_file() {
+        generated.push_str(&format!(
+            "pub const INDEX_HTML: &str = include_str!({:?});\n",
+            index_path.to_string_lossy()
+        ));
+    } else {
+        generated.push_str(
+            "pub const INDEX_HTML: &str = \"<!doctype html><html><body style='font-family:sans-serif;padding:32px'><h2>Ransom Guard Console 尚未构建</h2><p>请在 web 目录执行 pnpm build 后重新编译 Control</p></body></html>\";\n",
+        );
+    }
+    std::fs::write(out_dir.join("web_assets.rs"), generated)?;
+    println!("cargo:rerun-if-changed=web/dist");
+    for (_, file) in &files {
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+    Ok(())
+}
+
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if path.is_file() {
+            let rel = path.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+            out.push((format!("/{rel}"), path));
+        }
+    }
+    Ok(())
+}
+
+fn asset_mime(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "map" => "application/json; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 /// 编译 Windows 资源（图标、Manifest、版本信息）并链接到所有可执行文件

@@ -1,0 +1,100 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-demo
+  namespace: ransom-guard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-demo
+  template:
+    metadata:
+      labels:
+        app: agent-demo
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: agent
+          image: ransom-guard:local
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/ransom-guard
+          args:
+            - --mode
+            - agent
+            - --master
+            - $(MASTER_ADDR)
+            - --agent-id
+            - demo-agent
+            - --demo-alert
+            - --demo-data
+            - --outbox
+            - /var/lib/ransom-guard/agent_outbox.db
+            - --work-dir
+            - /var/lib/ransom-guard
+            - --tls-ca
+            - /etc/ransom-guard/pki/ca.crt
+            - --tls-cert
+            - /etc/ransom-guard/pki/demo-agent.crt
+            - --tls-key
+            - /etc/ransom-guard/pki/demo-agent.key
+            - --tls-server-name
+            - master.ransom-guard.svc.cluster.local
+            - --tunnel-addr
+            - $(TUNNEL_GRPC_ADDR)
+            - --tunnel-subdomain
+            - demo
+            - --tunnel-local
+            - demo-web:80
+            - --tunnel-token
+            - $(TUNNEL_TOKEN)
+            - --tunnel-tls-ca
+            - /etc/ransom-guard/pki/ca.crt
+            - --tunnel-tls-cert
+            - /etc/ransom-guard/pki/demo-agent.crt
+            - --tunnel-tls-key
+            - /etc/ransom-guard/pki/demo-agent.key
+            - --tunnel-tls-server-name
+            - tunnel-edge.ransom-guard.svc.cluster.local
+          env:
+            - name: MASTER_ADDR
+              valueFrom:
+                configMapKeyRef:
+                  name: ransom-guard-config
+                  key: MASTER_ADDR
+            - name: TUNNEL_GRPC_ADDR
+              valueFrom:
+                configMapKeyRef:
+                  name: ransom-guard-config
+                  key: TUNNEL_GRPC_ADDR
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ransom-guard-tunnel
+                  key: token
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: pki
+              mountPath: /etc/ransom-guard/pki
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/ransom-guard
+      volumes:
+        - name: pki
+          secret:
+            secretName: ransom-guard-pki
+            defaultMode: 0444
+        - name: data
+          emptyDir: {}

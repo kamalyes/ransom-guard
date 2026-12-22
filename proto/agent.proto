@@ -29,13 +29,22 @@ import "common.proto";
 // acknowledgements, hunt results and command results as needed
 message AgentHello {
   oneof payload {
-    RegisterRequest register = 1;         // 注册（连接后首帧）| [EN] Registration, the first frame after connecting
-    HeartbeatRequest heartbeat = 2;       // 心跳与策略版本回报 | [EN] Heartbeat and policy version report
-    AlertBatch alert_batch = 3;           // 告警批次，可重传 | [EN] Alert batch, retransmittable
-    PolicyAck policy_ack = 4;             // 策略应用回执 | [EN] Policy application acknowledgement
-    HuntResultChunk hunt_result = 5;      // Hunt 结果分块 | [EN] Hunt result chunk
-    CommandResult command_result = 6;     // 处置命令执行结果 | [EN] Response command result
-    AgentAuditBatch audit_batch = 7;      // Agent 本地审计补传批次 | [EN] Agent-local audit retransmission batch
+    RegisterRequest register = 1; // 注册（连接后首帧）| [EN] Registration, the first frame after connecting
+    HeartbeatRequest heartbeat = 2; // 心跳与策略版本回报 | [EN] Heartbeat and policy version report
+    AlertBatch alert_batch = 3; // 告警批次，可重传 | [EN] Alert batch, retransmittable
+    PolicyAck policy_ack = 4; // 策略应用回执 | [EN] Policy application acknowledgement
+    HuntResultChunk hunt_result = 5; // Hunt 结果分块 | [EN] Hunt result chunk
+    CommandResult command_result = 6; // 处置命令执行结果 | [EN] Response command result
+    AgentAuditBatch audit_batch = 7; // Agent 本地审计补传批次 | [EN] Agent-local audit retransmission batch
+    RemoteFrame remote_frame = 8; // 远程桌面画面帧 | [EN] Remote desktop frame
+    RemoteStatusUpdate remote_status = 9; // 远程桌面采集状态回报 | [EN] Remote desktop capture status report
+    RemoteFileListResult remote_file_list_result = 10; // 远程文件列表结果 | [EN] Remote file listing result
+    RemoteFileData remote_file_data = 11; // 远程文件下载数据 | [EN] Remote file download data
+    RemoteFileUploadAck remote_file_upload_ack = 12; // 远程文件上传确认 | [EN] Remote file upload acknowledgement
+    RemoteShellOpened remote_shell_opened = 13; // 远程终端打开结果 | [EN] Remote shell open result
+    RemoteShellOutput remote_shell_output = 14; // 远程终端输出 | [EN] Remote shell output
+    RemoteMediaResult remote_media_result = 15; // 媒体采集启动结果 | [EN] Media capture start result
+    RemoteMediaChunk remote_media_chunk = 16; // 媒体数据块 | [EN] Media data chunk
   }
 }
 
@@ -44,12 +53,23 @@ message AgentHello {
 // command dispatch
 message MasterHello {
   oneof payload {
-    RegisterResponse register = 1;  // 注册响应，附带当前生效策略 | [EN] Registration response carrying the active policy
+    RegisterResponse register = 1; // 注册响应，附带当前生效策略 | [EN] Registration response carrying the active policy
     HeartbeatResponse heartbeat = 2; // 心跳响应 | [EN] Heartbeat reply
-    PolicyUpdate policy = 3;        // 策略下发或回滚通知 | [EN] Policy update or rollback notification
-    OutboxAck outbox_ack = 4;       // 告警/审计/命令结果 outbox 确认 | [EN] Outbox acknowledgement for alerts, audits and command results
-    HuntTask hunt = 5;              // Hunt 任务下发 | [EN] Hunt task dispatch
-    CommandTask command = 6;        // 处置命令下发 | [EN] Response command dispatch
+    PolicyUpdate policy = 3; // 策略下发或回滚通知 | [EN] Policy update or rollback notification
+    OutboxAck outbox_ack = 4; // 告警/审计/命令结果 outbox 确认 | [EN] Outbox acknowledgement for alerts, audits and command results
+    HuntTask hunt = 5; // Hunt 任务下发 | [EN] Hunt task dispatch
+    CommandTask command = 6; // 处置命令下发 | [EN] Response command dispatch
+    RemoteStart remote_start = 7; // 远程桌面启动 | [EN] Remote desktop start
+    RemoteStop remote_stop = 8; // 远程桌面停止 | [EN] Remote desktop stop
+    RemoteInput remote_input = 9; // 远程桌面键鼠输入 | [EN] Remote desktop input
+    RemoteFileListRequest remote_file_list = 10; // 远程文件列目录 | [EN] Remote file listing
+    RemoteFileDownloadRequest remote_file_download = 11; // 远程文件下载 | [EN] Remote file download
+    RemoteFileUploadRequest remote_file_upload = 12; // 远程文件上传 | [EN] Remote file upload
+    RemoteShellOpen remote_shell_open = 13; // 打开远程终端 | [EN] Open remote shell
+    RemoteShellInput remote_shell_input = 14; // 写入远程终端 | [EN] Write remote shell input
+    RemoteShellClose remote_shell_close = 15; // 关闭远程终端 | [EN] Close remote shell
+    RemoteMediaStart remote_media_start = 16; // 启动摄像头或麦克风 | [EN] Start camera or microphone
+    RemoteMediaStop remote_media_stop = 17; // 停止摄像头或麦克风 | [EN] Stop camera or microphone
   }
 }
 
@@ -58,20 +78,20 @@ message MasterHello {
 // 注册请求：连接建立后的首帧，Agent 上报资产画像
 // [EN] Registration request, the first frame after connecting; the agent reports its asset profile
 message RegisterRequest {
-  string agent_id = 1;               // Agent 唯一标识，重装保持一致以便续接历史数据 | [EN] Stable agent identifier so reinstalls resume history
-  string hostname = 2;               // 主机名 | [EN] Hostname
-  string os = 3;                     // 操作系统（macos / windows / linux）| [EN] Operating system
-  string arch = 4;                   // CPU 架构（aarch64 / x86_64）| [EN] CPU architecture
-  string version = 5;                // Agent 版本号 | [EN] Agent version
-  map<string, string> labels = 6;    // 自定义标签（环境、部门等）| [EN] Custom labels such as environment or team
+  string agent_id = 1; // Agent 唯一标识，重装保持一致以便续接历史数据 | [EN] Stable agent identifier so reinstalls resume history
+  string hostname = 2; // 主机名 | [EN] Hostname
+  string os = 3; // 操作系统（macos / windows / linux）| [EN] Operating system
+  string arch = 4; // CPU 架构（aarch64 / x86_64）| [EN] CPU architecture
+  string version = 5; // Agent 版本号 | [EN] Agent version
+  map<string, string> labels = 6; // 自定义标签（环境、部门等）| [EN] Custom labels such as environment or team
 }
 
 // 注册响应：确认注册并立即下发当前生效策略
 // [EN] Registration response: confirms registration and immediately delivers the active policy
 message RegisterResponse {
-  string agent_id = 1;               // 确认的 Agent 标识 | [EN] Confirmed agent identifier
-  PolicyUpdate policy = 2;           // 当前生效策略，未发布过策略时为空 | [EN] Active policy, absent when none has been published
-  int64 server_time_unix = 3;        // Master 时间 Unix 秒，供 Agent 校时 | [EN] Master time in Unix seconds for clock alignment
+  string agent_id = 1; // 确认的 Agent 标识 | [EN] Confirmed agent identifier
+  PolicyUpdate policy = 2; // 当前生效策略，未发布过策略时为空 | [EN] Active policy, absent when none has been published
+  int64 server_time_unix = 3; // Master 时间 Unix 秒，供 Agent 校时 | [EN] Master time in Unix seconds for clock alignment
 }
 
 // ---- 心跳 | Heartbeat ----
@@ -79,15 +99,15 @@ message RegisterResponse {
 // 心跳请求：周期上报在线状态、待处理告警数与已应用策略版本
 // [EN] Heartbeat request: periodically reports presence, pending alert count and applied policy version
 message HeartbeatRequest {
-  string agent_id = 1;               // 上报的 Agent | [EN] Reporting agent
-  uint32 alert_count = 2;            // Agent 本地累计告警数 | [EN] Local cumulative alert count
-  uint64 policy_version = 3;         // 当前已应用的策略版本，0 表示未应用 | [EN] Applied policy version, 0 when none
+  string agent_id = 1; // 上报的 Agent | [EN] Reporting agent
+  uint32 alert_count = 2; // Agent 本地累计告警数 | [EN] Local cumulative alert count
+  uint64 policy_version = 3; // 当前已应用的策略版本，0 表示未应用 | [EN] Applied policy version, 0 when none
 }
 
 // 心跳响应：只回 Master 时间，策略更新通过 PolicyUpdate 主动推送
 // [EN] Heartbeat response: returns only Master time; policy changes are pushed via PolicyUpdate
 message HeartbeatResponse {
-  int64 server_time_unix = 1;        // Master 时间 Unix 秒 | [EN] Master time in Unix seconds
+  int64 server_time_unix = 1; // Master 时间 Unix 秒 | [EN] Master time in Unix seconds
 }
 
 // ---- 告警 | Alert ----
@@ -96,23 +116,23 @@ message HeartbeatResponse {
 // [EN] One alert wrapped by the agent after local detection and response; alert_uuid is the idempotency key
 // for retransmission
 message AlertItem {
-  string alert_uuid = 1;             // Agent 生成的唯一标识，重传时保持不变 | [EN] Agent-generated unique id, stable across retries
-  Severity severity = 2;             // 严重级别 | [EN] Severity
-  string category = 3;               // 告警分类（文件 / 进程 / 网络等）| [EN] Category such as file, process or network
-  string title = 4;                  // 告警标题 | [EN] Alert title
-  string detail = 5;                 // 告警详情，含进程与操作线索 | [EN] Details including process and action clues
-  int64 occurred_at_unix = 6;        // 发生时间 Unix 秒，重传时保持原值 | [EN] Occurrence time in Unix seconds, preserved on retry
-  string dedup_key = 7;              // 去重键，同一事件的重复上报据此合并 | [EN] Dedup key used to merge repeated reports
-  string auto_action = 8;            // 本地自动处置结果摘要 | [EN] Summary of local automatic response actions
-  repeated string attack = 9;        // MITRE ATT&CK 技术编号（如 T1490 / T1486）| [EN] MITRE ATT&CK technique IDs
+  string alert_uuid = 1; // Agent 生成的唯一标识，重传时保持不变 | [EN] Agent-generated unique id, stable across retries
+  Severity severity = 2; // 严重级别 | [EN] Severity
+  string category = 3; // 告警分类（文件 / 进程 / 网络等）| [EN] Category such as file, process or network
+  string title = 4; // 告警标题 | [EN] Alert title
+  string detail = 5; // 告警详情，含进程与操作线索 | [EN] Details including process and action clues
+  int64 occurred_at_unix = 6; // 发生时间 Unix 秒，重传时保持原值 | [EN] Occurrence time in Unix seconds, preserved on retry
+  string dedup_key = 7; // 去重键，同一事件的重复上报据此合并 | [EN] Dedup key used to merge repeated reports
+  string auto_action = 8; // 本地自动处置结果摘要 | [EN] Summary of local automatic response actions
+  repeated string attack = 9; // MITRE ATT&CK 技术编号（如 T1490 / T1486）| [EN] MITRE ATT&CK technique IDs
 }
 
 // 告警批次：一次上行携带多条告警，单条重试不会影响批次语义
 // [EN] Alert batch: carries multiple alerts in one frame; per-item retries keep batch semantics
 message AlertBatch {
-  string agent_id = 1;               // 上报的 Agent | [EN] Reporting agent
-  repeated AlertItem alerts = 2;     // 本批告警，按发生时间升序 | [EN] Alerts in this batch, oldest first
-  uint64 batch_seq = 3;              // outbox 批次序号，供排障与确认 | [EN] Outbox batch sequence for tracing and acknowledgement
+  string agent_id = 1; // 上报的 Agent | [EN] Reporting agent
+  repeated AlertItem alerts = 2; // 本批告警，按发生时间升序 | [EN] Alerts in this batch, oldest first
+  uint64 batch_seq = 3; // outbox 批次序号，供排障与确认 | [EN] Outbox batch sequence for tracing and acknowledgement
 }
 
 // ---- outbox 确认 | OutboxAck ----
@@ -121,11 +141,11 @@ message AlertBatch {
 // [EN] Outbox acknowledgement: after persisting, the Master acks by UUID so the agent can drop local
 // queue rows; duplicates are acknowledged too
 message OutboxAck {
-  string agent_id = 1;                  // 确认的 Agent | [EN] Acknowledged agent
-  repeated string alert_uuids = 2;      // 已入库或已去重的告警标识 | [EN] Alert ids persisted or deduplicated
-  repeated string audit_uuids = 3;      // 已归并的审计标识 | [EN] Audit ids merged
-  repeated string command_ids = 4;      // 已处理结果的命令标识 | [EN] Command ids whose results were handled
-  int64 server_time_unix = 5;           // Master 时间 Unix 秒 | [EN] Master time in Unix seconds
+  string agent_id = 1; // 确认的 Agent | [EN] Acknowledged agent
+  repeated string alert_uuids = 2; // 已入库或已去重的告警标识 | [EN] Alert ids persisted or deduplicated
+  repeated string audit_uuids = 3; // 已归并的审计标识 | [EN] Audit ids merged
+  repeated string command_ids = 4; // 已处理结果的命令标识 | [EN] Command ids whose results were handled
+  int64 server_time_unix = 5; // Master 时间 Unix 秒 | [EN] Master time in Unix seconds
 }
 
 // ---- 命令结果 | CommandResult ----
@@ -133,13 +153,13 @@ message OutboxAck {
 // 处置命令执行结果：Agent 去重、TTL 与本地护栏校验后回传，nonce 原样带回
 // [EN] Command execution result: sent after the agent's dedup, TTL and local guardrail checks, echoing the nonce
 message CommandResult {
-  string command_id = 1;                // 对应命令标识 | [EN] Command identifier
-  string agent_id = 2;                  // 执行的 Agent | [EN] Executing agent
-  bool success = 3;                     // 是否执行成功 | [EN] Whether execution succeeded
-  string result = 4;                    // 成功摘要 | [EN] Success summary
-  string error = 5;                     // 失败原因 | [EN] Failure reason
-  string nonce = 6;                     // 原样带回的一次性 nonce | [EN] Echoed one-time nonce
-  int64 executed_at_unix = 7;           // 执行时间 Unix 秒 | [EN] Execution time in Unix seconds
+  string command_id = 1; // 对应命令标识 | [EN] Command identifier
+  string agent_id = 2; // 执行的 Agent | [EN] Executing agent
+  bool success = 3; // 是否执行成功 | [EN] Whether execution succeeded
+  string result = 4; // 成功摘要 | [EN] Success summary
+  string error = 5; // 失败原因 | [EN] Failure reason
+  string nonce = 6; // 原样带回的一次性 nonce | [EN] Echoed one-time nonce
+  int64 executed_at_unix = 7; // 执行时间 Unix 秒 | [EN] Execution time in Unix seconds
 }
 
 // ---- 审计补传 | AgentAuditBatch ----
@@ -148,8 +168,8 @@ message CommandResult {
 // [EN] Agent audit batch: local audit entries buffered in the SQLite outbox while offline, uploaded after
 // recovery and deduplicated into the Master chain
 message AgentAuditBatch {
-  string agent_id = 1;                  // 上报的 Agent | [EN] Reporting agent
-  repeated AgentAuditItem items = 2;    // 本批审计条目 | [EN] Audit items in this batch
+  string agent_id = 1; // 上报的 Agent | [EN] Reporting agent
+  repeated AgentAuditItem items = 2; // 本批审计条目 | [EN] Audit items in this batch
 }
 
 // ---- 策略回执 | PolicyAck ----
@@ -158,10 +178,10 @@ message AgentAuditBatch {
 // [EN] Policy application acknowledgement: the agent reports the result after validating and hot-reloading
 // the policy, with a reason on failure
 message PolicyAck {
-  string agent_id = 1;               // 回报的 Agent | [EN] Reporting agent
-  uint64 policy_version = 2;         // 回执对应的策略版本 | [EN] Policy version this acknowledgement refers to
-  bool success = 3;                  // 是否应用成功 | [EN] Whether the policy was applied
-  string error = 4;                  // 失败原因，成功时为空 | [EN] Failure reason, empty on success
+  string agent_id = 1; // 回报的 Agent | [EN] Reporting agent
+  uint64 policy_version = 2; // 回执对应的策略版本 | [EN] Policy version this acknowledgement refers to
+  bool success = 3; // 是否应用成功 | [EN] Whether the policy was applied
+  string error = 4; // 失败原因，成功时为空 | [EN] Failure reason, empty on success
 }
 
 // ---- 策略下发 | PolicyUpdate ----
@@ -169,9 +189,9 @@ message PolicyAck {
 // 策略下发：内容带版本与摘要，Agent 按摘要判断是否需要热加载
 // [EN] Policy update: content carries a version and digest so the agent can decide whether to hot-reload
 message PolicyUpdate {
-  uint64 version = 1;                // 策略版本号 | [EN] Policy version
-  string content_hash = 2;           // 内容 SHA-256 摘要 | [EN] SHA-256 digest of the content
-  string content = 3;                // 策略原文（YAML）| [EN] Raw policy content, YAML
+  uint64 version = 1; // 策略版本号 | [EN] Policy version
+  string content_hash = 2; // 内容 SHA-256 摘要 | [EN] SHA-256 digest of the content
+  string content = 3; // 策略原文（YAML）| [EN] Raw policy content, YAML
 }
 
 // ##############################################################################################################

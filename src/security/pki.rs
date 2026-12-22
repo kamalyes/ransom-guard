@@ -627,13 +627,22 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             fs::create_dir_all(&dir)
                 .map_err(|e| format!("创建目录 {} 失败: {e}", dir.display()))?;
             let ca = generate_ca("RansomGuard CA", 3650)?;
-            let server_name = crate::app::args::flag_value(args, "--server-name")
+            let server_names = crate::app::args::flag_value(args, "--server-name")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "localhost".to_string());
             let mut dns = vec!["localhost".to_string()];
-            if !server_name.eq_ignore_ascii_case("localhost") {
-                dns.push(server_name);
+            for server_name in server_names
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if !dns
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(server_name))
+                {
+                    dns.push(server_name.to_string());
+                }
             }
             let ips = vec![
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
