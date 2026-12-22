@@ -66,7 +66,7 @@ export function EmptyState({
   )
 }
 
-/** 汇总条：可点击筛选的统计格，参考 共享 UI 组件 SummaryStrip */
+/** 汇总条：可点击筛选的统计格，支持选中态与筛选 */
 export interface SummaryStripItem {
   key: string
   label: ReactNode
