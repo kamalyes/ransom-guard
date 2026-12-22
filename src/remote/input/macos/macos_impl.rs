@@ -305,10 +305,6 @@ impl MouseControllable for Enigo {
                 CGEventType::OtherMouseDown,
                 Some(MOUSE_EVENT_BUTTON_NUMBER_FORWARD),
             ),
-            _ => {
-                log::info!("Unsupported button {:?}", button);
-                return Ok(());
-            }
         };
         // A real click gives its down, drags and up one shared, fresh event number.
         // Left at 0, input methods in some apps (e.g. Korean in KakaoTalk or Claude
@@ -353,10 +349,6 @@ impl MouseControllable for Enigo {
                 CGEventType::OtherMouseUp,
                 Some(MOUSE_EVENT_BUTTON_NUMBER_FORWARD),
             ),
-            _ => {
-                log::info!("Unsupported button {:?}", button);
-                return;
-            }
         };
         let dest = CGPoint::new(current_x as f64, current_y as f64);
         if let Some(src) = self.event_source.as_ref() {

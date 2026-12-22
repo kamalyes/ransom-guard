@@ -224,7 +224,6 @@ struct ShellProc {
 
 struct MediaTask {
     session_id: String,
-    kind: RemoteMediaKind,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
 }
@@ -420,7 +419,6 @@ impl AgentToolkit {
             key,
             MediaTask {
                 session_id: req.session_id.clone(),
-                kind,
                 stop,
                 child: child_slot,
             },

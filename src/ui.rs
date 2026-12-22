@@ -6484,12 +6484,12 @@ impl RansomGuardApp {
         if open_dir {
             let dir = crate::config::config_dir().join("forensics");
             let _ = std::fs::create_dir_all(&dir);
-            crate::platform::reveal_path(&dir.display().to_string());
+            let _ = crate::platform::reveal_path(&dir.display().to_string());
         }
         if open_recovered {
             let dir = crate::config::config_dir().join("forensics").join("recovered");
             let _ = std::fs::create_dir_all(&dir);
-            crate::platform::reveal_path(&dir.display().to_string());
+            let _ = crate::platform::reveal_path(&dir.display().to_string());
         }
         if retry {
             let shared = self.shared.clone();
@@ -11501,7 +11501,7 @@ impl RansomGuardApp {
                             egui::pos2(rect.left(), y),
                             egui::pos2(rect.right(), y),
                         ],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 7)),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 7)),
                     );
                     y += 3.0;
                 }
@@ -11620,7 +11620,7 @@ impl RansomGuardApp {
                                         Color32::from_rgba_unmultiplied(16, 18, 24, 235)
                                     })
                                     .stroke(Stroke::new(
-                                        1.0,
+                                        1.0_f32,
                                         if *hit {
                                             Color32::from_rgba_unmultiplied(255, 60, 85, 150)
                                         } else {
@@ -11654,7 +11654,7 @@ impl RansomGuardApp {
                             let col_w = cols[0].available_width();
                             egui::Frame::none()
                                 .fill(card_bg)
-                                .stroke(Stroke::new(1.0, card_line))
+                                .stroke(Stroke::new(1.0_f32, card_line))
                                 .rounding(Rounding::same(12.0))
                                 .inner_margin(egui::Margin::same(12.0 * k))
                                 .show(&mut cols[0], |ui| {
@@ -11745,7 +11745,7 @@ impl RansomGuardApp {
                                 });
                             egui::Frame::none()
                                 .fill(card_bg)
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 110)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 110)))
                                 .rounding(Rounding::same(12.0))
                                 .inner_margin(egui::Margin::same(12.0 * k))
                                 .show(&mut cols[1], |ui| {
@@ -11799,7 +11799,7 @@ impl RansomGuardApp {
                                             ui.painter().circle_stroke(
                                                 r.center(),
                                                 6.0 * k,
-                                                Stroke::new(1.2, col),
+                                                Stroke::new(1.2_f32, col),
                                             );
                                             if *ok {
                                                 ui.painter().circle_filled(r.center(), 3.0 * k, col);
@@ -12439,7 +12439,7 @@ impl RansomGuardApp {
                     ui.painter().line_segment(
                         [r.left_bottom(), r.right_bottom()],
                         Stroke::new(
-                            1.5,
+                            1.5_f32,
                             Color32::from_rgba_unmultiplied(255, 59, 92, (55.0 + pulse * 75.0) as u8),
                         ),
                     );
@@ -17643,7 +17643,7 @@ fn horror_ambience(ui: &egui::Ui, rect: egui::Rect, risk: u8) {
                     egui::pos2(rect.left(), rect.top() + step),
                     egui::pos2(rect.right(), rect.top() + step),
                 ],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(6, 1, 4, a)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(6, 1, 4, a)),
             );
         }
         step += 2.0;
@@ -17661,7 +17661,7 @@ fn horror_ambience(ui: &egui::Ui, rect: egui::Rect, risk: u8) {
                     egui::pos2(rect.left(), rect.top() + y),
                     egui::pos2(rect.right(), rect.top() + y),
                 ],
-                Stroke::new(1.0, with_alpha(c_accent(), a)),
+                Stroke::new(1.0_f32, with_alpha(c_accent(), a)),
             );
         }
         y += 2.0;
@@ -17676,7 +17676,7 @@ fn horror_ambience(ui: &egui::Ui, rect: egui::Rect, risk: u8) {
                     egui::pos2(rect.left(), rect.bottom() - y),
                     egui::pos2(rect.right(), rect.bottom() - y),
                 ],
-                Stroke::new(1.0, with_alpha(c_red(), a)),
+                Stroke::new(1.0_f32, with_alpha(c_red(), a)),
             );
         }
         y += 2.0;
@@ -17685,7 +17685,7 @@ fn horror_ambience(ui: &egui::Ui, rect: egui::Rect, risk: u8) {
     if risk >= 60 {
         let pulse = ((t * 2.1).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
         let line = Color32::from_rgba_unmultiplied(255, 59, 92, (30.0 + pulse * 45.0) as u8);
-        p.rect_stroke(rect.shrink(1.0), Rounding::same(0.0), Stroke::new(1.0, line));
+        p.rect_stroke(rect.shrink(1.0), Rounding::same(0.0), Stroke::new(1.0_f32, line));
         draw_hazard_stripes(&p, rect, t);
     }
 }
@@ -17708,7 +17708,7 @@ fn draw_hazard_stripes(p: &egui::Painter, rect: egui::Rect, t: f32) {
                 egui::pos2(x, top),
                 egui::pos2(x + h, top + h),
             ],
-            Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 77, 106, 70)),
+            Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(255, 77, 106, 70)),
         );
         x += step;
     }

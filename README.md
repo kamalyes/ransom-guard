@@ -25,7 +25,7 @@
 - **Windows 全盘防护**：默认监控所有本地固定磁盘，盘根自动拆分为顶层数据目录并跳过 Windows / 回收站 / 恢复分区 / 浏览器缓存与构建产物，既覆盖全盘又避免事件风暴；设置页提供「全盘监控」一键填入；服务、7045 事件与 GPU 采样 15 秒低频缓存，2 秒采集循环不被重查询拖慢；通过 `NtSuspendProcess` 支持真实挂起 / 恢复；保险箱与监控路径统一分隔符与大小写
 - **可解释的攻击链**：内置事件关联流水线，把「进程落地 → 持久化 → 外联 → 加密」串成可视化事件流向
 - **真正能看的安全大屏**：深色石板风界面、全屏实时大屏、未处理严重告警全屏红色预警锁定，还有一只会暴走的小守卫
-- **双平台完整交付**：图形化安装向导、开机自启后台守护、看门狗自愈、Windows / macOS 开箱即用
+- **双平台完整交付**：命令行安装脚本、开机自启后台守护、看门狗自愈、Windows / macOS 开箱即用
 - **类 EDR 自我防护 + 离线授权码**：安装后程序包与自启配置不可被其它应用删除 / 卸载 / 篡改，卸载与关闭防护需校验本机 Ed25519 签名授权码
 - **面向集群的架构骨架**：Agent / Master / Control / 远程面板，Agent 出站连接，前端只访问 Control
 
@@ -38,7 +38,7 @@
 2. 安装
    - **macOS**：解压后把 `Ransom Guard.app` 拖进「应用程序」；未签名包首次打开请右键 → 打开，或执行
      `xattr -dr com.apple.quarantine "/Applications/Ransom Guard.app"` 后再双击
-   - **Windows**：解压后运行 `ransom-guard-setup.exe`，按向导选择安装位置与开机自启
+   - **Windows**：解压后运行 `install-windows.cmd`，按提示安装并注册开机自启
 3. 打开应用，跟着「新手引导」走完 5 步即可开始防护：总览 → 蜜罐诱饵 → 告警中心 → 活动监视 → 设置
 
 > 首次启动会自动弹出 5 步引导（自动切换页面），完成或跳过后不再打扰；想重看请到「防护设置 → 重新查看新手引导」
@@ -273,7 +273,6 @@ cargo build --release --bins
 | 可执行文件 | 用途 |
 |---|---|
 | `ransom-guard` | 主程序（GUI / `--daemon` 守护 / CLI 诊断 / `--mode panel` 远程面板 / `--mode agent` 端侧守护 / `--mode tunnel-edge` 隧道边缘） |
-| `ransom-guard-setup` | 图形化安装向导 |
 | `ransom-guard-master` / `ransom-guard-control` | 集群角色 |
 | `ransom-guard-demo-cluster` | 一键集群演练 |
 
@@ -298,22 +297,22 @@ cargo xwin build --release --target x86_64-pc-windows-msvc --bins
 
 发布包位于 `dist/`：
 
-- `dist/RansomGuard-0.2.0-Windows-x64.zip` —— 含 `ransom-guard.exe`、`ransom-guard-setup.exe`、规则与安装脚本
-- `dist/RansomGuard-0.2.0-macOS-arm64.zip` —— 含 `Ransom Guard.app`、`Ransom Guard Installer.app` 与集群组件（Apple Silicon）
+- `dist/RansomGuard-0.2.0-Windows-x64.zip` —— 含 `ransom-guard.exe`、规则与安装脚本
+- `dist/RansomGuard-0.2.0-macOS-arm64.zip` —— 含 `Ransom Guard.app` 与集群组件（Apple Silicon）
 - `dist/RansomGuard-0.2.0-macOS-x64.zip` —— 同上，Intel Mac 版本
 
 三平台一条命令重打包：`bash scripts/package-release.sh`（macOS arm64 / macOS x64 / Windows x64 交叉编译并生成 zip）
 
 ## 安装与后台保活
 
-### 图形化安装向导
+### 命令行安装脚本
 
-- **Windows**：运行 `ransom-guard-setup.exe` → 选择安装位置与开机自启 → 开始安装；安装到 `C:\Program Files\RansomGuard`，注册 SYSTEM 计划任务 `RansomGuard`（`--watchdog --daemon`，失败重启）并创建开始菜单快捷方式
-- **macOS**：双击 `Ransom Guard Installer.app` → 按向导安装到 `/Applications/Ransom Guard.app`；注册 `/Library/LaunchDaemons/com.kamalyes.ransom-guard.plist`（`KeepAlive=true`，`--watchdog --daemon`）
+- **Windows**：运行 `install-windows.cmd`（或管理员 PowerShell 执行 `install-windows.ps1`），安装到 `C:\Program Files\RansomGuard`，注册 SYSTEM 计划任务 `RansomGuard`（`--watchdog --daemon`，失败重启）并创建开始菜单快捷方式
+- **macOS**：执行 `install-macos.sh`，安装到 `/Applications/Ransom Guard.app`，注册 `/Library/LaunchDaemons/com.kamalyes.ransom-guard.plist`（`KeepAlive=true`，`--watchdog --daemon`）
 
 > 后台守护的开机自启由安装脚本注册，升级覆盖安装会重新写入并立即拉起，所以升级后依旧开机即自启；桌面界面另由「登录后自动打开界面」控制（默认开启，macOS 写 `~/Library/LaunchAgents/com.kamalyes.ransom-guard.gui.plist`，Windows 写 `HKCU\...\Run`），应用内升级结束后也会延时自动拉起界面
 
-也可直接使用 `scripts/` 下的命令行脚本（`install-windows.ps1` / `install-windows.cmd` / `install-macos.sh` 及对应卸载脚本；卸载默认保留配置与取证数据，`-PurgeData` / `--purge` 可一并清理）
+卸载脚本：`uninstall-windows.ps1` / `uninstall-macos.sh`（卸载默认保留配置与取证数据，`-PurgeData` / `--purge` 可一并清理）
 
 ### 自我防护与卸载授权
 

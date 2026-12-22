@@ -61,7 +61,7 @@ pub fn plugin(key: &str) -> Option<&'static Plugin> {
 }
 
 /// 当前是否已授权某插件；免费插件恒为 true
-pub fn enabled(settings: &Settings, key: &str) -> bool {
+pub fn enabled(_settings: &Settings, key: &str) -> bool {
     if plugin(key).map(|p| p.free).unwrap_or(false) {
         return true;
     }

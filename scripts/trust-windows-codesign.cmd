@@ -29,5 +29,5 @@ for /f "tokens=*" %%i in ('powershell -NoProfile -Command "(Get-PfxCertificate -
 echo.
 echo 完成：已信任 RansomGuard 自签代码签名证书
 if defined THUMB echo 证书指纹: %THUMB%
-echo 之后运行 ransom-guard-setup.exe 或 install-windows.cmd 将不再提示未知发布者
+echo 之后运行 install-windows.cmd 将不再提示未知发布者
 pause

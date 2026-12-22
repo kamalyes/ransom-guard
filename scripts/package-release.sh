@@ -12,7 +12,6 @@ BUILD=1
 [[ "${1:-}" == "--no-build" ]] && BUILD=0
 
 MAC_APP="Ransom Guard.app"
-INSTALLER_APP="Ransom Guard Installer.app"
 CLUSTER_BINS=(ransom-guard-master ransom-guard-control ransom-guard-demo-cluster)
 
 if [[ "$BUILD" == "1" ]]; then
@@ -95,9 +94,6 @@ stage_mac() {
     echo "警告: 未找到 ESF helper，先运行 scripts/build-esf-macos.sh"
   fi
 
-  make_app_bundle "$out/$INSTALLER_APP" "Ransom Guard Installer" "ransom-guard-setup" "com.kamalyes.ransom-guard-installer"
-  cp "$bin_dir/ransom-guard-setup" "$out/$INSTALLER_APP/Contents/MacOS/ransom-guard-setup"
-
   local mac_identity="${RANSOM_GUARD_MAC_IDENTITY:--}"
   if [[ -f "$out/$MAC_APP/Contents/MacOS/RansomGuardESF" ]]; then
     # helper 已由 build-esf-macos.sh 单独签名；不能再被 --deep 重签，否则会丢失 entitlement
@@ -107,7 +103,6 @@ stage_mac() {
     codesign --force --deep --sign "$mac_identity" "$out/$MAC_APP" >/dev/null 2>&1 \
       || echo "警告: 主应用签名失败"
   fi
-  codesign --force --deep --sign "$mac_identity" "$out/$INSTALLER_APP" >/dev/null 2>&1 || echo "警告: 安装器签名失败"
 
   rm -f "$zip"
   (cd "$(dirname "$out")" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$zip")
@@ -120,7 +115,7 @@ stage_windows() {
   echo "==> 打包 $out"
   rm -rf "$out"
   mkdir -p "$out"
-  cp "$bin_dir"/ransom-guard.exe "$bin_dir"/ransom-guard-setup.exe "$out/"
+  cp "$bin_dir"/ransom-guard.exe "$out/"
   for b in "${CLUSTER_BINS[@]}"; do
     cp "$bin_dir/$b.exe" "$out/"
   done

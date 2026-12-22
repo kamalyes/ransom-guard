@@ -149,7 +149,6 @@ struct RemoteAccessEntry {
 #[derive(Clone, Debug)]
 struct RemoteShellBuffer {
     session_id: String,
-    agent_id: String,
     data: Vec<u8>,
     eof: bool,
     error: String,
@@ -3148,19 +3147,12 @@ impl SharedState {
             return Err(StateError::invalid("远程终端打开结果缺少 request_id"));
         }
         let mut inner = self.inner.lock().unwrap();
-        let agent_id = inner
-            .remote_sessions
-            .iter()
-            .find(|s| s.session_id == opened.session_id)
-            .map(|s| s.agent_id.clone())
-            .unwrap_or_default();
         if opened.success {
             bounded_insert(
                 &mut inner.remote_shells,
                 shell_id.clone(),
                 RemoteShellBuffer {
                     session_id: opened.session_id.clone(),
-                    agent_id,
                     data: Vec::new(),
                     eof: false,
                     error: String::new(),

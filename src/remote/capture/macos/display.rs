@@ -4,6 +4,7 @@ use super::ffi::*;
 #[repr(C)]
 pub struct Display(u32);
 
+#[allow(dead_code)]
 impl Display {
     pub fn primary() -> Display {
         Display(unsafe { CGMainDisplayID() })

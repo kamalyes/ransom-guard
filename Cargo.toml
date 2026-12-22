@@ -63,6 +63,9 @@ tonic-build = "0.12"
 pbjson-build = "0.7"
 protoc-bin-vendored = "3"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
+
 [profile.release]
 opt-level = 2
 lto = "thin"
