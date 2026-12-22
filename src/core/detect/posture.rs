@@ -11,7 +11,8 @@ use super::posture_policy::{self, PostureRule};
 
 /// 生成自检项（纯函数，使用当前加载的策略，便于单元测试）
 pub(crate) fn build_checks(posture: &SystemPosture, snap: &Snapshot) -> Vec<CheckItem> {
-    build_checks_with_policy(posture, snap, posture_policy::policy())
+    let policy = posture_policy::policy();
+    build_checks_with_policy(posture, snap, policy.as_ref())
 }
 
 /// 按指定策略生成自检项

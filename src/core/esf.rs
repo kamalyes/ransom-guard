@@ -633,7 +633,7 @@ fn handle_auth(
     let is_exec = action_l.contains("exec");
     let decision = if is_exec {
         let policy = signature_policy::policy();
-        decide_exec_with_sig(&settings, policy, pid, path, signing)
+        decide_exec_with_sig(&settings, policy.as_ref(), pid, path, signing)
     } else {
         file_guard::decide(&settings, pid, action, path, target)
     };
@@ -822,7 +822,7 @@ fn handle_mmap(shared: &Arc<Mutex<Shared>>, pid: u32, path: &str) {
         .and_then(|n| n.to_str())
         .unwrap_or(path);
     let policy = signature_policy::policy();
-    let finding = rules_signature::check_path(policy, pid, name, path);
+    let finding = rules_signature::check_path(policy.as_ref(), pid, name, path);
     let path_l = path.to_ascii_lowercase();
     let suspicious_dir = path_l.starts_with("/tmp/")
         || path_l.starts_with("/private/tmp/")
@@ -898,11 +898,12 @@ fn handle_exec(
 
     // 1) 代码签名策略判定（macOS；优先使用事件自带签名信息）
     let policy = signature_policy::policy();
-    let sig_finding = rules_signature::check_path_with_sig(policy, pid, &name, path, signing);
+    let sig_finding =
+        rules_signature::check_path_with_sig(policy.as_ref(), pid, &name, path, signing);
 
     // 2) 命令行特征规则
     let mut cmd_hits: Vec<(Severity, String, Vec<String>)> = Vec::new();
-    for rule in registry::command_rules() {
+    for rule in registry::command_rules().iter() {
         if cmd_l.contains(&rule.pattern) {
             cmd_hits.push((rule.severity, rule.title.clone(), rule.attack.clone()));
         }

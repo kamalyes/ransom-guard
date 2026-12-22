@@ -6,14 +6,14 @@
 //! 使用内嵌默认策略兜底（默认放行，不产生误报）。
 
 use std::fs;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use serde::Deserialize;
 
 use crate::model::{CodeSignature, Severity};
 
-use super::registry::discovered_rules_dir;
+use super::registry::{discovered_rules_dir, file_fingerprint, DirFingerprint};
 use super::schema::{normalize_attack, parse_severity};
 
 /// 策略动作
@@ -323,105 +323,180 @@ struct RawRule {
 }
 
 struct PolicyState {
-    policy: SignaturePolicy,
+    policy: Arc<SignaturePolicy>,
     errors: Vec<String>,
     files_loaded: usize,
+    fingerprint: DirFingerprint,
 }
 
 const DEFAULT_POLICY_YAML: &str = include_str!("../../../rules/signature/macos.yaml");
 
-static POLICY: OnceLock<PolicyState> = OnceLock::new();
+static POLICY: RwLock<Option<Arc<PolicyState>>> = RwLock::new(None);
 
-/// 当前生效的签名策略
-pub fn policy() -> &'static SignaturePolicy {
-    &state().policy
+/// 当前生效的签名策略 / Current effective signature policy
+pub fn policy() -> Arc<SignaturePolicy> {
+    current().policy.clone()
 }
 
 /// 策略加载错误（外置文件解析失败等）
-pub fn errors() -> &'static [String] {
-    &state().errors
+pub fn errors() -> Vec<String> {
+    current().errors.clone()
 }
 
 /// 外置策略文件加载数量（0 表示使用内嵌默认策略）
 pub fn files_loaded() -> usize {
-    state().files_loaded
+    current().files_loaded
 }
 
-fn state() -> &'static PolicyState {
-    POLICY.get_or_init(load_policy)
+/// 强制重新加载签名策略，外置策略全部失效时保留上一版
+pub fn reload() -> Result<usize, String> {
+    let mut guard = POLICY.write().unwrap();
+    let loaded = reload_from_dir(guard.as_deref())?;
+    let count = loaded.policy.rules.len();
+    *guard = Some(Arc::new(loaded));
+    Ok(count)
 }
 
-fn load_policy() -> PolicyState {
-    if let Some(dir) = discovered_rules_dir() {
-        let pdir = dir.join("signature");
-        if pdir.is_dir() {
-            let mut files = Vec::new();
-            if let Ok(entries) = fs::read_dir(&pdir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && is_yaml(&path) {
-                        files.push(path);
-                    }
+/// 策略文件变化时热加载，未变化返回 None
+pub fn reload_if_changed() -> Option<Result<usize, String>> {
+    let current = current();
+    let dir = discovered_rules_dir();
+    let fingerprint = fingerprint_for(dir.as_deref());
+    if fingerprint == current.fingerprint {
+        return None;
+    }
+    Some(reload())
+}
+
+fn current() -> Arc<PolicyState> {
+    if let Some(loaded) = POLICY.read().unwrap().clone() {
+        return loaded;
+    }
+    let mut guard = POLICY.write().unwrap();
+    if let Some(loaded) = guard.clone() {
+        return loaded;
+    }
+    let loaded = Arc::new(load_policy_state(discovered_rules_dir().as_deref()));
+    *guard = Some(loaded.clone());
+    loaded
+}
+
+fn reload_from_dir(existing: Option<&PolicyState>) -> Result<PolicyState, String> {
+    let dir = discovered_rules_dir();
+    let loaded = load_policy_state(dir.as_deref());
+    let external_present = dir
+        .as_deref()
+        .map(|d| !signature_files(d).is_empty())
+        .unwrap_or(false);
+    if external_present
+        && loaded.files_loaded == 0
+        && existing.map(|old| old.files_loaded > 0).unwrap_or(false)
+    {
+        let detail = if loaded.errors.is_empty() {
+            "没有可解析的签名策略文件".to_string()
+        } else {
+            loaded.errors.join("；")
+        };
+        return Err(format!("签名策略热加载失败，保留当前策略: {detail}"));
+    }
+    Ok(loaded)
+}
+
+fn signature_files(dir: &Path) -> Vec<PathBuf> {
+    let pdir = dir.join("signature");
+    let mut files = Vec::new();
+    if pdir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&pdir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && is_yaml(&path) {
+                    files.push(path);
                 }
             }
-            files.sort();
-            if !files.is_empty() {
-                let mut rules = Vec::new();
-                let mut default_action: Option<Action> = None;
-                let mut errors = Vec::new();
-                let mut loaded = 0usize;
-                for file in files {
-                    match fs::read_to_string(&file) {
-                        Ok(text) => match parse_policy_parts(&text) {
-                            Ok((action, parsed)) => {
-                                loaded += 1;
-                                if default_action.is_none() {
-                                    default_action = action;
-                                }
-                                rules.extend(parsed);
+        }
+    }
+    files.sort();
+    files
+}
+
+fn fingerprint_for(dir: Option<&Path>) -> DirFingerprint {
+    let Some(dir) = dir else {
+        return DirFingerprint::default();
+    };
+    let files = signature_files(dir);
+    if files.is_empty() {
+        return DirFingerprint::default();
+    }
+    DirFingerprint {
+        dir: Some(dir.to_path_buf()),
+        files: files.iter().map(|p| file_fingerprint(p)).collect(),
+    }
+}
+
+fn load_policy_state(dir: Option<&Path>) -> PolicyState {
+    let fingerprint = fingerprint_for(dir);
+    if let Some(dir) = dir {
+        let files = signature_files(dir);
+        if !files.is_empty() {
+            let mut rules = Vec::new();
+            let mut default_action: Option<Action> = None;
+            let mut errors = Vec::new();
+            let mut loaded = 0usize;
+            for file in files {
+                match fs::read_to_string(&file) {
+                    Ok(text) => match parse_policy_parts(&text) {
+                        Ok((action, parsed)) => {
+                            loaded += 1;
+                            if default_action.is_none() {
+                                default_action = action;
                             }
-                            Err(e) => errors.push(format!("{}: {e}", file.display())),
-                        },
-                        Err(e) => errors.push(format!("读取 {} 失败: {e}", file.display())),
-                    }
+                            rules.extend(parsed);
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", file.display())),
+                    },
+                    Err(e) => errors.push(format!("读取 {} 失败: {e}", file.display())),
                 }
-                if loaded > 0 {
-                    return PolicyState {
-                        policy: SignaturePolicy {
-                            default_action: default_action.unwrap_or(Action::Allow),
-                            rules,
-                        },
-                        errors,
-                        files_loaded: loaded,
-                    };
-                }
-                // 外置策略全部解析失败时回退内嵌默认策略，并保留错误用于诊断
-                let fallback = parse_policy_document(DEFAULT_POLICY_YAML)
-                    .unwrap_or(SignaturePolicy {
-                        default_action: Action::Allow,
-                        rules: Vec::new(),
-                    });
+            }
+            if loaded > 0 {
                 return PolicyState {
-                    policy: fallback,
+                    policy: Arc::new(SignaturePolicy {
+                        default_action: default_action.unwrap_or(Action::Allow),
+                        rules,
+                    }),
                     errors,
-                    files_loaded: 0,
+                    files_loaded: loaded,
+                    fingerprint,
                 };
             }
+            // 外置策略全部解析失败时回退内嵌默认策略，并保留错误用于诊断
+            let fallback = parse_policy_document(DEFAULT_POLICY_YAML)
+                .unwrap_or(SignaturePolicy {
+                    default_action: Action::Allow,
+                    rules: Vec::new(),
+                });
+            return PolicyState {
+                policy: Arc::new(fallback),
+                errors,
+                files_loaded: 0,
+                fingerprint,
+            };
         }
     }
     match parse_policy_document(DEFAULT_POLICY_YAML) {
         Ok(policy) => PolicyState {
-            policy,
+            policy: Arc::new(policy),
             errors: Vec::new(),
             files_loaded: 0,
+            fingerprint,
         },
         Err(e) => PolicyState {
-            policy: SignaturePolicy {
+            policy: Arc::new(SignaturePolicy {
                 default_action: Action::Allow,
                 rules: Vec::new(),
-            },
+            }),
             errors: vec![e],
             files_loaded: 0,
+            fingerprint,
         },
     }
 }
@@ -509,6 +584,44 @@ mod tests {
             is_platform: false,
             is_adhoc: false,
         }
+    }
+
+    #[test]
+    fn external_policy_loads_and_fingerprint_tracks_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ransom-guard-signature-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pdir = dir.join("signature");
+        fs::create_dir_all(&pdir).unwrap();
+        let doc = |title: &str| {
+            format!(
+                r#"
+version: 1
+default_action: allow
+rules:
+  - type: team_id
+    value: "TEAM1"
+    action: deny
+    title: "{title}"
+"#
+            )
+        };
+        fs::write(pdir.join("macos.yaml"), doc("拒绝团队一")).unwrap();
+        let first = load_policy_state(Some(&dir));
+        assert_eq!(first.files_loaded, 1);
+        assert_eq!(first.policy.rules.len(), 1);
+        assert_eq!(first.policy.rules[0].title, "拒绝团队一");
+
+        fs::write(pdir.join("macos.yaml"), doc("拒绝团队二")).unwrap();
+        let second = load_policy_state(Some(&dir));
+        assert_eq!(second.policy.rules[0].title, "拒绝团队二");
+        assert_ne!(first.fingerprint, second.fingerprint);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,16 +1,18 @@
 //! 规则注册与加载 / Rule registry and loading
 //!
-//! 规则从外置 `rules/` 目录按需加载，不内嵌进二进制，便于离线更新并降低误报
+//! 规则从外置 `rules/` 目录按需加载，不内嵌进二进制，便于离线更新并降低误报；
+//! 支持运行期检测文件变化并热加载，解析失败时保留上一版有效规则
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
+use std::time::UNIX_EPOCH;
 
 use crate::constants::paths::RULES_DIR_NAME;
 
 use super::schema::{parse_rules_document, CommandRule};
 
-/// 规则加载状态（用于诊断与界面展示）
+/// 规则加载状态（用于诊断与界面展示）/ Rule loading status for diagnostics and UI
 #[derive(Clone, Debug)]
 pub struct RulesStatus {
     pub dir: Option<PathBuf>,
@@ -19,39 +21,119 @@ pub struct RulesStatus {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug)]
 struct LoadedRules {
-    rules: Vec<CommandRule>,
+    rules: Arc<[CommandRule]>,
     status: RulesStatus,
+    fingerprint: DirFingerprint,
 }
 
-static LOADED: OnceLock<LoadedRules> = OnceLock::new();
+/// 规则目录指纹：用于判断外置规则文件是否发生变化
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirFingerprint {
+    pub dir: Option<PathBuf>,
+    pub files: Vec<(PathBuf, u64, u128)>,
+}
 
-/// 获取当前生效的命令行规则（首次调用时从外置 rules/ 目录解析）
-pub fn command_rules() -> &'static [CommandRule] {
-    &loaded().rules
+pub(crate) fn file_fingerprint(path: &Path) -> (PathBuf, u64, u128) {
+    let meta = fs::metadata(path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (path.to_path_buf(), len, modified)
+}
+
+static LOADED: RwLock<Option<Arc<LoadedRules>>> = RwLock::new(None);
+
+/// 获取当前生效的命令行规则（热加载后返回新版本）
+pub fn command_rules() -> Arc<[CommandRule]> {
+    current().rules.clone()
 }
 
 /// 获取规则加载状态
-pub fn status() -> &'static RulesStatus {
-    &loaded().status
+pub fn status() -> RulesStatus {
+    current().status.clone()
 }
 
-fn loaded() -> &'static LoadedRules {
-    LOADED.get_or_init(|| match discover_rules_dir() {
-        Some(dir) => {
-            let (rules, status) = load_rules_from_dir(&dir);
-            LoadedRules { rules, status }
-        }
+/// 强制重新加载外置命令行规则；全部解析失败时保留上一版有效规则
+pub fn reload() -> Result<RulesStatus, String> {
+    let mut guard = LOADED.write().unwrap();
+    let Some(dir) = discover_rules_dir() else {
+        return Err("未找到外置 rules/ 目录，保留当前规则".into());
+    };
+    let loaded = reload_from_dir(&dir, guard.as_deref())?;
+    let status = loaded.status.clone();
+    *guard = Some(Arc::new(loaded));
+    Ok(status)
+}
+
+/// 文件发生变化时重新加载规则，未变化返回 None
+pub fn reload_if_changed() -> Option<Result<RulesStatus, String>> {
+    let current = current();
+    let fingerprint = match discover_rules_dir() {
+        Some(dir) => fingerprint_rules_dir(&dir),
+        None => DirFingerprint::default(),
+    };
+    if fingerprint == current.fingerprint {
+        return None;
+    }
+    Some(reload())
+}
+
+fn current() -> Arc<LoadedRules> {
+    if let Some(loaded) = LOADED.read().unwrap().clone() {
+        return loaded;
+    }
+    let mut guard = LOADED.write().unwrap();
+    if let Some(loaded) = guard.clone() {
+        return loaded;
+    }
+    let loaded = Arc::new(load_current());
+    *guard = Some(loaded.clone());
+    loaded
+}
+
+fn load_current() -> LoadedRules {
+    match discover_rules_dir() {
+        Some(dir) => load_loaded_from_dir(&dir),
         None => LoadedRules {
-            rules: Vec::new(),
+            rules: Vec::new().into(),
             status: RulesStatus {
                 dir: None,
                 files_loaded: 0,
                 rules_count: 0,
                 errors: vec!["未找到外置 rules/ 目录（可放在程序同目录或通过 RANSOM_GUARD_RULES_DIR 指定）".into()],
             },
+            fingerprint: DirFingerprint::default(),
         },
-    })
+    }
+}
+
+fn load_loaded_from_dir(dir: &Path) -> LoadedRules {
+    let (rules, status) = load_rules_from_dir(dir);
+    LoadedRules {
+        rules: rules.into(),
+        status,
+        fingerprint: fingerprint_rules_dir(dir),
+    }
+}
+
+fn reload_from_dir(dir: &Path, existing: Option<&LoadedRules>) -> Result<LoadedRules, String> {
+    let loaded = load_loaded_from_dir(dir);
+    if loaded.status.files_loaded == 0
+        && existing.map(|old| !old.rules.is_empty()).unwrap_or(false)
+    {
+        let detail = if loaded.status.errors.is_empty() {
+            "没有可解析的规则文件".to_string()
+        } else {
+            loaded.status.errors.join("；")
+        };
+        return Err(format!("规则热加载失败，保留当前规则: {detail}"));
+    }
+    Ok(loaded)
 }
 
 pub(crate) fn discovered_rules_dir() -> Option<PathBuf> {
@@ -77,6 +159,17 @@ fn discover_rules_dir() -> Option<PathBuf> {
         candidates.push(cwd.join(RULES_DIR_NAME));
     }
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn fingerprint_rules_dir(dir: &Path) -> DirFingerprint {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    collect_yaml_files(dir, &mut files, &mut errors);
+    files.sort();
+    DirFingerprint {
+        dir: Some(dir.to_path_buf()),
+        files: files.iter().map(|p| file_fingerprint(p)).collect(),
+    }
 }
 
 fn load_rules_from_dir(dir: &Path) -> (Vec<CommandRule>, RulesStatus) {
@@ -176,6 +269,18 @@ mod tests {
         dir
     }
 
+    fn rule_doc(pattern: &str) -> String {
+        format!(
+            r#"
+version: 1
+command_rules:
+  - pattern: "{pattern}"
+    title: "测试规则"
+    severity: high
+"#
+        )
+    }
+
     #[test]
     fn external_rules_dir_loads_all_rules() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(RULES_DIR_NAME);
@@ -207,19 +312,31 @@ mod tests {
     fn one_bad_file_does_not_drop_valid_rules() {
         let dir = temp_rules_dir("mixed");
         fs::write(dir.join("bad.yaml"), "not: [valid").unwrap();
-        let valid = r#"
-version: 1
-command_rules:
-  - pattern: "evilcmd"
-    title: "测试规则"
-    severity: high
-"#;
-        fs::write(dir.join("good.yaml"), valid).unwrap();
+        fs::write(dir.join("good.yaml"), rule_doc("evilcmd")).unwrap();
         let (rules, status) = load_rules_from_dir(&dir);
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].pattern, "evilcmd");
         assert_eq!(status.files_loaded, 1);
         assert_eq!(status.errors.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_replaces_rules_and_keeps_old_on_invalid() {
+        let dir = temp_rules_dir("reload");
+        fs::write(dir.join("a.yaml"), rule_doc("evilcmd1")).unwrap();
+        let first = load_loaded_from_dir(&dir);
+        assert_eq!(first.rules[0].pattern, "evilcmd1");
+
+        fs::write(dir.join("a.yaml"), rule_doc("evilcmd2")).unwrap();
+        let second = reload_from_dir(&dir, Some(&first)).unwrap();
+        assert_eq!(second.rules[0].pattern, "evilcmd2");
+        assert_ne!(first.fingerprint, second.fingerprint);
+
+        fs::write(dir.join("a.yaml"), "not: [valid").unwrap();
+        let err = reload_from_dir(&dir, Some(&second)).unwrap_err();
+        assert!(err.contains("保留当前规则"));
+        assert_eq!(second.rules[0].pattern, "evilcmd2");
         let _ = fs::remove_dir_all(&dir);
     }
 }

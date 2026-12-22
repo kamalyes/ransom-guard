@@ -20,7 +20,7 @@ pub(super) fn detect_command_rules(
     installer: bool,
 ) {
     // 1) 命令行特征规则（外置 YAML 规则）
-    for rule in registry::command_rules() {
+    for rule in registry::command_rules().iter() {
         if cmd_l.contains(&rule.pattern) {
             push_alert_with_attack(
                 s,

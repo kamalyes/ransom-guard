@@ -138,7 +138,7 @@ pub fn evaluate(s: &mut Shared, snap: &Snapshot, actions: &mut Vec<Action>) {
         let Some(path) = p.executable_path.as_deref() else {
             continue;
         };
-        if let Some(f) = check_path(policy, p.process_id, &p.name, path) {
+        if let Some(f) = check_path(policy.as_ref(), p.process_id, &p.name, path) {
             push_alert_with_attack(
                 s,
                 actions,

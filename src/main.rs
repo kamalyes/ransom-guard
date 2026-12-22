@@ -1040,6 +1040,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for err in detect::signature_policy::errors() {
         eprintln!("签名策略警告: {err}");
     }
+    for err in detect::posture_policy::errors() {
+        eprintln!("自检策略警告: {err}");
+    }
 
     // 审计日志哈希链校验（只读）：通过返回 0，失败返回 1
     if args.iter().any(|a| a == "--verify-audit") {
@@ -1878,6 +1881,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 保险箱托管业务状态同步与自动拉起
             vault::refresh(&s2);
             thread::sleep(Duration::from_secs(2));
+            }
+        });
+    }
+
+    // 外置规则热加载：每 15 秒检查 rules/ 文件变化，成功或失败都写入运行日志
+    {
+        let s2 = shared.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(15));
+            if let Some(reload) = detect::reload_rules_if_changed() {
+                let mut s = s2.lock().unwrap();
+                let summary = format!(
+                    "命令 {} 条 / 自检 {} 条 / 签名 {} 条",
+                    reload.command_rules, reload.posture_rules, reload.signature_rules
+                );
+                if reload.errors.is_empty() {
+                    s.log(format!("规则热加载完成: {summary}"));
+                } else {
+                    s.log(format!(
+                        "规则热加载完成: {summary}（{} 条警告: {}）",
+                        reload.errors.len(),
+                        reload.errors.join("；")
+                    ));
+                }
             }
         });
     }
