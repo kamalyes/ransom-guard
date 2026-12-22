@@ -1,3 +1,4 @@
+import type { BadgeTone } from './labels'
 import { formatDateTime, toNumber } from './format'
 
 export const fmtUnix = (value?: string | number | null) => {
@@ -6,30 +7,30 @@ export const fmtUnix = (value?: string | number | null) => {
   return formatDateTime(new Date(seconds * 1000).toISOString())
 }
 
-export const REMOTE_STATUS: Record<string, { label: string; tone: string }> = {
-  REMOTE_SESSION_STATUS_PENDING_APPROVAL: { label: '待审批', tone: 'badge-warn' },
-  REMOTE_SESSION_STATUS_ACTIVE: { label: '活跃', tone: 'badge-good' },
-  REMOTE_SESSION_STATUS_REJECTED: { label: '已拒绝', tone: 'badge-bad' },
-  REMOTE_SESSION_STATUS_ENDED: { label: '已结束', tone: 'badge-muted' },
-  REMOTE_SESSION_STATUS_EXPIRED: { label: '已过期', tone: 'badge-warn' },
-  REMOTE_SESSION_STATUS_FAILED: { label: '失败', tone: 'badge-bad' },
+export const REMOTE_STATUS: Record<string, { label: string; tone: BadgeTone }> = {
+  REMOTE_SESSION_STATUS_PENDING_APPROVAL: { label: '待审批', tone: 'warn' },
+  REMOTE_SESSION_STATUS_ACTIVE: { label: '活跃', tone: 'good' },
+  REMOTE_SESSION_STATUS_REJECTED: { label: '已拒绝', tone: 'bad' },
+  REMOTE_SESSION_STATUS_ENDED: { label: '已结束', tone: 'muted' },
+  REMOTE_SESSION_STATUS_EXPIRED: { label: '已过期', tone: 'warn' },
+  REMOTE_SESSION_STATUS_FAILED: { label: '失败', tone: 'bad' },
 }
 
-export const SEVERITY: Record<string, { label: string; tone: string }> = {
-  SEVERITY_CRITICAL: { label: '严重', tone: 'badge-bad' },
-  SEVERITY_HIGH: { label: '高危', tone: 'badge-warn' },
-  SEVERITY_MEDIUM: { label: '中危', tone: 'badge-info' },
-  SEVERITY_INFO: { label: '提示', tone: 'badge-muted' },
+export const SEVERITY: Record<string, { label: string; tone: BadgeTone }> = {
+  SEVERITY_CRITICAL: { label: '严重', tone: 'bad' },
+  SEVERITY_HIGH: { label: '高危', tone: 'warn' },
+  SEVERITY_MEDIUM: { label: '中危', tone: 'info' },
+  SEVERITY_INFO: { label: '提示', tone: 'muted' },
 }
 
-export const COMMAND_STATUS: Record<string, { label: string; tone: string }> = {
-  COMMAND_STATUS_PENDING_APPROVAL: { label: '待审批', tone: 'badge-warn' },
-  COMMAND_STATUS_APPROVED: { label: '已批准', tone: 'badge-info' },
-  COMMAND_STATUS_SENT: { label: '已下发', tone: 'badge-info' },
-  COMMAND_STATUS_SUCCEEDED: { label: '成功', tone: 'badge-good' },
-  COMMAND_STATUS_FAILED: { label: '失败', tone: 'badge-bad' },
-  COMMAND_STATUS_REJECTED: { label: '已拒绝', tone: 'badge-bad' },
-  COMMAND_STATUS_EXPIRED: { label: '已过期', tone: 'badge-muted' },
+export const COMMAND_STATUS: Record<string, { label: string; tone: BadgeTone }> = {
+  COMMAND_STATUS_PENDING_APPROVAL: { label: '待审批', tone: 'warn' },
+  COMMAND_STATUS_APPROVED: { label: '已批准', tone: 'info' },
+  COMMAND_STATUS_SENT: { label: '已下发', tone: 'info' },
+  COMMAND_STATUS_SUCCEEDED: { label: '成功', tone: 'good' },
+  COMMAND_STATUS_FAILED: { label: '失败', tone: 'bad' },
+  COMMAND_STATUS_REJECTED: { label: '已拒绝', tone: 'bad' },
+  COMMAND_STATUS_EXPIRED: { label: '已过期', tone: 'muted' },
 }
 
 export const COMMAND_KIND: Record<string, string> = {
@@ -56,13 +57,13 @@ export function accessState(input: {
   accessEnabled?: boolean
   passwordSet?: boolean
   expiresAtUnix?: string | number
-}) {
+}): { label: string; tone: BadgeTone } {
   if (!input.accessEnabled || !input.passwordSet) {
-    return { label: '未启用', tone: 'badge-muted' }
+    return { label: '未启用', tone: 'muted' }
   }
   const expires = toNumber(input.expiresAtUnix)
   if (expires && Date.now() / 1000 >= expires) {
-    return { label: '已过期', tone: 'badge-warn' }
+    return { label: '已过期', tone: 'warn' }
   }
-  return { label: '已启用', tone: 'badge-good' }
+  return { label: '已启用', tone: 'good' }
 }

@@ -1,8 +1,24 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { IconCheck, IconSend, IconX } from '@tabler/icons-react'
 import { toast } from 'sonner'
 import { Select } from '@/components/select'
+import {
+  EmptyState,
+  Field,
+  Panel,
+  PanelHead,
+  SearchInput,
+  Segmented,
+  StatusBadge,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  TableSkeleton,
+} from '@/components/ui'
 import { api } from '@/lib/api'
 import { COMMAND_KIND, COMMAND_STATUS, fmtUnix } from '@/lib/display'
 
@@ -11,6 +27,8 @@ const KIND_OPTIONS = [
   { value: 'block_ip', label: '封禁 IP', params: '{"ip": "203.0.113.10"}' },
   { value: 'collect_forensics', label: '采集取证包', params: '{"duration_secs": 60}' },
 ]
+
+type CommandFilter = 'all' | 'pending' | 'done'
 
 export function CommandsPage() {
   const queryClient = useQueryClient()
@@ -21,11 +39,32 @@ export function CommandsPage() {
   const [params, setParams] = useState('{"pid": 1234}')
   const [reason, setReason] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [keyword, setKeyword] = useState('')
+  const [filter, setFilter] = useState<CommandFilter>('all')
 
   const deviceLabel = (id: string) => {
     const device = (devices.data || []).find(item => item.agentId === id)
     return device ? `${device.hostname || ''} · ${device.deviceCode}` : id
   }
+
+  const all = commands.data || []
+  const pendingCount = all.filter(command => command.status === 'COMMAND_STATUS_PENDING_APPROVAL').length
+  const rows = useMemo(() => {
+    const query = keyword.trim().toLowerCase()
+    return all.filter(command => {
+      const pending = command.status === 'COMMAND_STATUS_PENDING_APPROVAL'
+      if (filter === 'pending' && !pending) return false
+      if (filter === 'done' && pending) return false
+      if (!query) return true
+      return [
+        COMMAND_KIND[command.kind] || command.kind,
+        command.kind,
+        command.agentId,
+        deviceLabel(command.agentId),
+        command.status,
+      ].some(value => String(value || '').toLowerCase().includes(query))
+    })
+  }, [all, keyword, filter, devices.data])
 
   const submit = async () => {
     const target = agentId || devices.data?.[0]?.agentId
@@ -66,14 +105,10 @@ export function CommandsPage() {
 
   return (
     <div className="grid gap-4 xl:grid-cols-[0.9fr_1.1fr]">
-      <section className="rg-card">
-        <div className="rg-card-head">
-          <h3>下发处置命令</h3>
-          <span className="rg-hint">提交后需审批通过才会下发</span>
-        </div>
-        <div className="flex flex-col gap-3">
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-muted-fg">目标 Agent</span>
+      <Panel>
+        <PanelHead title="下发处置命令" subtitle="提交后需审批通过才会下发" />
+        <div className="flex flex-col gap-3 p-4">
+          <Field label="目标 Agent" required>
             <Select value={agentId || devices.data?.[0]?.agentId || ''} onChange={event => setAgentId(event.target.value)}>
               {(devices.data || []).map(device => (
                 <option key={device.agentId} value={device.agentId}>
@@ -81,9 +116,8 @@ export function CommandsPage() {
                 </option>
               ))}
             </Select>
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-muted-fg">命令类型</span>
+          </Field>
+          <Field label="命令类型" required>
             <Select
               value={kind}
               onChange={event => {
@@ -99,25 +133,23 @@ export function CommandsPage() {
                 </option>
               ))}
             </Select>
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-muted-fg">参数 JSON</span>
+          </Field>
+          <Field label="参数 JSON" required hint="不同命令类型对应不同参数，例如结束进程使用 pid">
             <textarea
               rows={3}
               className="input font-mono text-xs"
               value={params}
               onChange={event => setParams(event.target.value)}
             />
-          </label>
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-muted-fg">理由</span>
+          </Field>
+          <Field label="理由" hint="处置依据会写入审计与命令记录">
             <input
               className="input h-10"
               value={reason}
               onChange={event => setReason(event.target.value)}
               placeholder="处置依据"
             />
-          </label>
+          </Field>
           <div>
             <button type="button" className="btn btn-primary" disabled={submitting} onClick={() => void submit()}>
               <IconSend size={15} stroke={1.8} />
@@ -125,36 +157,62 @@ export function CommandsPage() {
             </button>
           </div>
         </div>
-      </section>
+      </Panel>
 
-      <section className="rg-card">
-        <div className="rg-card-head">
-          <h3>命令记录</h3>
-          <span className="rg-hint">共 {commands.data?.length ?? 0} 条</span>
-        </div>
-        <div className="max-h-[560px] overflow-auto rounded-xl border border-border">
-          <table className="w-full min-w-[560px] text-sm">
-            <thead>
-              <tr className="sticky top-0 border-b border-border bg-card text-left text-xs text-muted-fg">
-                <th className="px-3 py-2.5 font-medium">类型</th>
-                <th className="px-3 py-2.5 font-medium">设备</th>
-                <th className="px-3 py-2.5 font-medium">状态</th>
-                <th className="px-3 py-2.5 font-medium">时间</th>
-                <th className="px-3 py-2.5 font-medium">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(commands.data || []).map(command => {
-                const status = COMMAND_STATUS[command.status] || { label: '未知', tone: 'badge-muted' }
+      <Panel>
+        <PanelHead
+          title="命令记录"
+          subtitle={`共 ${all.length} 条 · 待审批 ${pendingCount} 条`}
+          actions={
+            <>
+              <SearchInput value={keyword} onChange={setKeyword} placeholder="搜索类型 / 设备 / 状态" />
+              <Segmented
+                value={filter}
+                onChange={setFilter}
+                options={[
+                  { value: 'all', label: `全部 ${all.length}` },
+                  { value: 'pending', label: `待审批 ${pendingCount}` },
+                  { value: 'done', label: `已处理 ${all.length - pendingCount}` },
+                ]}
+              />
+            </>
+          }
+        />
+        {commands.isLoading ? (
+          <div className="p-5">
+            <TableSkeleton rows={4} />
+          </div>
+        ) : rows.length === 0 ? (
+          <div className="p-5">
+            <EmptyState
+              icon={<IconSend size={26} stroke={1.6} />}
+              title={keyword || filter !== 'all' ? '没有匹配的命令' : '暂无处置命令'}
+              hint={keyword || filter !== 'all' ? '调整搜索词或筛选条件后重试' : '在左侧选择目标与命令类型后提交'}
+            />
+          </div>
+        ) : (
+          <Table containerClassName="max-h-[560px] overflow-auto rounded-none border-x-0 border-b-0" className="min-w-[560px]">
+            <TableHeader>
+              <TableRow className="sticky top-0 z-10 bg-card hover:bg-transparent">
+                <TableHead>类型</TableHead>
+                <TableHead>设备</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>时间</TableHead>
+                <TableHead>操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map(command => {
+                const status = COMMAND_STATUS[command.status] || { label: '未知', tone: 'muted' as const }
                 return (
-                  <tr key={command.commandId} className="border-b border-border/60 last:border-0 hover:bg-primary/4">
-                    <td className="px-3 py-3">{COMMAND_KIND[command.kind] || command.kind}</td>
-                    <td className="px-3 py-3">{deviceLabel(command.agentId)}</td>
-                    <td className="px-3 py-3">
-                      <span className={`badge ${status.tone}`}>{status.label}</span>
-                    </td>
-                    <td className="px-3 py-3 text-xs text-muted-fg">{fmtUnix(command.createdAtUnix)}</td>
-                    <td className="px-3 py-3">
+                  <TableRow key={command.commandId}>
+                    <TableCell>{COMMAND_KIND[command.kind] || command.kind}</TableCell>
+                    <TableCell>{deviceLabel(command.agentId)}</TableCell>
+                    <TableCell>
+                      <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-fg">{fmtUnix(command.createdAtUnix)}</TableCell>
+                    <TableCell>
                       {command.status === 'COMMAND_STATUS_PENDING_APPROVAL' ? (
                         <div className="flex items-center gap-1.5">
                           <button type="button" className="btn btn-xs btn-primary" onClick={() => void approve(command.commandId, true)}>
@@ -167,21 +225,14 @@ export function CommandsPage() {
                       ) : (
                         <span className="text-xs text-subtle">—</span>
                       )}
-                    </td>
-                  </tr>
+                    </TableCell>
+                  </TableRow>
                 )
               })}
-              {(commands.data || []).length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="px-3 py-10 text-center text-sm text-muted-fg">
-                    {commands.isLoading ? '正在加载命令…' : '暂无命令'}
-                  </td>
-                </tr>
-              ) : null}
-            </tbody>
-          </table>
-        </div>
-      </section>
+            </TableBody>
+          </Table>
+        )}
+      </Panel>
     </div>
   )
 }

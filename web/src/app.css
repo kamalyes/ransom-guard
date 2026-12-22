@@ -65,6 +65,72 @@
   color: var(--muted-foreground);
 }
 
+.rg-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.rg-mini-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--card) 88%, var(--muted));
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, transform 0.16s ease, background 0.16s ease;
+}
+
+.rg-mini-stat:hover {
+  border-color: color-mix(in oklab, var(--primary) 42%, var(--border));
+  transform: translateY(-1px);
+}
+
+.rg-mini-stat.is-active {
+  border-color: color-mix(in oklab, var(--primary) 55%, var(--border));
+  background: color-mix(in oklab, var(--primary) 10%, var(--card));
+}
+
+.rg-mini-stat.is-static {
+  cursor: default;
+}
+
+.rg-mini-stat.is-static:hover {
+  transform: none;
+  border-color: var(--border);
+}
+
+.rg-mini-stat-label {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  letter-spacing: 0.02em;
+}
+
+.rg-mini-stat-value {
+  font-size: 24px;
+  font-weight: 750;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.rg-alert-detail {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in oklab, var(--border) 75%, transparent);
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--card) 72%, #03070e);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .rg-device-tile {
   border: 1px solid var(--border);
   border-radius: 12px;

@@ -1,10 +1,32 @@
+import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { IconCheck, IconPlayerPlay, IconX } from '@tabler/icons-react'
+import { IconCheck, IconCopy, IconPlayerPlay, IconX } from '@tabler/icons-react'
 import { toast } from 'sonner'
 import { useConfirm } from '@/components/confirm'
 import { useViewer } from '@/components/remote-viewer'
+import {
+  EmptyState,
+  Panel,
+  PanelHead,
+  SearchInput,
+  Segmented,
+  StatusBadge,
+  SummaryStrip,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  TableSkeleton,
+} from '@/components/ui'
 import { api, type RemoteSession } from '@/lib/api'
 import { REMOTE_STATUS, fmtUnix } from '@/lib/display'
+
+type SessionFilter = 'all' | 'active' | 'pending' | 'ended'
+
+const ACTIVE = 'REMOTE_SESSION_STATUS_ACTIVE'
+const PENDING = 'REMOTE_SESSION_STATUS_PENDING_APPROVAL'
 
 export function SessionsPage() {
   const queryClient = useQueryClient()
@@ -12,11 +34,43 @@ export function SessionsPage() {
   const confirm = useConfirm()
   const sessions = useQuery({ queryKey: ['sessions'], queryFn: api.sessions, refetchInterval: 4000 })
   const devices = useQuery({ queryKey: ['devices'], queryFn: api.devices, refetchInterval: 4000 })
+  const [keyword, setKeyword] = useState('')
+  const [filter, setFilter] = useState<SessionFilter>('all')
 
   const deviceLabel = (agentId: string) => {
     const device = (devices.data || []).find(item => item.agentId === agentId)
     return device ? `${device.hostname || ''} · ${device.deviceCode}` : agentId
   }
+
+  const all = sessions.data || []
+  const activeCount = all.filter(item => item.status === ACTIVE).length
+  const pendingCount = all.filter(item => item.status === PENDING).length
+  const endedCount = all.length - activeCount - pendingCount
+
+  const rows = useMemo(() => {
+    const query = keyword.trim().toLowerCase()
+    return all
+      .filter(session => {
+        if (filter === 'active' && session.status !== ACTIVE) return false
+        if (filter === 'pending' && session.status !== PENDING) return false
+        if (filter === 'ended' && (session.status === ACTIVE || session.status === PENDING)) return false
+        if (!query) return true
+        return [
+          session.sessionId,
+          session.agentId,
+          session.requestedBy,
+          session.approvedBy,
+          session.reason,
+          deviceLabel(session.agentId),
+        ].some(value => String(value || '').toLowerCase().includes(query))
+      })
+      .sort((a, b) => {
+        const rank = (status: string) => (status === ACTIVE ? 0 : status === PENDING ? 1 : 2)
+        const rankDiff = rank(a.status) - rank(b.status)
+        if (rankDiff !== 0) return rankDiff
+        return Number(b.createdAtUnix || 0) - Number(a.createdAtUnix || 0)
+      })
+  }, [all, keyword, filter, devices.data])
 
   const approve = async (session: RemoteSession) => {
     try {
@@ -45,70 +99,147 @@ export function SessionsPage() {
     }
   }
 
+  const copy = (value: string) => {
+    void navigator.clipboard?.writeText(value).then(
+      () => toast.success('已复制会话 ID'),
+      () => toast.error('复制失败'),
+    )
+  }
+
   return (
-    <section className="rg-card">
-      <div className="rg-card-head">
-        <h3>远程会话</h3>
-        <span className="rg-hint">共 {sessions.data?.length ?? 0} 条</span>
-      </div>
-      <div className="overflow-x-auto rounded-xl border border-border">
-        <table className="w-full min-w-[900px] text-sm">
-          <thead>
-            <tr className="border-b border-border text-left text-xs text-muted-fg">
-              <th className="px-3 py-2.5 font-medium">会话</th>
-              <th className="px-3 py-2.5 font-medium">设备</th>
-              <th className="px-3 py-2.5 font-medium">状态</th>
-              <th className="px-3 py-2.5 font-medium">申请人</th>
-              <th className="px-3 py-2.5 font-medium">审批人</th>
-              <th className="px-3 py-2.5 font-medium">创建时间</th>
-              <th className="px-3 py-2.5 font-medium">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(sessions.data || []).map(session => {
-              const status = REMOTE_STATUS[session.status] || { label: '未知', tone: 'badge-muted' }
-              return (
-                <tr key={session.sessionId} className="border-b border-border/60 last:border-0 hover:bg-primary/4">
-                  <td className="px-3 py-3 font-mono text-xs">{session.sessionId}</td>
-                  <td className="px-3 py-3">{deviceLabel(session.agentId)}</td>
-                  <td className="px-3 py-3">
-                    <span className={`badge ${status.tone}`}>{status.label}</span>
-                  </td>
-                  <td className="px-3 py-3">{session.requestedBy}</td>
-                  <td className="px-3 py-3 text-muted-fg">{session.approvedBy || '—'}</td>
-                  <td className="px-3 py-3 text-xs text-muted-fg">{fmtUnix(session.createdAtUnix)}</td>
-                  <td className="px-3 py-3">
-                    <div className="flex items-center gap-1.5">
-                      {session.status === 'REMOTE_SESSION_STATUS_PENDING_APPROVAL' ? (
-                        <button type="button" className="btn btn-xs btn-primary" onClick={() => void approve(session)}>
-                          <IconCheck size={13} /> 审批通过
-                        </button>
+    <div className="flex flex-col gap-4">
+      <SummaryStrip
+        loading={sessions.isLoading}
+        items={[
+          { key: 'all', label: '全部会话', value: all.length, onClick: () => setFilter('all'), active: filter === 'all' },
+          {
+            key: 'active',
+            label: '活跃',
+            value: activeCount,
+            tone: activeCount > 0 ? 'success' : 'default',
+            onClick: () => setFilter('active'),
+            active: filter === 'active',
+          },
+          {
+            key: 'pending',
+            label: '待审批',
+            value: pendingCount,
+            tone: pendingCount > 0 ? 'warning' : 'default',
+            onClick: () => setFilter('pending'),
+            active: filter === 'pending',
+          },
+          { key: 'ended', label: '已结束', value: endedCount, onClick: () => setFilter('ended'), active: filter === 'ended' },
+        ]}
+      />
+
+      <Panel>
+        <PanelHead
+          title="远程会话"
+          subtitle={`筛选后 ${rows.length} 条`}
+          actions={
+            <SearchInput
+              value={keyword}
+              onChange={setKeyword}
+              placeholder="搜索会话 / 设备 / 申请人"
+            />
+          }
+        />
+
+        <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5">
+          <Segmented
+            value={filter}
+            onChange={setFilter}
+            options={[
+              { value: 'all', label: `全部 ${all.length}` },
+              { value: 'active', label: `活跃 ${activeCount}` },
+              { value: 'pending', label: `待审批 ${pendingCount}` },
+              { value: 'ended', label: `已结束 ${endedCount}` },
+            ]}
+          />
+          <span className="ml-auto text-xs text-subtle">点击会话 ID 可复制</span>
+        </div>
+
+        {sessions.isLoading ? (
+          <div className="p-5">
+            <TableSkeleton rows={4} />
+          </div>
+        ) : rows.length === 0 ? (
+          <div className="p-5">
+            <EmptyState
+              icon={<IconPlayerPlay size={26} stroke={1.6} />}
+              title={keyword || filter !== 'all' ? '没有匹配的会话' : '暂无远程会话'}
+              hint={
+                keyword || filter !== 'all'
+                  ? '调整搜索词或筛选条件后重试'
+                  : '在设备页发起远程协助或快速连接后，会话会出现在这里'
+              }
+            />
+          </div>
+        ) : (
+          <Table containerClassName="rounded-none border-x-0 border-b-0" className="min-w-[960px]">
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead>会话</TableHead>
+                <TableHead>设备</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>申请人</TableHead>
+                <TableHead>审批人</TableHead>
+                <TableHead>创建时间</TableHead>
+                <TableHead>操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map(session => {
+                const status = REMOTE_STATUS[session.status] || { label: '未知', tone: 'muted' as const }
+                return (
+                  <TableRow key={session.sessionId}>
+                    <TableCell>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 font-mono text-xs hover:text-primary"
+                        onClick={() => copy(session.sessionId)}
+                      >
+                        {session.sessionId} <IconCopy size={11} />
+                      </button>
+                      {session.reason ? (
+                        <div className="mt-0.5 max-w-[220px] truncate text-[11px] text-muted-fg" title={session.reason}>
+                          {session.reason}
+                        </div>
                       ) : null}
-                      {session.status === 'REMOTE_SESSION_STATUS_ACTIVE' ? (
-                        <>
-                          <button type="button" className="btn btn-xs btn-primary" onClick={() => viewer.open(session)}>
-                            <IconPlayerPlay size={13} /> 打开
+                    </TableCell>
+                    <TableCell>{deviceLabel(session.agentId)}</TableCell>
+                    <TableCell>
+                      <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                    </TableCell>
+                    <TableCell>{session.requestedBy}</TableCell>
+                    <TableCell className="text-muted-fg">{session.approvedBy || '—'}</TableCell>
+                    <TableCell className="text-xs text-muted-fg">{fmtUnix(session.createdAtUnix)}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1.5">
+                        {session.status === PENDING ? (
+                          <button type="button" className="btn btn-xs btn-primary" onClick={() => void approve(session)}>
+                            <IconCheck size={13} /> 审批通过
                           </button>
-                          <button type="button" className="btn btn-xs btn-danger" onClick={() => void close(session)}>
-                            <IconX size={13} /> 关闭
-                          </button>
-                        </>
-                      ) : null}
-                    </div>
-                  </td>
-                </tr>
-              )
-            })}
-            {(sessions.data || []).length === 0 ? (
-              <tr>
-                <td colSpan={7} className="px-3 py-10 text-center text-sm text-muted-fg">
-                  {sessions.isLoading ? '正在加载会话…' : '暂无远程会话'}
-                </td>
-              </tr>
-            ) : null}
-          </tbody>
-        </table>
-      </div>
-    </section>
+                        ) : null}
+                        {session.status === ACTIVE ? (
+                          <>
+                            <button type="button" className="btn btn-xs btn-primary" onClick={() => viewer.open(session)}>
+                              <IconPlayerPlay size={13} /> 打开
+                            </button>
+                            <button type="button" className="btn btn-xs btn-danger" onClick={() => void close(session)}>
+                              <IconX size={13} /> 关闭
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </Panel>
+    </div>
   )
 }

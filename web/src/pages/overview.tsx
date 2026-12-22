@@ -2,16 +2,32 @@ import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   IconArrowRight,
+  IconArrowUpRight,
   IconBell,
   IconDeviceDesktop,
   IconKey,
   IconServer2,
   IconShieldCheck,
 } from '@tabler/icons-react'
+import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { useViewer } from '@/components/remote-viewer'
+import {
+  EmptyState,
+  Field,
+  Kpi,
+  Panel,
+  PanelHead,
+  StatusBadge,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui'
 import { api, type RemoteSession } from '@/lib/api'
-import { REMOTE_STATUS } from '@/lib/display'
+import { REMOTE_STATUS, SEVERITY, fmtUnix } from '@/lib/display'
 import { toNumber } from '@/lib/format'
 
 export function OverviewPage() {
@@ -25,11 +41,16 @@ export function OverviewPage() {
   const overview = useQuery({ queryKey: ['overview'], queryFn: api.overview, refetchInterval: 4000 })
   const devices = useQuery({ queryKey: ['devices'], queryFn: api.devices, refetchInterval: 4000 })
   const sessions = useQuery({ queryKey: ['sessions'], queryFn: api.sessions, refetchInterval: 4000 })
+  const alerts = useQuery({ queryKey: ['alerts'], queryFn: api.alerts, refetchInterval: 5000 })
 
   const onlineDevices = (devices.data || []).filter(device => device.online)
   const activeSessions = (sessions.data || []).filter(
     session => session.status === 'REMOTE_SESSION_STATUS_ACTIVE',
   )
+  const recentAlerts = (alerts.data || [])
+    .filter(alert => alert.status === 'ALERT_STATUS_OPEN')
+    .sort((a, b) => toNumber(b.receivedAtUnix || b.occurredAtUnix) - toNumber(a.receivedAtUnix || a.occurredAtUnix))
+    .slice(0, 5)
   const stats = overview.data || {}
 
   const quickConnect = async (event?: React.FormEvent) => {
@@ -89,32 +110,58 @@ export function OverviewPage() {
 
   return (
     <>
+      <div className="kpi-grid">
+        <Kpi
+          label="在线 Agent"
+          value={
+            <>
+              {stats.onlineAgents ?? 0} <small className="text-sm font-normal text-muted-fg">/ {stats.totalAgents ?? 0}</small>
+            </>
+          }
+          foot={`${onlineDevices.length} 台设备可远程连接`}
+          tone="info"
+        />
+        <Kpi
+          label="活跃远程会话"
+          value={activeSessions.length}
+          foot={activeSessions.length > 0 ? '正在进行的远程协助' : '当前没有远程会话'}
+          tone={activeSessions.length > 0 ? 'good' : undefined}
+        />
+        <Kpi
+          label="待处理告警"
+          value={
+            <>
+              {stats.openAlerts ?? 0} <small className="text-sm font-normal text-muted-fg">/ {stats.totalAlerts ?? 0}</small>
+            </>
+          }
+          foot={Number(stats.openAlerts || 0) > 0 ? '建议优先处理严重 / 高危告警' : '当前没有待处理告警'}
+          tone={Number(stats.openAlerts || 0) > 0 ? 'bad' : 'good'}
+        />
+        <Kpi
+          label="生效策略版本"
+          value={`v${stats.activePolicyVersion ?? 0}`}
+          foot="Master 下发的最新策略"
+          tone="good"
+        />
+      </div>
+
       <div className="grid gap-4 lg:grid-cols-[1.15fr_0.85fr]">
-        <section className="rg-card">
-          <div className="flex items-start gap-3">
-            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-primary/12 text-primary">
-              <IconKey size={20} stroke={1.8} />
-            </div>
-            <div>
-              <h3 className="text-base font-semibold tracking-tight">快速连接</h3>
-              <p className="mt-1 text-xs text-muted-fg">
-                输入设备代码与访问密码即可建立已授权远程会话，等价 ToDesk / 向日葵临时密码连接，全程写入审计
-              </p>
-            </div>
-          </div>
-          <form onSubmit={quickConnect} className="mt-4 flex flex-col gap-3">
+        <Panel>
+          <PanelHead
+            title="快速连接"
+            subtitle="输入设备代码与访问密码即可建立已授权远程会话，等价 ToDesk / 向日葵临时密码连接，全程写入审计"
+          />
+          <form onSubmit={quickConnect} className="flex flex-col gap-3 p-4">
             <div className="grid gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-muted-fg">设备代码</span>
+              <Field label="设备代码" required>
                 <input
                   className="input h-10 font-mono"
                   value={deviceCode}
                   onChange={event => setDeviceCode(event.target.value)}
                   placeholder="9 位设备代码"
                 />
-              </label>
-              <label className="flex flex-col gap-1.5">
-                <span className="text-xs font-medium text-muted-fg">访问密码</span>
+              </Field>
+              <Field label="访问密码" required>
                 <input
                   type="password"
                   className="input h-10 font-mono"
@@ -122,17 +169,16 @@ export function OverviewPage() {
                   onChange={event => setPassword(event.target.value)}
                   placeholder="访问密钥或临时密码"
                 />
-              </label>
+              </Field>
             </div>
-            <label className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-muted-fg">连接理由</span>
+            <Field label="连接理由">
               <input
                 className="input h-10"
                 value={reason}
                 onChange={event => setReason(event.target.value)}
                 placeholder="例如 安全事件排查 / 远程协助"
               />
-            </label>
+            </Field>
             <div className="flex flex-wrap items-center gap-3">
               <button type="submit" className="btn btn-primary" disabled={connecting}>
                 <IconArrowRight size={16} stroke={1.9} />
@@ -141,121 +187,140 @@ export function OverviewPage() {
               <span className="text-xs text-subtle">需要目标设备已设置访问密钥并在线</span>
             </div>
           </form>
-        </section>
+        </Panel>
 
-        <section className="rg-card">
-          <div className="rg-card-head">
-            <h3>在线设备</h3>
-            <span className="rg-hint">点击设备卡片直接发起连接</span>
-          </div>
-          <div className="grid max-h-[280px] gap-2.5 overflow-y-auto sm:grid-cols-2">
-            {onlineDevices.slice(0, 8).map(device => (
-              <button
-                key={device.agentId}
-                type="button"
-                className="rg-device-tile text-left"
-                onClick={() => void connectDevice(device.agentId)}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="rg-code">{device.deviceCode}</span>
-                  <span className="badge badge-good">在线</span>
-                </div>
-                <div className="mt-2 truncate text-sm font-semibold">{device.hostname || device.agentId}</div>
-                <div className="mt-0.5 truncate text-[11px] text-muted-fg">
-                  {device.os} · {device.agentId}
-                </div>
-              </button>
-            ))}
+        <Panel>
+          <PanelHead title="在线设备" subtitle="点击设备卡片直接发起连接" />
+          <div className="max-h-[300px] overflow-y-auto p-4">
             {onlineDevices.length === 0 ? (
-              <div className="col-span-full py-8 text-center text-sm text-muted-fg">暂无在线设备</div>
-            ) : null}
+              <EmptyState
+                icon={<IconServer2 size={24} stroke={1.6} />}
+                title="暂无在线设备"
+                hint="启动 Agent 并连接到 Master 后可在这里一键连接"
+              />
+            ) : (
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {onlineDevices.slice(0, 8).map(device => (
+                  <button
+                    key={device.agentId}
+                    type="button"
+                    className="rg-device-tile text-left"
+                    onClick={() => void connectDevice(device.agentId)}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="rg-code">{device.deviceCode}</span>
+                      <StatusBadge tone="good">在线</StatusBadge>
+                    </div>
+                    <div className="mt-2 truncate text-sm font-semibold">{device.hostname || device.agentId}</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-fg">
+                      {device.os} · {device.agentId}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        </section>
+        </Panel>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rg-card rg-stat">
-          <div className="rg-stat-label">在线 Agent</div>
-          <div className="rg-stat-value">
-            {stats.onlineAgents ?? 0} <small>/ {stats.totalAgents ?? 0}</small>
-          </div>
-          <IconServer2 size={18} className="mt-2 text-primary" />
-        </div>
-        <div className="rg-card rg-stat">
-          <div className="rg-stat-label">活跃远程会话</div>
-          <div className="rg-stat-value">{activeSessions.length}</div>
-          <IconDeviceDesktop size={18} className="mt-2 text-primary" />
-        </div>
-        <div className="rg-card rg-stat">
-          <div className="rg-stat-label">待处理告警</div>
-          <div className="rg-stat-value">
-            {stats.openAlerts ?? 0} <small>/ {stats.totalAlerts ?? 0}</small>
-          </div>
-          <IconBell size={18} className="mt-2 text-warning" />
-        </div>
-        <div className="rg-card rg-stat">
-          <div className="rg-stat-label">生效策略版本</div>
-          <div className="rg-stat-value">v{stats.activePolicyVersion ?? 0}</div>
-          <IconShieldCheck size={18} className="mt-2 text-success" />
-        </div>
-      </div>
-
-      <section className="rg-card">
-        <div className="rg-card-head">
-          <h3>活跃远程会话</h3>
-          <span className="rg-hint">共 {activeSessions.length} 个</span>
-        </div>
-        {activeSessions.length === 0 ? (
-          <div className="py-8 text-center text-sm text-muted-fg">当前没有活跃的远程会话</div>
+      <Panel>
+        <PanelHead
+          title="最近告警"
+          subtitle={`待处理 ${stats.openAlerts ?? recentAlerts.length} 条`}
+          actions={
+            <Link to="/alerts" className="inline-flex items-center gap-1 text-xs text-primary hover:underline">
+              查看全部 <IconArrowUpRight size={13} />
+            </Link>
+          }
+        />
+        {recentAlerts.length === 0 ? (
+          <EmptyState
+            icon={<IconBell size={24} stroke={1.6} />}
+            title="当前没有待处理告警"
+            hint="终端上报的安全告警会实时汇总到这里"
+          />
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-border">
-            <table className="w-full min-w-[760px] text-sm">
-              <thead>
-                <tr className="border-b border-border text-left text-xs text-muted-fg">
-                  <th className="px-3 py-2.5 font-medium">会话</th>
-                  <th className="px-3 py-2.5 font-medium">设备</th>
-                  <th className="px-3 py-2.5 font-medium">申请人</th>
-                  <th className="px-3 py-2.5 font-medium">审批人</th>
-                  <th className="px-3 py-2.5 font-medium">帧率</th>
-                  <th className="px-3 py-2.5 font-medium">输入</th>
-                  <th className="px-3 py-2.5 font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {activeSessions.map(session => {
-                  const device = (devices.data || []).find(item => item.agentId === session.agentId)
-                  const status = REMOTE_STATUS[session.status] || { label: '未知', tone: 'badge-muted' }
-                  return (
-                    <tr key={session.sessionId} className="border-b border-border/60 last:border-0">
-                      <td className="px-3 py-2.5 font-mono text-xs">{session.sessionId}</td>
-                      <td className="px-3 py-2.5">{device ? `${device.hostname} · ${device.deviceCode}` : session.agentId}</td>
-                      <td className="px-3 py-2.5">{session.requestedBy}</td>
-                      <td className="px-3 py-2.5">{session.approvedBy || '—'}</td>
-                      <td className="px-3 py-2.5">{toNumber(session.fps)} fps</td>
-                      <td className="px-3 py-2.5">
-                        <span className={`badge ${session.inputEnabled ? 'badge-info' : 'badge-muted'}`}>
-                          {session.inputEnabled ? '允许' : '只读'}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-1.5">
-                          <button type="button" className="btn btn-xs btn-primary" onClick={() => viewer.open(session)}>
-                            打开
-                          </button>
-                          <button type="button" className="btn btn-xs btn-danger" onClick={() => void closeSession(session)}>
-                            关闭
-                          </button>
-                          <span className={`badge ${status.tone}`}>{status.label}</span>
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
+          <div className="grid gap-2 p-4">
+            {recentAlerts.map(alert => {
+              const severity = SEVERITY[alert.severity] || { label: '未知', tone: 'muted' as const }
+              return (
+                <Link
+                  key={alert.alertUuid}
+                  to="/alerts"
+                  className="flex items-center gap-3 rounded-xl border border-border/70 px-3 py-2.5 transition hover:border-primary/40 hover:bg-primary/4"
+                >
+                  <StatusBadge tone={severity.tone}>{severity.label}</StatusBadge>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-medium">{alert.title}</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-fg">
+                      {alert.category} · {alert.detail || '无详细证据'}
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-[11px] text-muted-fg">
+                    {fmtUnix(alert.receivedAtUnix || alert.occurredAtUnix)}
+                  </span>
+                </Link>
+              )
+            })}
           </div>
         )}
-      </section>
+      </Panel>
+
+      <Panel>
+        <PanelHead title="活跃远程会话" subtitle={`共 ${activeSessions.length} 个`} />
+        {activeSessions.length === 0 ? (
+          <EmptyState
+            icon={<IconDeviceDesktop size={24} stroke={1.6} />}
+            title="当前没有活跃的远程会话"
+            hint="从快速连接或设备页发起连接后会显示在这里"
+          />
+        ) : (
+          <Table containerClassName="rounded-none border-x-0 border-b-0" className="min-w-[760px]">
+            <TableHeader>
+              <TableRow className="hover:bg-transparent">
+                <TableHead>会话</TableHead>
+                <TableHead>设备</TableHead>
+                <TableHead>申请人</TableHead>
+                <TableHead>审批人</TableHead>
+                <TableHead>帧率</TableHead>
+                <TableHead>输入</TableHead>
+                <TableHead>操作</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {activeSessions.map(session => {
+                const device = (devices.data || []).find(item => item.agentId === session.agentId)
+                const status = REMOTE_STATUS[session.status] || { label: '未知', tone: 'muted' as const }
+                return (
+                  <TableRow key={session.sessionId}>
+                    <TableCell className="font-mono text-xs">{session.sessionId}</TableCell>
+                    <TableCell>{device ? `${device.hostname} · ${device.deviceCode}` : session.agentId}</TableCell>
+                    <TableCell>{session.requestedBy}</TableCell>
+                    <TableCell>{session.approvedBy || '—'}</TableCell>
+                    <TableCell>{toNumber(session.fps)} fps</TableCell>
+                    <TableCell>
+                      <StatusBadge tone={session.inputEnabled ? 'info' : 'muted'}>
+                        {session.inputEnabled ? '允许' : '只读'}
+                      </StatusBadge>
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-1.5">
+                        <button type="button" className="btn btn-xs btn-primary" onClick={() => viewer.open(session)}>
+                          <IconShieldCheck size={13} /> 打开
+                        </button>
+                        <button type="button" className="btn btn-xs btn-danger" onClick={() => void closeSession(session)}>
+                          关闭
+                        </button>
+                        <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </Panel>
     </>
   )
 }
