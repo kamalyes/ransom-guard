@@ -228,6 +228,37 @@
   pointer-events: none;
 }
 
+.rg-file-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px 150px 82px;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 12px;
+  border-bottom: 1px solid color-mix(in oklab, var(--border) 65%, transparent);
+  background: color-mix(in oklab, var(--muted) 12%, transparent);
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.rg-file-head button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.rg-file-head button:hover {
+  color: var(--foreground);
+}
+
+.rg-file-head button.justify-end {
+  justify-content: flex-end;
+}
+
 .rg-file-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 96px 150px 82px;
@@ -246,19 +277,37 @@
   background: color-mix(in oklab, var(--primary) 5%, transparent);
 }
 
-.rg-term {
-  height: 340px;
-  overflow: auto;
-  padding: 12px;
+.rg-term-wrap {
+  position: relative;
+  height: 420px;
+  padding: 10px 6px 10px 12px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: #03070e;
-  color: #cfe6ff;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-all;
+  overflow: hidden;
+  cursor: text;
+}
+
+.rg-term-wrap .xterm {
+  height: 100%;
+}
+
+.rg-term-wrap .xterm-viewport {
+  background: transparent !important;
+}
+
+.rg-term-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  text-align: center;
+  pointer-events: none;
 }
 
 .rg-media-stage {

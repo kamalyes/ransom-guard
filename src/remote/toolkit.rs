@@ -7,12 +7,13 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::mpsc;
 
 use crate::protocol::*;
@@ -37,6 +38,38 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 解析远程路径：空与 ~ 表示主目录，~ 前缀展开，相对路径基于主目录
+fn resolve_remote_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return home_dir().join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        home_dir().join(path)
+    }
+}
+
+/// 路径展示：Windows 下去掉 canonicalize 产生的 \\?\ 前缀
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    text
+}
+
 fn send_hello(tx: &mpsc::Sender<AgentHello>, payload: agent_hello::Payload) -> bool {
     tx.blocking_send(AgentHello {
         payload: Some(payload),
@@ -44,20 +77,28 @@ fn send_hello(tx: &mpsc::Sender<AgentHello>, payload: agent_hello::Payload) -> b
     .is_ok()
 }
 
-/// 列出远端目录：空路径表示用户主目录，目录在前按名称排序
+/// 列出远端目录：空路径表示用户主目录，支持 ~ 与相对路径，返回规范化绝对路径
 pub fn file_list(req: RemoteFileListRequest) -> RemoteFileListResult {
-    let target = if req.path.trim().is_empty() {
-        home_dir()
-    } else {
-        PathBuf::from(req.path.trim())
-    };
+    let raw_target = resolve_remote_path(&req.path);
+    let target = std::fs::canonicalize(&raw_target).unwrap_or(raw_target);
     let mut result = RemoteFileListResult {
         request_id: req.request_id,
         session_id: req.session_id,
-        path: target.to_string_lossy().to_string(),
+        path: display_path(&target),
         entries: Vec::new(),
         error: String::new(),
     };
+    let meta = match std::fs::metadata(&target) {
+        Ok(m) => m,
+        Err(e) => {
+            result.error = format!("访问目录 {} 失败: {e}", target.display());
+            return result;
+        }
+    };
+    if !meta.is_dir() {
+        result.error = format!("{} 不是目录", target.display());
+        return result;
+    }
     let read_dir = match std::fs::read_dir(&target) {
         Ok(rd) => rd,
         Err(e) => {
@@ -80,7 +121,7 @@ pub fn file_list(req: RemoteFileListRequest) -> RemoteFileListResult {
             .unwrap_or(0);
         entries.push(RemoteFileEntry {
             name: item.file_name().to_string_lossy().to_string(),
-            path: path.to_string_lossy().to_string(),
+            path: display_path(&path),
             is_dir: meta.is_dir(),
             size: if meta.is_dir() { 0 } else { meta.len() },
             modified_at_unix: modified,
@@ -111,7 +152,8 @@ pub fn file_download(req: RemoteFileDownloadRequest) -> RemoteFileData {
         offset: req.offset,
         next_offset: req.offset,
     };
-    let path = Path::new(req.path.trim());
+    let resolved = resolve_remote_path(&req.path);
+    let path = resolved.as_path();
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
@@ -161,7 +203,9 @@ pub fn file_upload(req: RemoteFileUploadRequest) -> RemoteFileUploadAck {
         eof: req.eof,
         total_size: 0,
     };
-    let path = Path::new(req.path.trim());
+    let resolved = resolve_remote_path(&req.path);
+    let path = resolved.as_path();
+    ack.path = display_path(path);
     if req.offset == 0 && path.exists() && !req.overwrite {
         ack.error = format!("远端文件已存在且未允许覆盖: {}", path.display());
         return ack;
@@ -218,8 +262,17 @@ pub fn file_upload(req: RemoteFileUploadRequest) -> RemoteFileUploadAck {
 
 struct ShellProc {
     session_id: String,
-    stdin: Option<ChildStdin>,
-    child: Child,
+    writer: Option<Box<dyn Write + Send>>,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn PtyChild + Send + Sync>,
+}
+
+/// 结束终端进程并释放 PTY 句柄
+fn terminate_shell(mut proc: ShellProc) {
+    proc.writer = None;
+    let _ = proc.child.kill();
+    let _ = proc.child.wait();
+    drop(proc.master);
 }
 
 struct MediaTask {
@@ -248,7 +301,7 @@ impl AgentToolkit {
         }
     }
 
-    /// 打开本机 shell：Unix 使用 $SHELL 或 /bin/sh，Windows 使用 cmd.exe
+    /// 打开本机 PTY 终端：Unix 使用 $SHELL 或 /bin/sh，Windows 使用 cmd.exe
     pub fn open_shell(
         &mut self,
         req: &RemoteShellOpen,
@@ -264,49 +317,61 @@ impl AgentToolkit {
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
             }
         };
-        let (program, args): (String, Vec<String>) = if cfg!(target_os = "windows") {
-            ("cmd.exe".to_string(), vec!["/Q".to_string()])
+        let program = if cfg!(target_os = "windows") {
+            "cmd.exe".to_string()
         } else {
-            (
-                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string()),
-                vec!["-i".to_string()],
-            )
+            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
         };
-        let mut command = Command::new(&program);
-        command
-            .args(&args)
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("TERM", "xterm-256color");
-        let mut child = match command.spawn() {
-            Ok(c) => c,
+        let cols = req.cols.clamp(20, 240) as u16;
+        let rows = req.rows.clamp(5, 120) as u16;
+        let fail = |error: String| RemoteShellOpened {
+            request_id: shell_id.clone(),
+            session_id: session_id.clone(),
+            success: false,
+            cwd: cwd.to_string_lossy().to_string(),
+            shell: program.clone(),
+            error,
+        };
+        let pair = match native_pty_system().openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(pair) => pair,
+            Err(e) => return fail(format!("创建伪终端失败: {e}")),
+        };
+        let mut cmd = CommandBuilder::new(&program);
+        cmd.cwd(&cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        let mut child = match pair.slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(e) => return fail(format!("启动 shell 失败: {e}")),
+        };
+        // 关闭 slave 端，shell 退出后 master 读取端才能收到 EOF
+        drop(pair.slave);
+        let reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
             Err(e) => {
-                return RemoteShellOpened {
-                    request_id: shell_id,
-                    session_id,
-                    success: false,
-                    cwd: cwd.to_string_lossy().to_string(),
-                    shell: program,
-                    error: format!("启动 shell 失败: {e}"),
-                };
+                let _ = child.kill();
+                return fail(format!("获取终端读取端失败: {e}"));
             }
         };
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        if let Some(out) = stdout {
-            spawn_shell_reader(out, shell_id.clone(), session_id.clone(), tx.clone());
-        }
-        if let Some(err) = stderr {
-            spawn_shell_reader(err, shell_id.clone(), session_id.clone(), tx);
-        }
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(e) => {
+                let _ = child.kill();
+                return fail(format!("获取终端写入端失败: {e}"));
+            }
+        };
+        spawn_shell_reader(reader, shell_id.clone(), session_id.clone(), tx);
         self.shells.insert(
             shell_id.clone(),
             ShellProc {
                 session_id: session_id.clone(),
-                stdin,
+                writer: Some(writer),
+                master: pair.master,
                 child,
             },
         );
@@ -327,10 +392,28 @@ impl AgentToolkit {
         if proc.session_id != req.session_id {
             return;
         }
-        if let Some(stdin) = proc.stdin.as_mut() {
-            let _ = stdin.write_all(&req.data);
-            let _ = stdin.flush();
+        if let Some(writer) = proc.writer.as_mut() {
+            let _ = writer.write_all(&req.data);
+            let _ = writer.flush();
         }
+    }
+
+    /// 调整终端行列数：浏览器 xterm 自适应后同步到远端 PTY
+    pub fn resize_shell(&mut self, req: &RemoteShellResize) {
+        let Some(proc) = self.shells.get_mut(req.request_id.trim()) else {
+            return;
+        };
+        if proc.session_id != req.session_id {
+            return;
+        }
+        let cols = req.cols.clamp(20, 240) as u16;
+        let rows = req.rows.clamp(5, 120) as u16;
+        let _ = proc.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
     }
 
     pub fn close_shell(&mut self, req: &RemoteShellClose) {
@@ -341,9 +424,8 @@ impl AgentToolkit {
             .map(|p| p.session_id == req.session_id)
             .unwrap_or(false);
         if matched {
-            if let Some(mut proc) = self.shells.remove(&shell_id) {
-                let _ = proc.child.kill();
-                let _ = proc.child.wait();
+            if let Some(proc) = self.shells.remove(&shell_id) {
+                terminate_shell(proc);
             }
         }
     }
@@ -450,9 +532,8 @@ impl AgentToolkit {
             .map(|(id, _)| id.clone())
             .collect();
         for id in shell_ids {
-            if let Some(mut proc) = self.shells.remove(&id) {
-                let _ = proc.child.kill();
-                let _ = proc.child.wait();
+            if let Some(proc) = self.shells.remove(&id) {
+                terminate_shell(proc);
             }
         }
         let media_keys: Vec<String> = self
@@ -477,9 +558,8 @@ impl AgentToolkit {
     pub fn stop_all(&mut self) {
         let shell_ids: Vec<String> = self.shells.keys().cloned().collect();
         for id in shell_ids {
-            if let Some(mut proc) = self.shells.remove(&id) {
-                let _ = proc.child.kill();
-                let _ = proc.child.wait();
+            if let Some(proc) = self.shells.remove(&id) {
+                terminate_shell(proc);
             }
         }
         let media_keys: Vec<String> = self.media.keys().cloned().collect();
@@ -504,6 +584,95 @@ impl Drop for AgentToolkit {
 
 fn media_key(session_id: &str, kind: RemoteMediaKind) -> String {
     format!("{session_id}:{}", kind as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_remote_path_expands_tilde_and_relative() {
+        let home = home_dir();
+        assert_eq!(resolve_remote_path(""), home);
+        assert_eq!(resolve_remote_path("~"), home);
+        assert_eq!(resolve_remote_path("~/Documents"), home.join("Documents"));
+        assert_eq!(resolve_remote_path("Documents"), home.join("Documents"));
+        let temp = std::env::temp_dir();
+        assert_eq!(resolve_remote_path(&temp.to_string_lossy()), temp);
+    }
+
+    #[test]
+    fn file_list_accepts_tilde_path() {
+        let result = file_list(RemoteFileListRequest {
+            request_id: "req".into(),
+            session_id: "sess".into(),
+            agent_id: "agent".into(),
+            path: "~".into(),
+        });
+        assert!(result.error.is_empty(), "{}", result.error);
+        assert!(!result.path.is_empty());
+    }
+
+    #[test]
+    fn pty_shell_echoes_input_and_resizes() {
+        let (tx, mut rx) = mpsc::channel::<AgentHello>(64);
+        let mut toolkit = AgentToolkit::new();
+        let opened = toolkit.open_shell(
+            &RemoteShellOpen {
+                request_id: "sh-test".into(),
+                session_id: "sess".into(),
+                agent_id: "agent".into(),
+                cols: 100,
+                rows: 30,
+            },
+            tx,
+        );
+        assert!(opened.success, "{}", opened.error);
+        let command = if cfg!(windows) {
+            b"echo pty-ok\r\n".to_vec()
+        } else {
+            b"echo pty-ok\n".to_vec()
+        };
+        toolkit.shell_input(&RemoteShellInput {
+            request_id: "sh-test".into(),
+            session_id: "sess".into(),
+            agent_id: "agent".into(),
+            data: command,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut collected = Vec::new();
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(AgentHello {
+                    payload: Some(agent_hello::Payload::RemoteShellOutput(output)),
+                }) => {
+                    collected.extend_from_slice(&output.data);
+                    if String::from_utf8_lossy(&collected).contains("pty-ok") {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&collected).contains("pty-ok"),
+            "pty output={:?}",
+            String::from_utf8_lossy(&collected)
+        );
+        toolkit.resize_shell(&RemoteShellResize {
+            request_id: "sh-test".into(),
+            session_id: "sess".into(),
+            agent_id: "agent".into(),
+            cols: 120,
+            rows: 40,
+        });
+        toolkit.close_shell(&RemoteShellClose {
+            request_id: "sh-test".into(),
+            session_id: "sess".into(),
+            agent_id: "agent".into(),
+        });
+    }
 }
 
 fn spawn_shell_reader(

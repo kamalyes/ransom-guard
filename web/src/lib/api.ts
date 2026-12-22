@@ -275,6 +275,45 @@ export const api = {
     get<{ seq?: string | number; width?: number; height?: number; data?: string; error?: string }>(
       `/api/v1/remote/sessions/${sessionId}/frame?after_seq=${afterSeq}`,
     ),
+  frameBinary: async (
+    sessionId: string,
+    afterSeq: number,
+    signal?: AbortSignal,
+  ): Promise<{ seq: number; width: number; height: number; blob: Blob } | null> => {
+    const headers = new Headers()
+    const token = tokenStore.get()
+    if (token) headers.set('Authorization', `Bearer ${token}`)
+    let response: Response
+    try {
+      response = await fetch(`/api/v1/remote/sessions/${sessionId}/frame.bin?after_seq=${afterSeq}`, {
+        headers,
+        signal,
+        cache: 'no-store',
+      })
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error
+      throw new ApiError(0, '网络异常，请检查 Control 服务是否可达')
+    }
+    if (response.status === 204) return null
+    if (!response.ok) {
+      if (response.status === 401) notifyUnauthorized()
+      let message = `HTTP ${response.status}`
+      try {
+        const data = (await response.json()) as Record<string, unknown>
+        message = String(data.error || data.message || message)
+      } catch {
+        // 忽略非 JSON 错误体
+      }
+      throw new ApiError(response.status, message)
+    }
+    const blob = await response.blob()
+    return {
+      seq: Number(response.headers.get('x-frame-seq') || 0),
+      width: Number(response.headers.get('x-frame-width') || 0),
+      height: Number(response.headers.get('x-frame-height') || 0),
+      blob,
+    }
+  },
   sendInput: (sessionId: string, event: Record<string, unknown>) =>
     post<{ accepted?: boolean; error?: string }>(`/api/v1/remote/sessions/${sessionId}/input`, { event }),
 
@@ -304,6 +343,11 @@ export const api = {
     ),
   closeShell: (sessionId: string, shellId: string) =>
     post<{ accepted?: boolean }>(`/api/v1/remote/sessions/${sessionId}/shell/${shellId}/close`, {}),
+  resizeShell: (sessionId: string, shellId: string, cols: number, rows: number) =>
+    post<{ accepted?: boolean }>(
+      `/api/v1/remote/sessions/${sessionId}/shell/${shellId}/resize`,
+      { cols, rows },
+    ),
 
   startMedia: (sessionId: string, kind: 'camera' | 'mic', fps = 2) =>
     post<RemoteMediaResult>(`/api/v1/remote/sessions/${sessionId}/media`, { kind, fps }),

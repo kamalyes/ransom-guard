@@ -647,6 +647,9 @@ async fn connect_and_run(
                     Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteShellClose(req)) })) => {
                         toolkit.close_shell(&req);
                     }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteShellResize(req)) })) => {
+                        toolkit.resize_shell(&req);
+                    }
                     Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteMediaStart(req)) })) => {
                         let active = crate::remote::toolkit::session_active(&remote_runtime, &req.session_id);
                         if active {

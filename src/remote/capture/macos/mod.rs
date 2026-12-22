@@ -15,7 +15,7 @@ use config::Config;
 use display::Display;
 use ffi::*;
 
-use super::RawFrame;
+use super::{fit_capture_size, CaptureGeometry, RawFrame};
 
 pub struct Capturer {
     stream: CGDisplayStreamRef,
@@ -26,42 +26,68 @@ pub struct Capturer {
     height: u32,
 }
 
-unsafe fn copy_surface(surface: IOSurfaceRef, width: u32, height: u32) -> Option<RawFrame> {
-    CFRetain(surface as *const c_void);
-    IOSurfaceIncrementUseCount(surface);
-    if IOSurfaceLock(surface, SURFACE_LOCK_READ_ONLY, std::ptr::null_mut()) != 0 {
-        IOSurfaceDecrementUseCount(surface);
-        CFRelease(surface as *const c_void);
+pub fn probe_geometry() -> CaptureGeometry {
+    Display::primary().geometry()
+}
+
+/// 从 IOSurface 读取真实宽高与行跨度，避免 Retina/对齐差异导致画面斜切花屏
+unsafe fn copy_locked_surface(surface: IOSurfaceRef) -> Option<RawFrame> {
+    let width = IOSurfaceGetWidthOfPlane(surface, 0);
+    let height = IOSurfaceGetHeightOfPlane(surface, 0);
+    if width == 0 || height == 0 {
         return None;
     }
-    let plane = IOSurfaceGetBaseAddressOfPlane(surface, 0);
     let stride = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
-    let min_stride = (width as usize).saturating_mul(4);
-    if plane.is_null() || stride < min_stride {
-        IOSurfaceUnlock(surface, SURFACE_LOCK_READ_ONLY, std::ptr::null_mut());
-        IOSurfaceDecrementUseCount(surface);
-        CFRelease(surface as *const c_void);
+    let min_stride = width.checked_mul(4)?;
+    if stride < min_stride {
         return None;
     }
-    let len = stride.saturating_mul(height as usize);
+    let mut base = IOSurfaceGetBaseAddressOfPlane(surface, 0);
+    if base.is_null() {
+        base = IOSurfaceGetBaseAddress(surface);
+    }
+    if base.is_null() {
+        return None;
+    }
+    let len = stride.checked_mul(height)?;
+    let alloc = IOSurfaceGetAllocSize(surface);
+    if alloc > 0 && len > alloc {
+        return None;
+    }
     let mut bgra = vec![0u8; len];
-    std::ptr::copy_nonoverlapping(plane as *const u8, bgra.as_mut_ptr(), len);
-    IOSurfaceUnlock(surface, SURFACE_LOCK_READ_ONLY, std::ptr::null_mut());
-    IOSurfaceDecrementUseCount(surface);
-    CFRelease(surface as *const c_void);
+    std::ptr::copy_nonoverlapping(base as *const u8, bgra.as_mut_ptr(), len);
     Some(RawFrame {
-        width,
-        height,
+        width: width as u32,
+        height: height as u32,
         stride,
         bgra,
     })
 }
 
+unsafe fn copy_surface(surface: IOSurfaceRef) -> Option<RawFrame> {
+    if surface.is_null() {
+        return None;
+    }
+    CFRetain(surface as *const c_void);
+    IOSurfaceIncrementUseCount(surface);
+    let frame = if IOSurfaceLock(surface, SURFACE_LOCK_READ_ONLY, std::ptr::null_mut()) == 0 {
+        let frame = copy_locked_surface(surface);
+        IOSurfaceUnlock(surface, SURFACE_LOCK_READ_ONLY, std::ptr::null_mut());
+        frame
+    } else {
+        None
+    };
+    IOSurfaceDecrementUseCount(surface);
+    CFRelease(surface as *const c_void);
+    frame
+}
+
 impl Capturer {
-    pub fn new() -> Result<Self, String> {
+    /// 打开主显示器采集流，按物理像素采集并按长边上限缩放
+    pub fn new(fps: u32) -> Result<Self, String> {
         let display = Display::primary();
-        let width = display.width();
-        let height = display.height();
+        let geometry = display.geometry();
+        let (width, height) = fit_capture_size(geometry.pixel_width, geometry.pixel_height);
         if width == 0 || height == 0 {
             return Err("无法获取主显示器尺寸".to_string());
         }
@@ -73,7 +99,7 @@ impl Capturer {
                   surface: IOSurfaceRef,
                   _update: CGDisplayStreamUpdateRef| {
                 if matches!(status, CGDisplayStreamFrameStatus::FrameComplete) && !surface.is_null() {
-                    if let Some(frame) = unsafe { copy_surface(surface, width as u32, height as u32) } {
+                    if let Some(frame) = unsafe { copy_surface(surface) } {
                         if let Ok(mut guard) = slot_cb.lock() {
                             *guard = Some(frame);
                         }
@@ -91,15 +117,15 @@ impl Capturer {
         let stream = unsafe {
             let cfg = Config {
                 cursor: true,
-                letterbox: false,
-                throttle: 0.0,
+                letterbox: true,
+                throttle: 1.0 / fps.max(1) as f64,
                 queue_length: 3,
             }
             .build();
             let s = CGDisplayStreamCreateWithDispatchQueue(
                 display.id(),
-                width,
-                height,
+                width as usize,
+                height as usize,
                 PixelFormat::Argb8888,
                 cfg,
                 queue,
@@ -120,8 +146,8 @@ impl Capturer {
                 queue,
                 _handler: handler,
                 slot,
-                width: width as u32,
-                height: height as u32,
+                width,
+                height,
             }),
             x => {
                 unsafe {

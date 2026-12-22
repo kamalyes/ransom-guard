@@ -48,9 +48,13 @@ export function joinRemote(dir: string, name: string) {
 export function parentRemote(dir: string) {
   if (!dir) return ''
   const norm = dir.replace(/[\\/]+$/, '')
+  if (!norm) return dir.startsWith('/') ? '/' : ''
   const index = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'))
-  if (index <= 0) return norm.slice(0, 1) === '/' ? '/' : ''
-  return norm.slice(0, index)
+  if (index < 0) return ''
+  if (index === 0) return norm[0] === '/' ? '/' : ''
+  const parent = norm.slice(0, index)
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`
+  return parent
 }
 
 export function accessState(input: {

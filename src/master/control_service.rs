@@ -569,6 +569,24 @@ impl ControlService for MasterControlService {
         }
     }
 
+    async fn resize_remote_shell(
+        &self,
+        request: Request<ResizeRemoteShellRequest>,
+    ) -> Result<Response<RemoteInputAck>, Status> {
+        authorize_control(&request)?;
+        let req = request.into_inner();
+        match self
+            .state
+            .resize_remote_shell(&req.session_id, &req.shell_id, req.cols, req.rows)
+        {
+            Ok(()) => Ok(Response::new(RemoteInputAck {
+                accepted: true,
+                error: String::new(),
+            })),
+            Err(e) => Err(map_err(e)),
+        }
+    }
+
     async fn start_remote_media(
         &self,
         request: Request<StartRemoteMediaRequest>,

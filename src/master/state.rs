@@ -33,8 +33,8 @@ const DEFAULT_HUNT_TTL_SECS: i64 = 3600;
 const MAX_AGENT_AUDIT_BATCH: usize = 200;
 const DEFAULT_REMOTE_TTL_SECS: i64 = 300;
 const MAX_REMOTE_TTL_SECS: i64 = 3600;
-const DEFAULT_REMOTE_FPS: u32 = 5;
-const MAX_REMOTE_FPS: u32 = 15;
+const DEFAULT_REMOTE_FPS: u32 = 15;
+const MAX_REMOTE_FPS: u32 = 30;
 /// 单块远程文件传输上限：按 offset 分块与断点续传
 pub const MAX_REMOTE_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REMOTE_SHELL_BUFFER: usize = 1024 * 1024;
@@ -145,11 +145,12 @@ struct RemoteAccessEntry {
     updated_by: String,
 }
 
-/// 远程终端输出缓存
+/// 远程终端输出缓存：data 保留窗口，base_offset 记录已裁剪字节数保证偏移单调
 #[derive(Clone, Debug)]
 struct RemoteShellBuffer {
     session_id: String,
     data: Vec<u8>,
+    base_offset: u64,
     eof: bool,
     error: String,
 }
@@ -3148,16 +3149,22 @@ impl SharedState {
         }
         let mut inner = self.inner.lock().unwrap();
         if opened.success {
-            bounded_insert(
-                &mut inner.remote_shells,
-                shell_id.clone(),
-                RemoteShellBuffer {
-                    session_id: opened.session_id.clone(),
-                    data: Vec::new(),
-                    eof: false,
-                    error: String::new(),
-                },
-            );
+            // 终端输出可能早于打开结果到达，保留已缓存的输出
+            if let Some(existing) = inner.remote_shells.get_mut(&shell_id) {
+                existing.session_id = opened.session_id.clone();
+            } else {
+                bounded_insert(
+                    &mut inner.remote_shells,
+                    shell_id.clone(),
+                    RemoteShellBuffer {
+                        session_id: opened.session_id.clone(),
+                        data: Vec::new(),
+                        base_offset: 0,
+                        eof: false,
+                        error: String::new(),
+                    },
+                );
+            }
         }
         bounded_insert(&mut inner.remote_shell_opens, shell_id, opened);
         Ok(())
@@ -3202,6 +3209,37 @@ impl SharedState {
         Ok(())
     }
 
+    /// 调整远程终端尺寸：校验会话与终端归属后下发 Agent
+    pub fn resize_remote_shell(
+        &self,
+        session_id: &str,
+        shell_id: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<(), StateError> {
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let session = active_remote_session(&inner, session_id)?;
+        let Some(buffer) = inner.remote_shells.get(shell_id.trim()) else {
+            return Err(StateError::not_found(format!("远程终端不存在: {shell_id}")));
+        };
+        if buffer.session_id != session.session_id {
+            return Err(StateError::invalid("远程终端与当前会话不匹配"));
+        }
+        let mut ev = blank_event(EventKind::RemoteShell);
+        ev.remote_shell_dispatch = Some(RemoteShellDispatch {
+            payload: Some(remote_shell_dispatch::Payload::Resize(RemoteShellResize {
+                request_id: shell_id.trim().to_string(),
+                session_id: session.session_id.clone(),
+                agent_id: session.agent_id,
+                cols: cols.clamp(20, 240),
+                rows: rows.clamp(5, 120),
+            })),
+        });
+        send_event(&inner, ev);
+        Ok(())
+    }
+
     /// 记录 Agent 回传的终端输出
     pub fn record_remote_shell_output(&self, output: RemoteShellOutput) -> Result<(), StateError> {
         let shell_id = output.request_id.trim().to_string();
@@ -3209,13 +3247,29 @@ impl SharedState {
             return Ok(());
         }
         let mut inner = self.inner.lock().unwrap();
+        if !inner.remote_shells.contains_key(&shell_id) {
+            bounded_insert(
+                &mut inner.remote_shells,
+                shell_id.clone(),
+                RemoteShellBuffer {
+                    session_id: output.session_id.clone(),
+                    data: Vec::new(),
+                    base_offset: 0,
+                    eof: false,
+                    error: String::new(),
+                },
+            );
+        }
         let Some(buffer) = inner.remote_shells.get_mut(&shell_id) else {
             return Ok(());
         };
-        if !output.data.is_empty() && buffer.data.len() < MAX_REMOTE_SHELL_BUFFER {
-            let remain = MAX_REMOTE_SHELL_BUFFER - buffer.data.len();
-            let take = output.data.len().min(remain);
-            buffer.data.extend_from_slice(&output.data[..take]);
+        if !output.data.is_empty() {
+            buffer.data.extend_from_slice(&output.data);
+            if buffer.data.len() > MAX_REMOTE_SHELL_BUFFER {
+                let excess = buffer.data.len() - MAX_REMOTE_SHELL_BUFFER;
+                buffer.data.drain(..excess);
+                buffer.base_offset += excess as u64;
+            }
         }
         if output.eof {
             buffer.eof = true;
@@ -3242,14 +3296,16 @@ impl SharedState {
         if buffer.session_id != session.session_id {
             return Err(StateError::invalid("远程终端与当前会话不匹配"));
         }
-        let start = (after as usize).min(buffer.data.len());
+        let total_end = buffer.base_offset + buffer.data.len() as u64;
+        let effective_after = after.max(buffer.base_offset).min(total_end);
+        let start = (effective_after - buffer.base_offset) as usize;
         Ok(RemoteShellOutput {
             request_id: shell_id.trim().to_string(),
             session_id: session.session_id,
             data: buffer.data[start..].to_vec(),
             eof: buffer.eof,
             error: buffer.error.clone(),
-            offset: start as u64,
+            offset: effective_after,
         })
     }
 

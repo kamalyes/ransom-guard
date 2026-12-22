@@ -49,7 +49,7 @@ export function DevicesPage() {
         reason: 'web console remote assist',
         ttlSecs: 1800,
         autoApprove: true,
-        fps: 5,
+        fps: 15,
         inputEnabled: true,
       })
       toast.success('远程会话已创建')

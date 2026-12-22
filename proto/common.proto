@@ -657,6 +657,16 @@ message RemoteShellClose {
   string agent_id = 3; // 目标 Agent | [EN] Target agent
 }
 
+// 调整远程终端尺寸：浏览器终端自适应窗口后通知 PTY
+// [EN] Resize remote shell: notify the PTY after the browser terminal fits the window
+message RemoteShellResize {
+  string request_id = 1; // 终端标识 | [EN] Shell identifier
+  string session_id = 2; // 远程会话标识 | [EN] Remote session identifier
+  string agent_id = 3; // 目标 Agent | [EN] Target agent
+  uint32 cols = 4; // 终端列数 | [EN] Terminal columns
+  uint32 rows = 5; // 终端行数 | [EN] Terminal rows
+}
+
 // 远程终端指令分发：Master 事件总线路由到 Agent
 // [EN] Remote shell command dispatch routed from the Master event bus to the agent
 message RemoteShellDispatch {
@@ -664,6 +674,7 @@ message RemoteShellDispatch {
     RemoteShellOpen open = 1; // 打开终端 | [EN] Open shell
     RemoteShellInput input = 2; // 写入终端 | [EN] Write to shell
     RemoteShellClose close = 3; // 关闭终端 | [EN] Close shell
+    RemoteShellResize resize = 4; // 调整终端尺寸 | [EN] Resize shell
   }
 }
 

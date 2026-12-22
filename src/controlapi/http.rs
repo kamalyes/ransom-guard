@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -71,6 +72,10 @@ pub async fn router(options: ControlOptions) -> Result<Router, String> {
             get(get_remote_frame),
         )
         .route(
+            "/api/v1/remote/sessions/:session_id/frame.bin",
+            get(get_remote_frame_bin),
+        )
+        .route(
             "/api/v1/remote/sessions/:session_id/input",
             post(send_remote_input),
         )
@@ -107,6 +112,10 @@ pub async fn router(options: ControlOptions) -> Result<Router, String> {
         .route(
             "/api/v1/remote/sessions/:session_id/shell/:shell_id/close",
             post(close_remote_shell),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/shell/:shell_id/resize",
+            post(resize_remote_shell),
         )
         .route(
             "/api/v1/remote/sessions/:session_id/media",
@@ -766,6 +775,56 @@ async fn get_remote_frame(
     }
 }
 
+fn sniff_image_mime(data: &[u8]) -> &'static str {
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if data.starts_with(&[0x89, 0x50, 0x4e, 0x47]) {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// 二进制画面帧：避免 base64 膨胀与 JSON 解析，配合前端 Blob URL 直接渲染
+async fn get_remote_frame_bin(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<RemoteFrameQuery>,
+) -> Response {
+    let mut client = state.client.clone();
+    match client
+        .get_remote_frame(GetRemoteFrameRequest {
+            session_id,
+            after_seq: query.after_seq.unwrap_or(0),
+        })
+        .await
+    {
+        Ok(resp) => {
+            let frame = resp.into_inner();
+            let mut headers = HeaderMap::new();
+            if let Ok(value) = HeaderValue::from_str(&frame.seq.to_string()) {
+                headers.insert("x-frame-seq", value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&frame.width.to_string()) {
+                headers.insert("x-frame-width", value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&frame.height.to_string()) {
+                headers.insert("x-frame-height", value);
+            }
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if frame.data.is_empty() {
+                return (StatusCode::NO_CONTENT, headers).into_response();
+            }
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(sniff_image_mime(&frame.data)),
+            );
+            (StatusCode::OK, headers, Bytes::from(frame.data)).into_response()
+        }
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
 async fn send_remote_input(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
@@ -1116,6 +1175,36 @@ async fn close_remote_shell(
             session_id,
             shell_id,
             actor,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn resize_remote_shell(
+    State(state): State<AppState>,
+    Path((session_id, shell_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let cols = body
+        .get("cols")
+        .and_then(value_u64)
+        .unwrap_or(120)
+        .min(u32::MAX as u64) as u32;
+    let rows = body
+        .get("rows")
+        .and_then(value_u64)
+        .unwrap_or(40)
+        .min(u32::MAX as u64) as u32;
+    let mut client = state.client.clone();
+    match client
+        .resize_remote_shell(ResizeRemoteShellRequest {
+            session_id,
+            shell_id,
+            cols,
+            rows,
         })
         .await
     {

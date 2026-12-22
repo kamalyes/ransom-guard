@@ -515,7 +515,7 @@ impl RemoteViewer {
                 match frame_client.remote_frame(&sid, after_seq) {
                     Ok(resp) => {
                         if !resp.data.is_empty() {
-                            match decode_png(&resp.data) {
+                            match decode_frame(&resp.data) {
                                 Ok(img) => {
                                     after_seq = after_seq.max(resp.seq);
                                     if let Ok(mut guard) = frame_slot.lock() {
@@ -541,7 +541,7 @@ impl RemoteViewer {
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(60));
             }
         });
 
@@ -583,6 +583,35 @@ impl RemoteViewer {
 impl Drop for RemoteViewer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn decode_frame(data: &[u8]) -> Result<ColorImage, String> {
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return decode_jpeg(data);
+    }
+    decode_png(data)
+}
+
+fn decode_jpeg(data: &[u8]) -> Result<ColorImage, String> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    let pixels = decoder
+        .decode()
+        .map_err(|e| format!("解码远程画面失败: {e}"))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| "解析远程画面失败".to_string())?;
+    let size = [info.width as usize, info.height as usize];
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => Ok(ColorImage::from_rgb(size, &pixels)),
+        jpeg_decoder::PixelFormat::L8 => {
+            let mut rgba = Vec::with_capacity(size[0] * size[1] * 4);
+            for value in pixels {
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+            Ok(ColorImage::from_rgba_unmultiplied(size, &rgba))
+        }
+        other => Err(format!("不支持的 JPEG 像素格式: {other:?}")),
     }
 }
 
@@ -1224,7 +1253,7 @@ impl eframe::App for RemoteApp {
                                                 &self.remote_reason,
                                                 self.remote_ttl_secs,
                                                 self.remote_auto_approve,
-                                                5,
+                                                15,
                                                 self.remote_input_enabled,
                                             ) {
                                                 Ok(session) => {

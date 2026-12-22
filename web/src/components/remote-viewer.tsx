@@ -10,12 +10,22 @@ import {
 } from 'react'
 import {
   IconAlertTriangle,
+  IconArrowLeft,
+  IconArrowRight,
   IconCamera,
+  IconChevronDown,
+  IconChevronUp,
+  IconClearAll,
+  IconClipboard,
+  IconCopy,
   IconDeviceDesktop,
   IconDownload,
+  IconEye,
+  IconEyeOff,
   IconFile,
   IconFolder,
   IconFolderUp,
+  IconHome,
   IconMicrophone,
   IconPlayerPlay,
   IconPlayerStop,
@@ -24,13 +34,15 @@ import {
   IconUpload,
   IconX,
 } from '@tabler/icons-react'
+import { FitAddon } from '@xterm/addon-fit'
+import { Terminal } from '@xterm/xterm'
+import '@xterm/xterm/css/xterm.css'
 import { toast } from 'sonner'
 import {
   api,
   b64ToBytes,
   b64ToText,
   bytesToB64,
-  textToB64,
   type RemoteFileEntry,
   type RemoteSession,
 } from '@/lib/api'
@@ -163,6 +175,8 @@ function DesktopTab({ session }: { session: RemoteSession }) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
   const dimsRef = useRef({ width: session.width || 0, height: session.height || 0 })
+  const urlRef = useRef<string | null>(null)
+  const lastInfoAtRef = useRef(0)
   const lastMoveRef = useRef(0)
   const [info, setInfo] = useState({ seq: 0, width: session.width || 0, height: session.height || 0, hint: '等待画面…' })
 
@@ -175,40 +189,59 @@ function DesktopTab({ session }: { session: RemoteSession }) {
 
   useEffect(() => {
     let alive = true
-    let inFlight = false
+    let timer: number | undefined
+    let idleDelay = 33
+    const controller = new AbortController()
+
+    const schedule = (delay: number) => {
+      if (!alive) return
+      timer = window.setTimeout(poll, delay)
+    }
+
     const poll = async () => {
-      if (!alive || inFlight) return
-      inFlight = true
+      if (!alive) return
       try {
-        const frame = await api.frame(session.sessionId, seqRef.current)
+        const frame = await api.frameBinary(session.sessionId, seqRef.current, controller.signal)
         if (!alive) return
-        const seq = toNumber(frame.seq)
-        if (frame.data && imgRef.current) {
-          seqRef.current = seq
-          dimsRef.current = { width: frame.width || dimsRef.current.width, height: frame.height || dimsRef.current.height }
-          imgRef.current.src = `data:image/png;base64,${frame.data}`
-          setInfo({
-            seq,
-            width: dimsRef.current.width,
-            height: dimsRef.current.height,
-            hint: `画面 ${dimsRef.current.width}×${dimsRef.current.height}`,
-          })
-        } else if (frame.error) {
-          setInfo(prev => ({ ...prev, hint: frame.error || '' }))
+        if (frame && frame.blob.size > 0 && imgRef.current) {
+          idleDelay = 33
+          seqRef.current = frame.seq
+          const width = frame.width || dimsRef.current.width
+          const height = frame.height || dimsRef.current.height
+          dimsRef.current = { width, height }
+          const nextUrl = URL.createObjectURL(frame.blob)
+          const prevUrl = urlRef.current
+          urlRef.current = nextUrl
+          imgRef.current.src = nextUrl
+          if (prevUrl) {
+            window.setTimeout(() => URL.revokeObjectURL(prevUrl), 1000)
+          }
+          const now = performance.now()
+          if (now - lastInfoAtRef.current > 400) {
+            lastInfoAtRef.current = now
+            setInfo({ seq: frame.seq, width, height, hint: `画面 ${width}×${height}` })
+          }
+        } else {
+          // 无新帧时逐步退避，降低空闲期请求压力，有新帧立即恢复 30fps 轮询
+          idleDelay = Math.min(120, idleDelay + 12)
         }
+        schedule(idleDelay)
       } catch (error) {
-        if (alive) {
-          setInfo(prev => ({ ...prev, hint: error instanceof Error ? error.message : '画面获取失败' }))
-        }
-      } finally {
-        inFlight = false
+        if (!alive || (error instanceof DOMException && error.name === 'AbortError')) return
+        setInfo(prev => ({ ...prev, hint: error instanceof Error ? error.message : '画面获取失败' }))
+        schedule(400)
       }
     }
+
     void poll()
-    const timer = setInterval(poll, 110)
     return () => {
       alive = false
-      clearInterval(timer)
+      controller.abort()
+      if (timer) window.clearTimeout(timer)
+      if (urlRef.current) {
+        URL.revokeObjectURL(urlRef.current)
+        urlRef.current = null
+      }
     }
   }, [session.sessionId])
 
@@ -315,6 +348,18 @@ function DesktopTab({ session }: { session: RemoteSession }) {
 
 /* ---------------- Files ---------------- */
 
+type FileSortKey = 'name' | 'size' | 'modified'
+
+function formatTransferSpeed(bytes: number, total: number, startedAt: number) {
+  const elapsed = Math.max(0.001, (performance.now() - startedAt) / 1000)
+  const speed = bytes / elapsed
+  const remain = total > 0 ? Math.max(0, total - bytes) : 0
+  const eta = speed > 0 ? remain / speed : 0
+  const speedText = speed > 0 ? `${formatBytes(speed)}/s` : '—'
+  const etaText = eta > 0 && eta < 86400 ? ` · 剩余 ${Math.ceil(eta)}s` : ''
+  return `${speedText}${etaText}`
+}
+
 function FilesTab({ session }: { session: RemoteSession }) {
   const [path, setPath] = useState('')
   const [inputPath, setInputPath] = useState('')
@@ -323,21 +368,39 @@ function FilesTab({ session }: { session: RemoteSession }) {
   const [error, setError] = useState('')
   const [progress, setProgress] = useState<{ label: string; percent: number; tone: 'info' | 'ok' | 'bad' } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [showHidden, setShowHidden] = useState(false)
+  const [sort, setSort] = useState<{ key: FileSortKey; dir: 'asc' | 'desc' }>({ key: 'name', dir: 'asc' })
+  const [backStack, setBackStack] = useState<string[]>([])
+  const [forwardStack, setForwardStack] = useState<string[]>([])
+  const [dragging, setDragging] = useState(false)
   const uploadRef = useRef<HTMLInputElement>(null)
+  const cancelRef = useRef(false)
+  const pathRef = useRef('')
+  pathRef.current = path
+
+  useEffect(
+    () => () => {
+      cancelRef.current = true
+    },
+    [],
+  )
 
   const load = useCallback(
-    async (target: string) => {
+    async (target: string): Promise<string | null> => {
       setLoading(true)
       setError('')
       try {
         const result = await api.listFiles(session.sessionId, target)
         if (result.error) throw new Error(result.error)
-        setPath(result.path || target)
-        setInputPath(result.path || target)
+        const resolved = result.path || target
+        setPath(resolved)
+        setInputPath(resolved)
         setEntries(result.entries || [])
+        return resolved
       } catch (err) {
         setError(err instanceof Error ? err.message : '读取目录失败')
         setEntries([])
+        return null
       } finally {
         setLoading(false)
       }
@@ -345,20 +408,127 @@ function FilesTab({ session }: { session: RemoteSession }) {
     [session.sessionId],
   )
 
+  const navigate = useCallback(
+    async (target: string) => {
+      const current = pathRef.current
+      const resolved = await load(target)
+      if (resolved && resolved !== current) {
+        if (current) setBackStack(prev => [...prev, current].slice(-30))
+        setForwardStack([])
+      }
+    },
+    [load],
+  )
+
+  const goBack = async () => {
+    const target = backStack[backStack.length - 1]
+    if (!target) return
+    const current = pathRef.current
+    const resolved = await load(target)
+    if (resolved) {
+      setBackStack(prev => prev.slice(0, -1))
+      if (current) setForwardStack(prev => [...prev, current].slice(-30))
+    }
+  }
+
+  const goForward = async () => {
+    const target = forwardStack[forwardStack.length - 1]
+    if (!target) return
+    const current = pathRef.current
+    const resolved = await load(target)
+    if (resolved) {
+      setForwardStack(prev => prev.slice(0, -1))
+      if (current) setBackStack(prev => [...prev, current].slice(-30))
+    }
+  }
+
   useEffect(() => {
     void load('')
   }, [load])
 
+  const crumbs = useMemo(() => {
+    if (!path) return [] as Array<{ label: string; path: string }>
+    const isWindows = /^[A-Za-z]:[\\/]/.test(path)
+    const parts = path.split(/[\\/]+/).filter(Boolean)
+    const items: Array<{ label: string; path: string }> = []
+    if (!isWindows) items.push({ label: '/', path: '/' })
+    let acc = ''
+    parts.forEach((part, index) => {
+      if (isWindows && index === 0) acc = `${part}\\`
+      else if (isWindows) acc = `${acc.replace(/\\$/, '')}\\${part}`
+      else acc = `${acc}/${part}`
+      items.push({ label: part, path: acc })
+    })
+    return items
+  }, [path])
+
+  const visibleEntries = useMemo(() => {
+    const list = entries.filter(entry => showHidden || !entry.name.startsWith('.'))
+    const direction = sort.dir === 'asc' ? 1 : -1
+    return [...list].sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+      if (sort.key === 'name') {
+        return a.name.localeCompare(b.name, 'zh-CN', { numeric: true }) * direction
+      }
+      if (sort.key === 'size') return (toNumber(a.size) - toNumber(b.size)) * direction
+      return (toNumber(a.modifiedAtUnix) - toNumber(b.modifiedAtUnix)) * direction
+    })
+  }, [entries, showHidden, sort])
+
+  const stats = useMemo(() => {
+    let files = 0
+    let dirs = 0
+    let total = 0
+    for (const entry of visibleEntries) {
+      if (entry.isDir) {
+        dirs += 1
+      } else {
+        files += 1
+        total += toNumber(entry.size)
+      }
+    }
+    return { files, dirs, total }
+  }, [visibleEntries])
+
+  const toggleSort = (key: FileSortKey) => {
+    setSort(prev =>
+      prev.key === key
+        ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+        : { key, dir: key === 'modified' ? 'desc' : 'asc' },
+    )
+  }
+
+  const sortMark = (key: FileSortKey) => {
+    if (sort.key !== key) return null
+    return sort.dir === 'asc' ? <IconChevronUp size={12} /> : <IconChevronDown size={12} />
+  }
+
+  const sizeLabel = (entry: RemoteFileEntry) => {
+    if (entry.isDir) return '—'
+    const bytes = toNumber(entry.size)
+    return bytes <= 0 ? '0 B' : formatBytes(bytes)
+  }
+
+  const parent = parentRemote(path)
+  const atRoot = !parent || parent === path
+
   const download = async (remotePath: string) => {
     const name = remotePath.split(/[\\/]/).pop() || 'download.bin'
+    cancelRef.current = false
     setBusy(true)
     let offset = 0
     let total = 0
     let retries = 0
     const parts: Uint8Array[] = []
+    const startedAt = performance.now()
     try {
       toast.info(`开始下载 ${name}`)
       for (;;) {
+        if (cancelRef.current) {
+          setProgress({ label: `已取消下载 ${name} · 已接收 ${offset ? formatBytes(offset) : '0 B'}`, percent: 0, tone: 'bad' })
+          toast.info(`已取消下载 ${name}`)
+          return
+        }
         try {
           const chunk = await api.downloadChunk(session.sessionId, remotePath, offset)
           if (chunk.error) throw new Error(chunk.error)
@@ -369,7 +539,7 @@ function FilesTab({ session }: { session: RemoteSession }) {
             offset = toNumber(chunk.nextOffset) || offset + bytes.length
           }
           setProgress({
-            label: `下载中 ${formatBytes(offset)} / ${formatBytes(total)} · 续传偏移 ${offset}`,
+            label: `下载 ${name} · ${offset > 0 ? formatBytes(offset) : '0 B'} / ${total > 0 ? formatBytes(total) : '—'} · ${formatTransferSpeed(offset, total, startedAt)}`,
             percent: total ? Math.min(100, (offset / total) * 100) : 0,
             tone: 'info',
           })
@@ -391,7 +561,7 @@ function FilesTab({ session }: { session: RemoteSession }) {
       link.click()
       link.remove()
       setTimeout(() => URL.revokeObjectURL(url), 5000)
-      setProgress({ label: `下载完成 ${name} · ${formatBytes(offset)}`, percent: 100, tone: 'ok' })
+      setProgress({ label: `下载完成 ${name} · ${offset ? formatBytes(offset) : '0 B'} · 用时 ${Math.max(0.1, (performance.now() - startedAt) / 1000).toFixed(1)}s`, percent: 100, tone: 'ok' })
       toast.success(`已下载 ${name}`)
     } catch (err) {
       const message = err instanceof Error ? err.message : '下载失败'
@@ -399,54 +569,75 @@ function FilesTab({ session }: { session: RemoteSession }) {
       toast.error(message)
     } finally {
       setBusy(false)
+      cancelRef.current = false
     }
   }
 
-  const upload = async (file: File) => {
-    const remotePath = joinRemote(path, file.name)
-    const chunkSize = 512 * 1024
-    let offset = 0
-    let retries = 0
+  const uploadFiles = async (files: File[]) => {
+    if (!files.length) return
+    cancelRef.current = false
     setBusy(true)
+    const targetDir = pathRef.current
+    let totalDone = 0
+    let totalBytes = 0
     try {
-      toast.info(`开始上传 ${file.name}`)
-      for (;;) {
-        try {
-          const end = Math.min(file.size, offset + chunkSize)
-          const buffer = new Uint8Array(await file.slice(offset, end).arrayBuffer())
-          const eof = end >= file.size
-          const ack = await api.uploadChunk(session.sessionId, {
-            path: remotePath,
-            dataBase64: bytesToB64(buffer),
-            overwrite: offset === 0,
-            offset,
-            eof,
-          })
-          if (!ack.success) throw new Error(ack.error || '上传失败')
-          offset = toNumber(ack.nextOffset) || end
-          retries = 0
-          setProgress({
-            label: `上传中 ${formatBytes(offset)} / ${formatBytes(file.size)} · 续传偏移 ${offset}`,
-            percent: file.size ? Math.min(100, (offset / file.size) * 100) : 100,
-            tone: 'info',
-          })
-          if (eof || offset >= file.size) break
-        } catch (err) {
-          retries += 1
-          if (retries > 3) throw err
-          toast.warning(`上传中断，从偏移 ${offset} 续传`)
-          await sleep(600)
+      for (let index = 0; index < files.length; index += 1) {
+        const file = files[index]
+        const remotePath = joinRemote(targetDir, file.name)
+        const chunkSize = 1024 * 1024
+        let offset = 0
+        let retries = 0
+        const startedAt = performance.now()
+        const prefix = files.length > 1 ? `[${index + 1}/${files.length}] ` : ''
+        toast.info(`开始上传 ${file.name}`)
+        for (;;) {
+          if (cancelRef.current) {
+            setProgress({ label: `已取消上传 · 已完成 ${totalDone ? formatBytes(totalDone) : '0 B'}`, percent: 0, tone: 'bad' })
+            toast.info('已取消上传')
+            return
+          }
+          try {
+            const end = Math.min(file.size, offset + chunkSize)
+            const buffer = new Uint8Array(await file.slice(offset, end).arrayBuffer())
+            const eof = end >= file.size
+            const ack = await api.uploadChunk(session.sessionId, {
+              path: remotePath,
+              dataBase64: bytesToB64(buffer),
+              overwrite: offset === 0,
+              offset,
+              eof,
+            })
+            if (!ack.success) throw new Error(ack.error || '上传失败')
+            offset = toNumber(ack.nextOffset) || end
+            retries = 0
+            const done = totalDone + offset
+            const all = totalBytes + file.size
+            setProgress({
+              label: `${prefix}上传 ${file.name} · ${offset > 0 ? formatBytes(offset) : '0 B'} / ${file.size > 0 ? formatBytes(file.size) : '0 B'} · ${formatTransferSpeed(done, all, startedAt)}`,
+              percent: file.size ? Math.min(100, (offset / file.size) * 100) : 100,
+              tone: 'info',
+            })
+            if (eof || offset >= file.size) break
+          } catch (err) {
+            retries += 1
+            if (retries > 3) throw err
+            toast.warning(`上传中断，从偏移 ${offset} 续传`)
+            await sleep(600)
+          }
         }
+        totalDone += file.size
+        totalBytes += file.size
       }
-      setProgress({ label: `上传完成 ${remotePath} · ${formatBytes(file.size)}`, percent: 100, tone: 'ok' })
-      toast.success(`已上传 ${file.name}`)
-      await load(path)
+      setProgress({ label: `上传完成 · 共 ${files.length} 个文件 · ${totalDone ? formatBytes(totalDone) : '0 B'}`, percent: 100, tone: 'ok' })
+      toast.success(files.length > 1 ? `已上传 ${files.length} 个文件` : `已上传 ${files[0].name}`)
+      await load(targetDir)
     } catch (err) {
       const message = err instanceof Error ? err.message : '上传失败'
-      setProgress({ label: `上传失败：${message} · 已确认偏移 ${offset}`, percent: 0, tone: 'bad' })
+      setProgress({ label: `上传失败：${message}`, percent: 0, tone: 'bad' })
       toast.error(message)
     } finally {
       setBusy(false)
+      cancelRef.current = false
       if (uploadRef.current) uploadRef.current.value = ''
     }
   }
@@ -454,20 +645,44 @@ function FilesTab({ session }: { session: RemoteSession }) {
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1">
+          <button type="button" className="btn btn-sm" disabled={backStack.length === 0} onClick={() => void goBack()} title="后退">
+            <IconArrowLeft size={14} stroke={1.7} />
+          </button>
+          <button type="button" className="btn btn-sm" disabled={forwardStack.length === 0} onClick={() => void goForward()} title="前进">
+            <IconArrowRight size={14} stroke={1.7} />
+          </button>
+          <button type="button" className="btn btn-sm" disabled={atRoot} onClick={() => void navigate(parent)} title="上级目录">
+            <IconFolderUp size={14} stroke={1.7} /> 上级
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => void navigate('')} title="主目录">
+            <IconHome size={14} stroke={1.7} />
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => void navigate(path)} title="刷新当前目录">
+            <IconRefresh size={14} stroke={1.7} />
+          </button>
+        </div>
         <input
           className="input h-9 min-w-[220px] flex-1 font-mono text-xs"
           value={inputPath}
           onChange={event => setInputPath(event.target.value)}
           onKeyDown={event => {
-            if (event.key === 'Enter') void load(inputPath.trim())
+            if (event.key === 'Enter') void navigate(inputPath.trim())
+            if (event.key === 'Escape') setInputPath(path)
           }}
-          placeholder="远端目录路径，留空表示用户主目录"
+          placeholder="输入绝对路径或 ~/子目录，回车跳转"
         />
-        <button type="button" className="btn btn-sm" onClick={() => void load(inputPath.trim())}>
-          <IconRefresh size={14} stroke={1.7} /> 打开目录
+        <button type="button" className="btn btn-sm" onClick={() => void navigate(inputPath.trim())}>
+          跳转
         </button>
-        <button type="button" className="btn btn-sm" onClick={() => void load(parentRemote(path))}>
-          <IconFolderUp size={14} stroke={1.7} /> 上级
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => setShowHidden(prev => !prev)}
+          title={showHidden ? '隐藏以 . 开头的条目' : '显示以 . 开头的条目'}
+        >
+          {showHidden ? <IconEye size={14} stroke={1.7} /> : <IconEyeOff size={14} stroke={1.7} />}
+          {showHidden ? '含隐藏' : '隐藏文件'}
         </button>
         <button
           type="button"
@@ -475,15 +690,16 @@ function FilesTab({ session }: { session: RemoteSession }) {
           disabled={busy}
           onClick={() => uploadRef.current?.click()}
         >
-          <IconUpload size={14} stroke={1.7} /> 上传文件
+          <IconUpload size={14} stroke={1.7} /> 上传
         </button>
         <input
           ref={uploadRef}
           type="file"
+          multiple
           className="hidden"
           onChange={event => {
-            const file = event.target.files?.[0]
-            if (file) void upload(file)
+            const files = Array.from(event.target.files || [])
+            if (files.length) void uploadFiles(files)
           }}
         />
       </div>
@@ -493,48 +709,112 @@ function FilesTab({ session }: { session: RemoteSession }) {
           <div className="rg-progress">
             <i style={{ width: `${progress.percent}%` }} />
           </div>
-          <div className={`mt-2 text-xs ${progress.tone === 'bad' ? 'text-danger' : progress.tone === 'ok' ? 'text-success' : 'text-muted-fg'}`}>
-            {progress.label}
+          <div className={`mt-2 flex items-center gap-2 text-xs ${progress.tone === 'bad' ? 'text-danger' : progress.tone === 'ok' ? 'text-success' : 'text-muted-fg'}`}>
+            <span className="min-w-0 flex-1 truncate">{progress.label}</span>
+            {busy ? (
+              <button
+                type="button"
+                className="btn btn-xs shrink-0"
+                onClick={() => {
+                  cancelRef.current = true
+                }}
+              >
+                取消
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
 
-      <div className="overflow-hidden rounded-xl border border-border">
-        <div className="flex items-center gap-2 border-b border-border bg-muted/25 px-3 py-2 text-xs text-muted-fg">
-          <span className="truncate font-mono">{path || '~'}</span>
-          <span className="ml-auto">{loading ? '读取中…' : `${entries.length} 项`}</span>
+      <div
+        className={`relative overflow-hidden rounded-xl border transition-colors ${dragging ? 'border-primary bg-primary/5' : 'border-border'}`}
+        onDragOver={event => {
+          event.preventDefault()
+          if (!dragging) setDragging(true)
+        }}
+        onDragLeave={event => {
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+          setDragging(false)
+        }}
+        onDrop={event => {
+          event.preventDefault()
+          setDragging(false)
+          const files = Array.from(event.dataTransfer.files || [])
+          if (files.length) void uploadFiles(files)
+        }}
+      >
+        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-muted/25 px-3 py-2 text-xs text-muted-fg">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
+            {crumbs.length === 0 ? (
+              <span className="font-mono">~</span>
+            ) : (
+              crumbs.map((crumb, index) => (
+                <span key={crumb.path} className="inline-flex items-center gap-0.5">
+                  {index > 0 ? <span className="text-subtle">/</span> : null}
+                  <button
+                    type="button"
+                    className="max-w-[180px] truncate rounded px-1 py-0.5 font-mono hover:bg-muted"
+                    onClick={() => void navigate(crumb.path)}
+                    title={crumb.path}
+                  >
+                    {crumb.label}
+                  </button>
+                </span>
+              ))
+            )}
+          </div>
+          <span className="ml-auto whitespace-nowrap">
+            {loading
+              ? '读取中…'
+              : `${visibleEntries.length} 项 · ${stats.files} 文件 · ${stats.dirs} 目录 · 合计 ${stats.total ? formatBytes(stats.total) : '0 B'}`}
+          </span>
+        </div>
+        <div className="rg-file-head">
+          <button type="button" onClick={() => toggleSort('name')}>
+            名称 {sortMark('name')}
+          </button>
+          <button type="button" className="justify-end" onClick={() => toggleSort('size')}>
+            大小 {sortMark('size')}
+          </button>
+          <button type="button" onClick={() => toggleSort('modified')}>
+            修改时间 {sortMark('modified')}
+          </button>
+          <span />
         </div>
         {error ? (
           <div className="flex items-center gap-2 p-6 text-sm text-danger">
             <IconAlertTriangle size={16} /> {error}
           </div>
-        ) : entries.length === 0 ? (
-          <div className="p-8 text-center text-sm text-muted-fg">{loading ? '正在读取目录…' : '空目录'}</div>
+        ) : visibleEntries.length === 0 ? (
+          <div className="p-8 text-center text-sm text-muted-fg">
+            {loading ? '正在读取目录…' : showHidden ? '空目录' : '空目录（可开启“隐藏文件”查看以 . 开头的条目）'}
+          </div>
         ) : (
-          <div className="max-h-[340px] overflow-auto">
-            {entries.map(entry => (
+          <div className="max-h-[360px] overflow-auto">
+            {visibleEntries.map(entry => (
               <div key={entry.path} className="rg-file-row">
                 <button
                   type="button"
                   className={`flex min-w-0 items-center gap-2 text-left ${entry.isDir ? 'text-primary' : ''}`}
                   onClick={() => {
-                    if (entry.isDir) void load(entry.path)
+                    if (entry.isDir) void navigate(entry.path)
                     else void download(entry.path)
                   }}
                 >
                   {entry.isDir ? <IconFolder size={16} className="shrink-0" /> : <IconFile size={16} className="shrink-0 text-muted-fg" />}
-                  <span className="truncate">{entry.name}</span>
+                  <span className="truncate" title={entry.name}>
+                    {entry.name}
+                  </span>
                 </button>
-                <span className="text-xs text-muted-fg">{entry.isDir ? '目录' : formatBytes(toNumber(entry.size))}</span>
+                <span className="text-right font-mono text-xs tabular-nums text-muted-fg">{sizeLabel(entry)}</span>
                 <span className="text-xs text-subtle">{fmtUnix(entry.modifiedAtUnix)}</span>
-                <div>
-                  {entry.isDir ? null : (
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      disabled={busy}
-                      onClick={() => void download(entry.path)}
-                    >
+                <div className="flex justify-end">
+                  {entry.isDir ? (
+                    <button type="button" className="btn btn-xs" onClick={() => void navigate(entry.path)}>
+                      打开
+                    </button>
+                  ) : (
+                    <button type="button" className="btn btn-xs" disabled={busy} onClick={() => void download(entry.path)}>
                       <IconDownload size={13} /> 下载
                     </button>
                   )}
@@ -543,9 +823,14 @@ function FilesTab({ session }: { session: RemoteSession }) {
             ))}
           </div>
         )}
+        {dragging ? (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-primary/10 text-sm font-medium text-primary">
+            <IconUpload size={18} /> 释放文件上传到当前目录
+          </div>
+        ) : null}
       </div>
       <p className="mt-3 text-xs text-subtle">
-        支持断点续传：大文件按 1 MiB 分块下载、512 KiB 分块上传，中断后从已确认偏移继续
+        支持断点续传与拖拽上传：大文件按 1 MiB 分块下载与上传，中断后从已确认偏移继续
       </p>
     </div>
   )
@@ -560,18 +845,15 @@ interface ShellHandle {
 
 function TerminalTab({ session, shellRef }: { session: RemoteSession; shellRef: React.MutableRefObject<ShellHandle> }) {
   const [shellId, setShellId] = useState<string | null>(null)
-  const [output, setOutput] = useState('')
-  const [input, setInput] = useState('')
   const [opening, setOpening] = useState(false)
   const [state, setState] = useState<'idle' | 'open' | 'exited'>('idle')
   const offsetRef = useRef(0)
-  const outRef = useRef<HTMLPreElement>(null)
+  const containerRef = useRef<HTMLDivElement>(null)
+  const termRef = useRef<Terminal | null>(null)
+  const fitRef = useRef<FitAddon | null>(null)
   const shellIdRef = useRef<string | null>(null)
+  const sendChainRef = useRef<Promise<void>>(Promise.resolve())
   shellIdRef.current = shellId
-
-  const append = useCallback((text: string) => {
-    setOutput(prev => (prev + text).slice(-120000))
-  }, [])
 
   const closeShell = useCallback(async () => {
     const id = shellIdRef.current
@@ -584,66 +866,146 @@ function TerminalTab({ session, shellRef }: { session: RemoteSession; shellRef: 
     shellIdRef.current = null
     setShellId(null)
     setState('idle')
+    termRef.current?.writeln('\r\n\x1b[2m[终端已关闭]\x1b[0m')
   }, [session.sessionId])
 
   useEffect(() => {
     shellRef.current = { shellId, stop: closeShell }
   }, [shellId, closeShell, shellRef])
 
+  // 初始化 xterm：点击终端即可直接键入，支持 Cmd/Ctrl+V 粘贴、Tab 补全、历史命令与彩色输出
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 12.5,
+      fontFamily: "'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace",
+      lineHeight: 1.35,
+      scrollback: 6000,
+      convertEol: false,
+      theme: {
+        background: '#03070e',
+        foreground: '#cfe6ff',
+        cursor: '#5eead4',
+        selectionBackground: 'rgba(94, 234, 212, 0.28)',
+      },
+    })
+    const fit = new FitAddon()
+    term.loadAddon(fit)
+    term.open(container)
+    try {
+      fit.fit()
+    } catch {
+      /* 容器尚未完成布局时忽略 */
+    }
+    const dataDisposable = term.onData(data => {
+      const id = shellIdRef.current
+      if (!id) return
+      const bytes = new TextEncoder().encode(data)
+      // 串行发送并分块，保证粘贴长文本顺序且不超过后端单次 64 KiB 限制
+      sendChainRef.current = sendChainRef.current.then(async () => {
+        const chunkSize = 32 * 1024
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+          const slice = bytes.subarray(offset, offset + chunkSize)
+          await api.shellInput(session.sessionId, id, bytesToB64(slice)).catch(() => {})
+        }
+      })
+    })
+    const resizeDisposable = term.onResize(({ cols, rows }) => {
+      const id = shellIdRef.current
+      if (!id) return
+      void api.resizeShell(session.sessionId, id, cols, rows).catch(() => {})
+    })
+    const observer = new ResizeObserver(() => {
+      try {
+        fit.fit()
+      } catch {
+        /* 容器隐藏时忽略 */
+      }
+    })
+    observer.observe(container)
+    termRef.current = term
+    fitRef.current = fit
+    return () => {
+      observer.disconnect()
+      dataDisposable.dispose()
+      resizeDisposable.dispose()
+      term.dispose()
+      termRef.current = null
+      fitRef.current = null
+    }
+  }, [session.sessionId])
+
   useEffect(() => {
     if (!shellId) return
     let alive = true
-    let inFlight = false
+    let timer: number | undefined
+    let delay = 40
+    const schedule = (ms: number) => {
+      if (alive) timer = window.setTimeout(poll, ms)
+    }
     const poll = async () => {
-      if (!alive || inFlight) return
-      inFlight = true
+      if (!alive) return
       try {
         const result = await api.shellOutput(session.sessionId, shellId, offsetRef.current)
         if (!alive) return
         if (result.data) {
           const bytes = b64ToBytes(result.data)
           offsetRef.current = toNumber(result.offset) + bytes.length
-          append(new TextDecoder().decode(bytes))
+          termRef.current?.write(bytes)
+          delay = 40
+        } else {
+          delay = Math.min(140, delay + 15)
         }
-        if (result.error) append(`\n[错误] ${result.error}\n`)
+        if (result.error) {
+          termRef.current?.writeln(`\r\n\x1b[31m[错误] ${result.error}\x1b[0m`)
+        }
         if (result.eof) {
-          append('\n[终端已退出]\n')
+          termRef.current?.writeln('\r\n\x1b[33m[终端已退出]\x1b[0m')
           setState('exited')
           setShellId(null)
+          return
         }
+        schedule(delay)
       } catch {
-        /* 瞬时错误忽略，下一轮重试 */
-      } finally {
-        inFlight = false
+        schedule(300)
       }
     }
     void poll()
-    const timer = setInterval(poll, 220)
     return () => {
       alive = false
-      clearInterval(timer)
+      if (timer) window.clearTimeout(timer)
     }
-  }, [shellId, session.sessionId, append])
-
-  useEffect(() => {
-    const el = outRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }, [output])
+  }, [shellId, session.sessionId])
 
   const openShell = async () => {
     setOpening(true)
     try {
-      const opened = await api.openShell(session.sessionId, 120, 40)
+      const term = termRef.current
+      const fit = fitRef.current
+      if (fit) {
+        try {
+          fit.fit()
+        } catch {
+          /* 忽略未布局状态 */
+        }
+      }
+      const cols = term?.cols || 120
+      const rows = term?.rows || 40
+      const opened = await api.openShell(session.sessionId, cols, rows)
       if (!opened.success) {
         toast.error(opened.error || '终端启动失败')
         return
       }
       offsetRef.current = 0
-      setOutput('')
+      term?.reset()
+      term?.writeln(`\x1b[2m# ${opened.shell || 'shell'} · ${opened.cwd || ''} · 点击终端直接输入，支持 Ctrl/Cmd+V 粘贴\x1b[0m`)
+      shellIdRef.current = opened.requestId
       setShellId(opened.requestId)
       setState('open')
-      append(`# ${opened.shell || 'shell'} · ${opened.cwd || ''}\n`)
-      toast.success('远程终端已打开')
+      term?.focus()
+      toast.success('远程终端已连接')
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '终端启动失败')
     } finally {
@@ -651,64 +1013,73 @@ function TerminalTab({ session, shellRef }: { session: RemoteSession; shellRef: 
     }
   }
 
-  const send = async (text: string) => {
-    if (!shellId || !text) return
+  const copySelection = async () => {
+    const selection = termRef.current?.getSelection()
+    if (!selection) {
+      toast.info('请先在终端中选中要复制的文本')
+      return
+    }
     try {
-      await api.shellInput(session.sessionId, shellId, textToB64(text))
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : '终端输入失败')
+      await navigator.clipboard.writeText(selection)
+      toast.success('已复制选中内容')
+    } catch {
+      toast.error('剪贴板写入失败')
+    }
+  }
+
+  const pasteFromClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (!text) return
+      termRef.current?.paste(text)
+      termRef.current?.focus()
+    } catch {
+      toast.error('浏览器未授权读取剪贴板，请直接在终端中按 Ctrl/Cmd+V 粘贴')
     }
   }
 
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <button type="button" className="btn btn-sm btn-primary" disabled={opening || !!shellId} onClick={openShell}>
+        <button type="button" className="btn btn-sm btn-primary" disabled={opening || !!shellId} onClick={() => void openShell()}>
           <IconPlayerPlay size={14} /> {opening ? '启动中…' : '打开终端'}
         </button>
         <button type="button" className="btn btn-sm" disabled={!shellId} onClick={() => void closeShell()}>
           <IconPlayerStop size={14} /> 关闭终端
         </button>
+        <button type="button" className="btn btn-sm" disabled={!shellId} onClick={() => termRef.current?.clear()}>
+          <IconClearAll size={14} /> 清屏
+        </button>
+        <button type="button" className="btn btn-sm" disabled={!shellId} onClick={() => void copySelection()}>
+          <IconCopy size={14} /> 复制
+        </button>
+        <button type="button" className="btn btn-sm" disabled={!shellId} onClick={() => void pasteFromClipboard()}>
+          <IconClipboard size={14} /> 粘贴
+        </button>
         <span className="badge badge-muted">
           <span className={`status-dot ${state === 'open' ? 'is-online' : 'is-offline'}`} />
           {state === 'open' ? '已连接' : state === 'exited' ? '已退出' : '未连接'}
         </span>
-        <span className="ml-auto text-xs text-subtle">Agent 本机 shell · 全程审计留痕</span>
+        <span className="ml-auto text-xs text-subtle">PTY 真终端 · 全程审计留痕</span>
       </div>
 
-      <pre ref={outRef} className="rg-term">
-        {output || '点击“打开终端”启动 Agent 本机 shell\n'}
-      </pre>
+      <div
+        ref={containerRef}
+        className={`rg-term-wrap ${shellId ? '' : 'is-idle'}`}
+        onClick={() => termRef.current?.focus()}
+      >
+        {state === 'idle' && !shellId ? (
+          <div className="rg-term-empty">点击“打开终端”连接 Agent 本机 PTY，支持直接输入、粘贴、Tab 补全与彩色输出</div>
+        ) : null}
+      </div>
 
-      <div className="mt-3 flex items-center gap-2">
-        <input
-          className="input h-9 flex-1 font-mono text-xs"
-          disabled={!shellId}
-          value={input}
-          onChange={event => setInput(event.target.value)}
-          onKeyDown={event => {
-            if (event.key === 'Enter') {
-              event.preventDefault()
-              void send(`${input}\n`)
-              setInput('')
-            }
-          }}
-          placeholder={shellId ? '输入命令后回车，例如 ls -la' : '请先打开终端'}
-        />
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={!shellId}
-          onClick={() => {
-            void send(`${input}\n`)
-            setInput('')
-          }}
-        >
-          发送
-        </button>
-        <button type="button" className="btn btn-sm" disabled={!shellId} onClick={() => void send('\u0003')}>
-          Ctrl+C
-        </button>
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-fg">
+        <span>点击终端直接输入</span>
+        <span>·</span>
+        <span>Ctrl/Cmd+V 粘贴</span>
+        <span>·</span>
+        <span>Tab 补全 / ↑↓ 历史命令 / Ctrl+C 中断</span>
+        <span className="ml-auto">窗口自适应行列数</span>
       </div>
     </div>
   )

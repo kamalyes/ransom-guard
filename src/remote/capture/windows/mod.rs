@@ -12,7 +12,24 @@ use winapi::um::wingdi::{
 };
 use winapi::um::winuser::{GetDC, GetSystemMetrics, ReleaseDC, SM_CXSCREEN, SM_CYSCREEN};
 
-use super::RawFrame;
+use super::{CaptureGeometry, RawFrame};
+
+/// Windows 采集坐标与屏幕坐标一致，无 Retina 缩放
+pub fn probe_geometry() -> Result<CaptureGeometry, String> {
+    unsafe {
+        let width = GetSystemMetrics(SM_CXSCREEN);
+        let height = GetSystemMetrics(SM_CYSCREEN);
+        if width <= 0 || height <= 0 {
+            return Err("无法获取主屏幕尺寸".to_string());
+        }
+        Ok(CaptureGeometry {
+            logical_width: width as u32,
+            logical_height: height as u32,
+            pixel_width: width as u32,
+            pixel_height: height as u32,
+        })
+    }
+}
 
 pub struct Capturer {
     screen_dc: HDC,

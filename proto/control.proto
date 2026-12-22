@@ -366,6 +366,15 @@ message CloseRemoteShellRequest {
   string actor = 3; // 操作人 | [EN] Actor
 }
 
+// 调整远程终端尺寸请求：终端自适应容器后同步列数与行数
+// [EN] Resize remote shell request: sync columns and rows after the terminal fits its container
+message ResizeRemoteShellRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string shell_id = 2; // 终端标识 | [EN] Shell identifier
+  uint32 cols = 3; // 终端列数 | [EN] Terminal columns
+  uint32 rows = 4; // 终端行数 | [EN] Terminal rows
+}
+
 // 启动媒体采集请求
 // [EN] Start media capture request
 message StartRemoteMediaRequest {
@@ -587,6 +596,10 @@ service ControlService {
   // 关闭远程终端：结束 shell 进程并清理输出缓存
   // [EN] Close a remote shell, terminating the process and clearing buffered output
   rpc CloseRemoteShell(CloseRemoteShellRequest) returns (RemoteInputAck);
+
+  // 调整远程终端尺寸：通知 Agent 更新 PTY 行列数
+  // [EN] Resize a remote shell by updating the agent PTY rows and columns
+  rpc ResizeRemoteShell(ResizeRemoteShellRequest) returns (RemoteInputAck);
 
   // 启动媒体采集：摄像头返回 PNG 帧，麦克风返回 PCM 片段
   // [EN] Start media capture: camera returns PNG frames and microphone returns PCM slices

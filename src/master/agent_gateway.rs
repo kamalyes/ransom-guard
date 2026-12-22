@@ -461,6 +461,9 @@ impl AgentGateway for MasterAgentGateway {
                                                 Some(remote_shell_dispatch::Payload::Close(req)) if &req.agent_id == id => {
                                                     Some(MasterPayload::RemoteShellClose(req))
                                                 }
+                                                Some(remote_shell_dispatch::Payload::Resize(req)) if &req.agent_id == id => {
+                                                    Some(MasterPayload::RemoteShellResize(req))
+                                                }
                                                 _ => None,
                                             };
                                             if let Some(payload) = payload {

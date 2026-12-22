@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::model::Settings;
 use crate::protocol::*;
 
-use capture::{encode_png, Frame, ScreenCapture};
+use capture::{encode_jpeg, fit_capture_size, Frame, ScreenCapture, DEFAULT_JPEG_QUALITY};
 use input::{Enigo, Key, KeyboardControllable, MouseButton, MouseControllable};
 
 fn now_unix() -> i64 {
@@ -93,6 +93,13 @@ impl RemoteRuntime {
         self.stop_active();
 
         let stop = Arc::new(AtomicBool::new(false));
+        let mapping = if demo_data {
+            InputMapping::identity()
+        } else {
+            capture::probe_geometry()
+                .map(InputMapping::from_geometry)
+                .unwrap_or_else(|_| InputMapping::identity())
+        };
         let (input_tx, input_rx) = std_mpsc::channel::<RemoteInputEvent>();
         let stop_input = stop.clone();
         thread::Builder::new()
@@ -103,7 +110,7 @@ impl RemoteRuntime {
                     if stop_input.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Err(e) = inject_event(&mut enigo, &event) {
+                    if let Err(e) = inject_event(&mut enigo, &event, &mapping) {
                         eprintln!("远程输入注入失败: {e}");
                     }
                 }
@@ -113,7 +120,7 @@ impl RemoteRuntime {
         let stop_capture = stop.clone();
         let session_id_cb = session_id.clone();
         let agent_id_cb = agent_id.to_string();
-        let fps = start.fps.max(1).min(15);
+        let fps = start.fps.clamp(1, 30);
         let expires_at = start.expires_at_unix;
         thread::Builder::new()
             .name("rg-remote-capture".to_string())
@@ -250,22 +257,22 @@ fn run_capture(
             }
             seq += 1;
             let frame = demo_frame(seq);
-            let png = match encode_png(&frame) {
+            let data = match encode_jpeg(&frame, DEFAULT_JPEG_QUALITY) {
                 Ok(data) => data,
                 Err(e) => {
                     send_status(&tx, session_id, agent_id, false, 0, 0, &e);
                     return;
                 }
             };
-            if !send_frame(&tx, session_id, agent_id, seq, frame.width, frame.height, png) {
+            if !send_frame(&tx, session_id, agent_id, seq, frame.width, frame.height, data) {
                 break;
             }
-            thread::sleep(interval.max(Duration::from_millis(200)));
+            thread::sleep(interval.max(Duration::from_millis(50)));
         }
         return;
     }
 
-    let mut capturer = match ScreenCapture::open() {
+    let mut capturer = match ScreenCapture::open(fps) {
         Ok(c) => c,
         Err(e) => {
             send_status(&tx, session_id, agent_id, false, 0, 0, &e);
@@ -288,8 +295,7 @@ fn run_capture(
         match capturer.capture() {
             Ok(Some(frame)) => {
                 if frame.rgba != last_rgba {
-                    last_rgba = frame.rgba.clone();
-                    let png = match encode_png(&frame) {
+                    let data = match encode_jpeg(&frame, DEFAULT_JPEG_QUALITY) {
                         Ok(data) => data,
                         Err(e) => {
                             send_status(&tx, session_id, agent_id, false, 0, 0, &e);
@@ -297,9 +303,11 @@ fn run_capture(
                         }
                     };
                     seq += 1;
-                    if !send_frame(&tx, session_id, agent_id, seq, frame.width, frame.height, png) {
+                    if !send_frame(&tx, session_id, agent_id, seq, frame.width, frame.height, data) {
                         break;
                     }
+                    // 复用当前帧缓冲作为下一帧对比基准，避免整帧 clone
+                    last_rgba = frame.rgba;
                     last_sent = Instant::now();
                 }
             }
@@ -423,19 +431,73 @@ fn parse_key(name: &str) -> Result<Key, String> {
     Ok(key)
 }
 
-fn inject_event(enigo: &mut Enigo, event: &RemoteInputEvent) -> Result<(), String> {
+/// 输入坐标映射：前端坐标位于采集画面像素空间，注入前换算到显示器逻辑点空间
+#[derive(Clone, Copy)]
+struct InputMapping {
+    frame_width: u32,
+    frame_height: u32,
+    logical_width: u32,
+    logical_height: u32,
+}
+
+impl InputMapping {
+    fn identity() -> Self {
+        Self {
+            frame_width: 0,
+            frame_height: 0,
+            logical_width: 0,
+            logical_height: 0,
+        }
+    }
+
+    fn from_geometry(geometry: capture::CaptureGeometry) -> Self {
+        let (frame_width, frame_height) =
+            fit_capture_size(geometry.pixel_width, geometry.pixel_height);
+        Self {
+            frame_width,
+            frame_height,
+            logical_width: geometry.logical_width,
+            logical_height: geometry.logical_height,
+        }
+    }
+
+    fn map(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.frame_width == 0 || self.frame_height == 0 || self.logical_width == 0 {
+            return (x, y);
+        }
+        let scale_x = self.logical_width as f64 / self.frame_width as f64;
+        let scale_y = self.logical_height as f64 / self.frame_height as f64;
+        let mapped_x = (x as f64 * scale_x).round() as i32;
+        let mapped_y = (y as f64 * scale_y).round() as i32;
+        (
+            mapped_x.clamp(0, self.logical_width as i32 - 1),
+            mapped_y.clamp(0, self.logical_height as i32 - 1),
+        )
+    }
+}
+
+fn inject_event(
+    enigo: &mut Enigo,
+    event: &RemoteInputEvent,
+    mapping: &InputMapping,
+) -> Result<(), String> {
     let kind = RemoteInputKind::try_from(event.kind).unwrap_or(RemoteInputKind::Unspecified);
     match kind {
         RemoteInputKind::Unspecified => {}
         RemoteInputKind::MouseMove => {
-            enigo.mouse_move_to(event.x, event.y);
+            let (x, y) = mapping.map(event.x, event.y);
+            enigo.mouse_move_to(x, y);
         }
         RemoteInputKind::MouseDown => {
+            let (x, y) = mapping.map(event.x, event.y);
+            enigo.mouse_move_to(x, y);
             enigo
                 .mouse_down(button_from_code(event.button))
                 .map_err(|e| format!("鼠标按下失败: {e}"))?;
         }
         RemoteInputKind::MouseUp => {
+            let (x, y) = mapping.map(event.x, event.y);
+            enigo.mouse_move_to(x, y);
             enigo.mouse_up(button_from_code(event.button));
         }
         RemoteInputKind::MouseWheel => {
@@ -497,5 +559,20 @@ mod tests {
         assert_eq!(a.width, 320);
         assert_eq!(a.rgba.len(), 320 * 200 * 4);
         assert_ne!(a.rgba, b.rgba);
+    }
+
+    #[test]
+    fn input_mapping_scales_frame_to_logical_points() {
+        let mapping = InputMapping::from_geometry(capture::CaptureGeometry {
+            logical_width: 1512,
+            logical_height: 982,
+            pixel_width: 3024,
+            pixel_height: 1964,
+        });
+        assert_eq!(mapping.frame_width, 1920);
+        assert_eq!(mapping.frame_height, 1247);
+        // 画面右下角映射到逻辑点右下角
+        assert_eq!(mapping.map(1919, 1246), (1511, 981));
+        assert_eq!(mapping.map(0, 0), (0, 0));
     }
 }

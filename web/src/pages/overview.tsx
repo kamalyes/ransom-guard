@@ -66,7 +66,7 @@ export function OverviewPage() {
         password,
         reason: reason.trim() || 'web console quick connect',
         ttlSecs: 1800,
-        fps: 5,
+        fps: 15,
         inputEnabled: true,
       })
       toast.success('快速连接成功')
@@ -87,7 +87,7 @@ export function OverviewPage() {
         reason: 'web console remote assist',
         ttlSecs: 1800,
         autoApprove: true,
-        fps: 5,
+        fps: 15,
         inputEnabled: true,
       })
       toast.success('远程会话已创建')
