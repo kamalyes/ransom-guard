@@ -18012,6 +18012,8 @@ mod layout_tests {
         {
             let mut g = shared.lock().unwrap();
             g.settings.shield_enabled = true;
+            // 布局测试不能起真实的登录审计线程：它在两帧之间完成时会改变页面高度，导致结果随机器快慢而变
+            g.sysaudit_message = "布局测试：不自动采集".to_string();
             for i in 0..30u32 {
                 g.raise(
                     Severity::High,
