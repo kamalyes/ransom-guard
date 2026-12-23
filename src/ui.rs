@@ -7992,23 +7992,28 @@ impl RansomGuardApp {
         let report = d.sysaudit.clone();
         let message = d.sysaudit_message.clone();
         let running = d.sysaudit_running;
-        let mut run_fast = false;
+        // 首次进入页面自动执行快速审计，深度失败登录统计仍由按钮手动触发
+        let auto_started = report.is_none() && !running && message.is_empty();
+        let loading = running || auto_started;
+        let mut run_fast = auto_started;
         let mut run_deep = false;
         card(ui, "登录与开机审计", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if running {
-                    ui.label(
-                        RichText::new("● 采集中")
-                            .size(11.0)
-                            .strong()
-                            .color(c_yellow()),
-                    );
-                }
+                let (status, color) = if loading {
+                    ("采集中", c_yellow())
+                } else if report.is_some() {
+                    ("已采集", c_green())
+                } else {
+                    ("待采集", c_muted())
+                };
+                chip(ui, status, color);
                 ui.label(
-                    RichText::new("谁在什么时间登录、机器何时启动、有没有失败登录")
-                        .size(10.5)
-                        .color(with_alpha(c_muted(), 205)),
+                    RichText::new(
+                        "进入页面自动采集开机时刻、在线会话与登录 / 开关机记录；失败登录由「深度统计」单独获取",
+                    )
+                    .size(10.5)
+                    .color(with_alpha(c_muted(), 205)),
                 );
             });
             ui.add_space(4.0);
@@ -8044,14 +8049,38 @@ impl RansomGuardApp {
                             Some(_) => c_red(),
                             None => c_muted(),
                         },
-                        r.failure_window.clone(),
+                        if r.failures.is_none() {
+                            "点击深度统计获取".to_string()
+                        } else {
+                            r.failure_window.clone()
+                        },
                     ),
                 ],
                 None => [
-                    ("开机时刻", "—".to_string(), c_muted(), "尚未采集".to_string()),
-                    ("已运行", "—".to_string(), c_muted(), "尚未采集".to_string()),
-                    ("在线会话", "—".to_string(), c_muted(), "尚未采集".to_string()),
-                    ("失败登录", "—".to_string(), c_muted(), "尚未采集".to_string()),
+                    (
+                        "开机时刻",
+                        if loading { "采集中…" } else { "—" }.to_string(),
+                        c_muted(),
+                        if loading { "正在读取系统信息" } else { "等待采集" }.to_string(),
+                    ),
+                    (
+                        "已运行",
+                        if loading { "采集中…" } else { "—" }.to_string(),
+                        c_muted(),
+                        if loading { "正在读取系统信息" } else { "等待采集" }.to_string(),
+                    ),
+                    (
+                        "在线会话",
+                        if loading { "采集中…" } else { "—" }.to_string(),
+                        c_muted(),
+                        if loading { "正在读取系统信息" } else { "等待采集" }.to_string(),
+                    ),
+                    (
+                        "失败登录",
+                        if loading { "采集中…" } else { "—" }.to_string(),
+                        c_muted(),
+                        "由深度统计单独获取".to_string(),
+                    ),
                 ],
             };
             audit_kpi_row(ui, &tiles);
@@ -8059,34 +8088,29 @@ impl RansomGuardApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if ui
-                    .add_enabled(
-                        !running,
-                        egui::Button::new(
-                            RichText::new("快速审计").size(11.5).strong().color(c_accent()),
-                        )
-                        .rounding(Rounding::same(7.0))
-                        .min_size(egui::vec2(0.0, 26.0)),
-                    )
-                    .on_hover_text("只读读取开机时间、在线会话与登录 / 开关机记录，通常 1 秒内完成")
-                    .clicked()
-                {
+                if action_button_enabled(
+                    ui,
+                    "刷新快速审计",
+                    false,
+                    !loading,
+                    "重新读取开机时间、在线会话与登录 / 开关机记录，通常 1 秒内完成",
+                ) {
                     run_fast = true;
                 }
-                if ui
-                    .add_enabled(
-                        !running,
-                        egui::Button::new(RichText::new("深度统计").size(11.5))
-                            .rounding(Rounding::same(7.0))
-                            .min_size(egui::vec2(0.0, 26.0)),
-                    )
-                    .on_hover_text(
-                        "额外读取统一日志 / 安全日志，统计 24 小时内失败登录；日志量大时可能需要数十秒",
-                    )
-                    .clicked()
-                {
+                if action_button_enabled(
+                    ui,
+                    "深度统计",
+                    true,
+                    !loading,
+                    "额外读取统一日志 / 安全日志，统计 24 小时内失败登录；日志量大时可能需要数十秒",
+                ) {
                     run_deep = true;
                 }
+                ui.label(
+                    RichText::new("深度统计会读取失败登录日志，可能需要数十秒")
+                        .size(10.5)
+                        .color(with_alpha(c_muted(), 190)),
+                );
             });
 
             if !message.is_empty() {
@@ -8116,78 +8140,155 @@ impl RansomGuardApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("共 {} 条 · 最新在前", r.sessions.len()))
+                        RichText::new(format!("共 {} 条 · 最新在前 · 可滚动查看全部", r.sessions.len()))
                             .size(9.0)
                             .color(with_alpha(c_muted(), 160)),
                     );
                 });
             });
             ui.add_space(3.0);
-            // 列表表头：与下面每行固定列宽对齐
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.add_sized(
-                    [6.0, 12.0],
-                    egui::Label::new(RichText::new("").size(9.0)),
-                );
-                ui.add_sized(
-                    [46.0, 12.0],
-                    egui::Label::new(RichText::new("状态").size(9.0).color(with_alpha(c_muted(), 150))),
-                );
-                ui.add_sized(
-                    [92.0, 12.0],
-                    egui::Label::new(RichText::new("用户").size(9.0).color(with_alpha(c_muted(), 150))),
-                );
-                ui.add_sized(
-                    [74.0, 12.0],
-                    egui::Label::new(RichText::new("终端").size(9.0).color(with_alpha(c_muted(), 150))),
-                );
-                ui.label(RichText::new("时间与时长").size(9.0).color(with_alpha(c_muted(), 150)));
-            });
-            ui.add_space(1.0);
-            for s in r.sessions.iter().take(6) {
-                let (color, dot) = match s.status.as_str() {
-                    "在线" => (c_green(), "在线"),
-                    "重启" => (c_yellow(), "重启"),
-                    "关机" => (c_yellow(), "关机"),
-                    _ => (with_alpha(c_muted(), 190), "退出"),
-                };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    // 左侧状态条：用细竖线 + 圆点表示时间线
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(6.0, 16.0), egui::Sense::hover());
-                    let p = ui.painter();
-                    p.circle_filled(rect.center(), 2.6, color);
-                    ui.add_sized(
-                        [46.0, 16.0],
-                        egui::Label::new(RichText::new(dot).size(10.0).color(color)),
+            // 按卡片可用宽度分配列宽，时间列右对齐铺满整行，避免右侧大片空白
+            let avail_w = ui.available_width().max(360.0);
+            // 预留滚动条宽度，避免列表出现滚动条时与表头列宽错位
+            let table_w = (avail_w - 12.0).max(340.0);
+            let pad_x = 12.0_f32;
+            let gap = 12.0_f32;
+            let dot_w = 10.0_f32;
+            let status_w = 48.0_f32;
+            let user_w = (table_w * 0.18).clamp(88.0, 180.0);
+            let tty_w = (table_w * 0.13).clamp(70.0, 140.0);
+            let time_w = (table_w - pad_x * 2.0 - gap * 5.0 - dot_w - status_w - user_w - tty_w)
+                .max(140.0);
+            // 表头与数据行使用同一套列宽：轻量列名 + 细分隔线，不使用厚重色块
+            let h_resp = ui.allocate_ui_with_layout(
+                egui::vec2(table_w, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_width(table_w);
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.add_space(pad_x);
+                    let mut head = |w: f32, text: &str| {
+                        ui.add_sized(
+                            [w, 16.0],
+                            egui::Label::new(
+                                RichText::new(text)
+                                    .size(10.0)
+                                    .color(with_alpha(c_muted(), 200)),
+                            ),
+                        );
+                    };
+                    head(dot_w, "");
+                    head(status_w, "状态");
+                    head(user_w, "用户");
+                    head(tty_w, "终端");
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(time_w, 16.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_width(time_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("时间与时长")
+                                        .size(10.0)
+                                        .color(with_alpha(c_muted(), 200)),
+                                )
+                                .truncate(true),
+                            );
+                        },
                     );
-                    ui.add_sized(
-                        [92.0, 16.0],
-                        egui::Label::new(RichText::new(&s.user).size(10.5).color(c_text()))
-                            .truncate(true),
-                    );
-                    ui.add_sized(
-                        [74.0, 16.0],
-                        egui::Label::new(
-                            RichText::new(&s.tty)
-                                .size(10.0)
-                                .color(with_alpha(c_muted(), 200)),
-                        )
-                        .truncate(true),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&s.time)
-                                .size(10.0)
-                                .monospace()
-                                .color(with_alpha(c_muted(), 180)),
-                        )
-                        .truncate(true),
-                    );
+                },
+            );
+            let h_rect = h_resp.response.rect;
+            let line = egui::Rect::from_min_max(
+                egui::pos2(h_rect.left() + pad_x, h_rect.bottom() - 1.0),
+                egui::pos2(h_rect.right() - pad_x, h_rect.bottom()),
+            );
+            ui.painter()
+                .rect_filled(line, 0.0, with_alpha(c_muted(), 45));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_source("sysaudit_sessions")
+                .max_height(228.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(table_w);
+                    for (idx, s) in r.sessions.iter().enumerate() {
+                        let (color, dot) = match s.status.as_str() {
+                            "在线" => (c_green(), "在线"),
+                            "重启" => (c_yellow(), "重启"),
+                            "关机" => (c_yellow(), "关机"),
+                            _ => (with_alpha(c_muted(), 190), "退出"),
+                        };
+                        let row_bg = ui.painter().add(egui::Shape::Noop);
+                        let row = ui.allocate_ui_with_layout(
+                            egui::vec2(table_w, 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_width(table_w);
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.add_space(pad_x);
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(dot_w, 16.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(rect.center(), 3.0, color);
+                                ui.add_sized(
+                                    [status_w, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(dot).size(10.5).strong().color(color),
+                                    ),
+                                );
+                                ui.add_sized(
+                                    [user_w, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(&s.user).size(11.0).color(c_text()),
+                                    )
+                                    .truncate(true),
+                                );
+                                ui.add_sized(
+                                    [tty_w, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(&s.tty)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(with_alpha(c_muted(), 200)),
+                                    )
+                                    .truncate(true),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(time_w, 18.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.set_width(time_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&s.time)
+                                                    .size(10.0)
+                                                    .monospace()
+                                                    .color(with_alpha(c_muted(), 190)),
+                                            )
+                                            .truncate(true),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                        let fill = if idx % 2 == 0 {
+                            with_alpha(c_card2(), 85)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().set(
+                            row_bg,
+                            egui::Shape::rect_filled(
+                                row.response.rect,
+                                Rounding::same(6.0),
+                                fill,
+                            ),
+                        );
+                        ui.add_space(2.0);
+                    }
                 });
-            }
             if !r.probe_note.is_empty() {
                 ui.add_space(2.0);
                 ui.label(
@@ -8246,14 +8347,16 @@ impl RansomGuardApp {
                 }
             }
         });
-        self.show_toast(
-            if deep {
-                "已开始深度审计（失败登录统计可能较慢）"
-            } else {
-                "已开始快速审计"
-            },
-            false,
-        );
+        if !auto_started {
+            self.show_toast(
+                if deep {
+                    "已开始深度审计（失败登录统计可能较慢）"
+                } else {
+                    "已开始快速审计"
+                },
+                false,
+            );
+        }
     }
 
     fn tab_response(&mut self, ui: &mut egui::Ui, d: &Data) {
@@ -18706,6 +18809,46 @@ mod layout_tests {
                 }
             }
         }
+    }
+
+    /// 安全自检页：首次进入自动触发快速审计并填充指标，无需手动点击
+    #[test]
+    fn checks_page_auto_starts_quick_audit() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let mut app = test_app();
+        app.tab = Tab::Checks;
+        {
+            let mut g = app.shared.lock().unwrap();
+            g.sysaudit = None;
+            g.sysaudit_message.clear();
+            g.sysaudit_running = false;
+        }
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let raw = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw(), |ctx| {
+            let _ = app.draw_with_scroll_metrics(ctx);
+        });
+        let triggered = {
+            let mut g = app.shared.lock().unwrap();
+            g.sysaudit_running || g.sysaudit.is_some() || !g.sysaudit_message.is_empty()
+        };
+        assert!(triggered, "进入安全自检页应自动触发快速审计");
+        for _ in 0..60 {
+            let running = app.shared.lock().unwrap().sysaudit_running;
+            if !running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let g = app.shared.lock().unwrap();
+        assert!(
+            g.sysaudit.is_some() || !g.sysaudit_message.is_empty(),
+            "自动快速审计应返回报告或错误提示"
+        );
     }
 
     #[test]

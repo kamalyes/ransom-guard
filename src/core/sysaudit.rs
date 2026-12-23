@@ -109,8 +109,7 @@ fn collect_macos(r: &mut SysAuditReport, deep: bool) {
         Err(e) => r.probe_note.push_str(&format!("读取登录记录失败: {e}；")),
     }
     if !deep {
-        r.probe_note
-            .push_str("失败登录未统计：精确统计需读取统一日志并可能耗时数十秒，可点「深度统计」；");
+        // 快速审计不统计失败登录，由界面在失败登录指标块提示「深度统计」，这里不写入 probe_note
         return;
     }
     // 失败认证：log show 输出体量极大，交给 grep -c 只取行数，并限制超时长度
@@ -178,9 +177,6 @@ fn collect_windows(r: &mut SysAuditReport, deep: bool) {
             }
             Err(e) => r.probe_note.push_str(&format!("读取失败登录失败: {e}；")),
         }
-    } else {
-        r.probe_note
-            .push_str("失败登录未统计：精确统计需读取安全日志 4625（需管理员），可点「深度统计」；");
     }
     r.probe_note
         .push_str("Windows 历史登录明细需读取安全日志 4624，本版本仅统计在线会话与失败登录；");
@@ -301,7 +297,7 @@ fn build_message(r: &SysAuditReport) -> String {
     let boot = r.boot.clone().unwrap_or_else(|| "未知".to_string());
     let fail = match r.failures {
         Some(n) => format!("{n} 次"),
-        None => "未取到".to_string(),
+        None => "未统计".to_string(),
     };
     format!(
         "开机 {boot} · 已运行 {} · 在线 {} 人 · 失败登录 {fail}（{}）",
