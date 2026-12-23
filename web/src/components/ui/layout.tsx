@@ -1,5 +1,41 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import clsx from 'clsx'
+
+/** 数字平滑过渡：数据刷新时避免统计值生硬跳变 */
+export function AnimatedNumber({ value, duration = 480 }: { value: number; duration?: number }) {
+  const [display, setDisplay] = useState(value)
+  const currentRef = useRef(value)
+
+  useEffect(() => {
+    const target = Number.isFinite(value) ? value : 0
+    if (currentRef.current === target) return
+    if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      currentRef.current = target
+      setDisplay(target)
+      return
+    }
+    const from = currentRef.current
+    const start = performance.now()
+    let frame = 0
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration)
+      const eased = 1 - Math.pow(1 - progress, 3)
+      const next = Math.round(from + (target - from) * eased)
+      currentRef.current = next
+      setDisplay(next)
+      if (progress < 1) {
+        frame = requestAnimationFrame(tick)
+      } else {
+        currentRef.current = target
+        setDisplay(target)
+      }
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [value, duration])
+
+  return <>{display}</>
+}
 
 export function Panel({ children, className }: { children: ReactNode; className?: string }) {
   return <section className={clsx('panel', className)}>{children}</section>
@@ -30,16 +66,22 @@ export function Kpi({
   value,
   foot,
   tone,
+  loading = false,
 }: {
   label: string
   value: ReactNode
   foot?: ReactNode
   tone?: 'good' | 'bad' | 'info'
+  loading?: boolean
 }) {
   return (
     <div className="kpi">
       <span className="kpi-label">{label}</span>
-      <span className={clsx('kpi-value', tone && `is-${tone}`)}>{value}</span>
+      {loading ? (
+        <span className="skeleton h-8 w-24" />
+      ) : (
+        <span className={clsx('kpi-value', tone && `is-${tone}`)}>{value}</span>
+      )}
       {foot ? <span className="kpi-foot">{foot}</span> : null}
     </div>
   )
@@ -118,7 +160,7 @@ export function SummaryStrip({
                   SUMMARY_TONE[item.tone ?? 'default'],
                 )}
               >
-                {item.value}
+                {typeof item.value === 'number' ? <AnimatedNumber value={item.value} /> : item.value}
               </span>
             )}
             {item.sub ? (

@@ -356,6 +356,8 @@ mod tests {
 
     #[test]
     fn sanitize_settings_filters_unsafe_values() {
+        // 平台绝对路径：Windows 上 /Users/... 不是绝对路径，会被正确过滤
+        const DOCS: &str = if cfg!(windows) { r"C:\Users\a\Documents" } else { "/Users/a/Documents" };
         let mut s = Settings {
             blacklist: vec![
                 " 203.0.113.66 ".into(),
@@ -364,9 +366,9 @@ mod tests {
                 "203.0.113.66".into(),
             ],
             watch_dirs: vec![
-                "/Users/a/Documents".into(),
+                DOCS.into(),
                 "relative/path".into(),
-                "/Users/a/Documents".into(),
+                DOCS.into(),
             ],
             watch_exts: vec![
                 "sorry1".into(),
@@ -379,7 +381,7 @@ mod tests {
         };
         let warnings = sanitize_settings(&mut s);
         assert_eq!(s.blacklist, vec!["203.0.113.66"]);
-        assert_eq!(s.watch_dirs, vec!["/Users/a/Documents"]);
+        assert_eq!(s.watch_dirs, vec![DOCS]);
         assert_eq!(s.watch_exts, vec![".sorry1", ".locked"]);
         assert_eq!(s.burst_threshold, BURST_THRESHOLD_DEFAULT);
         assert!(!warnings.is_empty());

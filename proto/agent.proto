@@ -71,6 +71,7 @@ message MasterHello {
     RemoteMediaStart remote_media_start = 16; // 启动摄像头或麦克风 | [EN] Start camera or microphone
     RemoteMediaStop remote_media_stop = 17; // 停止摄像头或麦克风 | [EN] Stop camera or microphone
     RemoteShellResize remote_shell_resize = 18; // 调整远程终端尺寸 | [EN] Resize remote shell
+    RemoteMediaChunk remote_media_chunk = 19; // 操作端回传的媒体数据块 | [EN] Media chunk sent from the operator
   }
 }
 

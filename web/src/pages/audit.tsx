@@ -2,6 +2,7 @@ import { Fragment, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { IconChevronDown, IconChevronRight, IconHistory } from '@tabler/icons-react'
 import { Select } from '@/components/select'
+import { HighlightText } from '@/components/highlight'
 import {
   EmptyState,
   Panel,
@@ -101,17 +102,23 @@ export function AuditPage() {
                     </TableCell>
                     <TableCell className="font-mono text-xs">{record.seq}</TableCell>
                     <TableCell className="text-xs text-muted-fg">{fmtUnix(record.atUnix)}</TableCell>
-                    <TableCell>{record.actor}</TableCell>
                     <TableCell>
-                      <span className="badge badge-info">{record.action}</span>
+                      <HighlightText text={record.actor || '—'} query={keyword} />
                     </TableCell>
-                    <TableCell className="font-mono text-xs">{record.target || '—'}</TableCell>
+                    <TableCell>
+                      <span className="badge badge-info">
+                        <HighlightText text={record.action} query={keyword} />
+                      </span>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      <HighlightText text={record.target || '—'} query={keyword} />
+                    </TableCell>
                     <TableCell className="max-w-[460px] truncate text-xs text-muted-fg" title={record.detail}>
-                      {record.detail}
+                      <HighlightText text={record.detail || ''} query={keyword} />
                     </TableCell>
                   </TableRow>
                   {open ? (
-                    <TableRow className="bg-muted/30 hover:bg-muted/30">
+                    <TableRow className="rg-detail-row bg-muted/30 hover:bg-muted/30">
                       <TableCell />
                       <TableCell colSpan={6}>
                         <pre className="rg-alert-detail">{record.detail || '无详情'}</pre>

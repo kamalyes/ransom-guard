@@ -66,6 +66,17 @@ pub fn minifilter_status() -> String {
     "macOS 使用 EndpointSecurity（RansomGuardESF），不需要 minifilter".into()
 }
 
+/// macOS 不涉及 minifilter 策略重载
+pub fn minifilter_reload() -> Result<String, String> {
+    Err("macOS 使用 EndpointSecurity，不涉及 minifilter".into())
+}
+
+/// macOS 不涉及 minifilter 事件接收
+pub fn start_minifilter_events(
+    _shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>,
+) {
+}
+
 /// 停用 launchd 持久化项：bootout 并重命名 plist，避免下次登录继续启动
 pub fn disable_persistence(service: &crate::model::ServiceInfo) -> Result<String, String> {
     use std::path::PathBuf;

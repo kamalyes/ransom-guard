@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { IconCopy, IconKey, IconShieldLock } from '@tabler/icons-react'
+import { IconCopy, IconKey, IconRefresh, IconShieldLock } from '@tabler/icons-react'
 import { toast } from 'sonner'
 import { Drawer } from '@/components/drawer'
 import { Select } from '@/components/select'
@@ -82,6 +82,43 @@ export function AccessDrawer({
   const copy = (value: string) => {
     void navigator.clipboard?.writeText(value).then(
       () => toast.success(`已复制 ${value}`),
+      () => toast.error('复制失败'),
+    )
+  }
+
+  const rotatePassword = async () => {
+    setSaving(true)
+    try {
+      const result = await api.setAccess(agentId, {
+        enabled: true,
+        password: '',
+        rotate: true,
+        ttlSecs: Number(ttl),
+        oneTime: oneTime === 'true',
+      })
+      setCredential(result)
+      setPlain(result.plainPassword || '')
+      setEnabled('true')
+      toast.success('已刷新临时密码')
+      void queryClient.invalidateQueries({ queryKey: ['devices'] })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '刷新临时密码失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const copyInvite = () => {
+    const code = credential?.deviceCode || deviceCode
+    if (!code || !plain) return
+    const text = [
+      'RansomGuard 远程协助',
+      `设备代码：${code}`,
+      `临时密码：${plain}`,
+      `有效期至：${fmtUnix(credential?.expiresAtUnix)}`,
+    ].join('\n')
+    void navigator.clipboard?.writeText(text).then(
+      () => toast.success('已复制邀请信息'),
       () => toast.error('复制失败'),
     )
   }
@@ -169,12 +206,24 @@ export function AccessDrawer({
 
         <label className="flex flex-col gap-1.5">
           <span className="text-xs font-medium text-muted-fg">访问密码</span>
-          <input
-            className="input h-10 font-mono"
-            value={password}
-            onChange={event => setPassword(event.target.value)}
-            placeholder="留空自动生成 8 位临时密码，填写则使用自定义密码"
-          />
+          <div className="flex items-center gap-2">
+            <input
+              className="input h-10 flex-1 font-mono"
+              value={password}
+              onChange={event => setPassword(event.target.value)}
+              placeholder="留空自动生成 8 位临时密码，填写则使用自定义密码"
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={saving || loading}
+              title="重新生成一个临时密码并立即生效"
+              onClick={() => void rotatePassword()}
+            >
+              <IconRefresh size={13} stroke={1.8} className={saving ? 'rg-spin' : undefined} />
+              刷新
+            </button>
+          </div>
           <span className="text-[11px] text-subtle">密码至少 4 位，服务端仅保存加盐哈希，明文只在保存时返回一次</span>
         </label>
 
@@ -194,7 +243,12 @@ export function AccessDrawer({
             <button type="button" className="rg-secret w-full" onClick={() => copy(plain)}>
               {plain}
             </button>
-            <div className="mt-2 text-center text-[11px] text-muted-fg">点击密码即可复制</div>
+            <div className="mt-2 flex items-center justify-center gap-3 text-[11px] text-muted-fg">
+              <span>点击密码即可复制</span>
+              <button type="button" className="btn btn-xs" onClick={copyInvite}>
+                <IconCopy size={12} /> 复制邀请信息
+              </button>
+            </div>
           </div>
         ) : null}
       </div>

@@ -94,8 +94,19 @@ impl AgentGateway for MasterAgentGateway {
             let mut delivered_hunts: HashSet<String> = HashSet::new();
             let mut delivered_commands: HashSet<String> = HashSet::new();
             let mut delivered_remotes: HashSet<String> = HashSet::new();
+            let mut media_tick = tokio::time::interval(std::time::Duration::from_millis(30));
+            media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             'conn: loop {
                 tokio::select! {
+                    _ = media_tick.tick() => {
+                        if let Some(id) = &agent_id {
+                            for chunk in state.take_remote_media_inputs(id) {
+                                if !send(&tx, MasterPayload::RemoteMediaChunk(chunk)).await {
+                                    break 'conn;
+                                }
+                            }
+                        }
+                    }
                     msg = inbound.message() => {
                         match msg {
                             Ok(Some(hello)) => {

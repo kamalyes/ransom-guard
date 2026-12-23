@@ -1,6 +1,7 @@
 //! Windows 平台实现 / Windows platform implementation
 
 pub mod collect;
+pub mod minifilter;
 pub mod patches;
 pub mod persist;
 pub mod posture;
@@ -88,6 +89,16 @@ pub fn minifilter_status() -> String {
         }
         Err(_) => "服务已启动；fltmc 不可用，无法确认过滤器是否挂载".into(),
     }
+}
+
+/// 通知 minifilter 驱动重载注册表策略
+pub fn minifilter_reload() -> Result<String, String> {
+    minifilter::reload_policy().map(|_| "已通知 minifilter 重载策略".to_string())
+}
+
+/// 启动 minifilter 内核拦截事件接收线程（驱动未加载时后台等待）
+pub fn start_minifilter_events(shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>) {
+    minifilter::start_event_receiver(shared);
 }
 
 /// 停止并禁用 Windows 服务，阻断中毒后的开机自启动

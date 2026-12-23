@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { IconSearch } from '@tabler/icons-react'
+import { IconSearch, IconX } from '@tabler/icons-react'
 import clsx from 'clsx'
 
 export function SearchInput({
@@ -22,7 +22,24 @@ export function SearchInput({
         placeholder={placeholder}
         spellCheck={false}
         onChange={event => onChange(event.target.value)}
+        onKeyDown={event => {
+          if (event.key === 'Escape' && value) {
+            event.preventDefault()
+            onChange('')
+          }
+        }}
       />
+      {value ? (
+        <button
+          type="button"
+          className="rg-search-clear"
+          aria-label="清空搜索"
+          title="清空搜索（Esc）"
+          onClick={() => onChange('')}
+        >
+          <IconX size={12} stroke={2} />
+        </button>
+      ) : null}
     </div>
   )
 }

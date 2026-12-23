@@ -1,8 +1,12 @@
 import { useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { IconCopy, IconKey, IconPlugConnected } from '@tabler/icons-react'
+import { IconCopy, IconInfoCircle, IconKey, IconPlugConnected, IconRefresh } from '@tabler/icons-react'
 import { toast } from 'sonner'
 import { AccessDrawer } from '@/components/access-drawer'
+import { Drawer } from '@/components/drawer'
+import { DeviceInfoView, parseDeviceInfo } from '@/components/device-info'
+import { HighlightText } from '@/components/highlight'
+import { QuickConnect } from '@/components/quick-connect'
 import { useViewer } from '@/components/remote-viewer'
 import {
   EmptyState,
@@ -18,7 +22,7 @@ import {
   TableRow,
   TableSkeleton,
 } from '@/components/ui'
-import { api, type RemoteDevice } from '@/lib/api'
+import { api, type DeviceInfo, type RemoteDevice } from '@/lib/api'
 import { accessState } from '@/lib/display'
 
 export function DevicesPage() {
@@ -27,6 +31,10 @@ export function DevicesPage() {
   const [keyword, setKeyword] = useState('')
   const [accessTarget, setAccessTarget] = useState<RemoteDevice | null>(null)
   const [connectingId, setConnectingId] = useState('')
+  const [infoTarget, setInfoTarget] = useState<RemoteDevice | null>(null)
+  const [infoLoading, setInfoLoading] = useState(false)
+  const [infoError, setInfoError] = useState('')
+  const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null)
 
   const devices = useQuery({ queryKey: ['devices'], queryFn: api.devices, refetchInterval: 4000 })
 
@@ -62,6 +70,26 @@ export function DevicesPage() {
     }
   }
 
+  const loadDeviceInfo = async (device: RemoteDevice) => {
+    setInfoTarget(device)
+    setDeviceInfo(null)
+    setInfoError('')
+    setInfoLoading(true)
+    try {
+      const command = await api.deviceInfo(device.agentId)
+      const parsed = parseDeviceInfo(command.result)
+      if (parsed) {
+        setDeviceInfo(parsed)
+      } else {
+        setInfoError(command.error || '设备未返回有效信息，请确认 Agent 在线且版本已更新')
+      }
+    } catch (error) {
+      setInfoError(error instanceof Error ? error.message : '采集设备信息失败')
+    } finally {
+      setInfoLoading(false)
+    }
+  }
+
   const copy = (value: string) => {
     void navigator.clipboard?.writeText(value).then(
       () => toast.success(`已复制设备代码 ${value}`),
@@ -70,7 +98,9 @@ export function DevicesPage() {
   }
 
   return (
-    <Panel>
+    <div className="flex flex-col gap-4">
+      <QuickConnect devices={devices.data || []} />
+      <Panel>
       <PanelHead
         title="设备地址簿"
         subtitle={`共 ${devices.data?.length ?? 0} 台设备`}
@@ -78,7 +108,7 @@ export function DevicesPage() {
           <SearchInput
             value={keyword}
             onChange={setKeyword}
-            placeholder="搜索主机名 / 设备代码 / Agent ID"
+            placeholder="搜索主机名 / 设备代码"
           />
         }
       />
@@ -114,14 +144,20 @@ export function DevicesPage() {
                 <TableRow key={device.agentId}>
                   <TableCell>
                     <button type="button" className="rg-code inline-flex items-center gap-1" onClick={() => copy(device.deviceCode)}>
-                      {device.deviceCode} <IconCopy size={11} />
+                      <HighlightText text={device.deviceCode} query={keyword} /> <IconCopy size={11} />
                     </button>
                   </TableCell>
                   <TableCell>
-                    <div className="font-semibold">{device.hostname || '—'}</div>
-                    <div className="mt-0.5 font-mono text-[11px] text-subtle">{device.agentId}</div>
+                    <div className="font-semibold">
+                      <HighlightText text={device.hostname || '—'} query={keyword} />
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-subtle">
+                      <HighlightText text={device.agentId} query={keyword} />
+                    </div>
                   </TableCell>
-                  <TableCell className="text-muted-fg">{device.os || '—'}</TableCell>
+                  <TableCell className="text-muted-fg">
+                    <HighlightText text={device.os || '—'} query={keyword} />
+                  </TableCell>
                   <TableCell>
                     <StatusBadge tone={device.online ? 'good' : 'muted'}>
                       {device.online ? '在线' : '离线'}
@@ -147,6 +183,14 @@ export function DevicesPage() {
                       <button type="button" className="btn btn-xs" onClick={() => setAccessTarget(device)}>
                         <IconKey size={13} /> 访问密钥
                       </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        disabled={!device.online}
+                        onClick={() => void loadDeviceInfo(device)}
+                      >
+                        <IconInfoCircle size={13} /> 设备信息
+                      </button>
                     </div>
                   </TableCell>
                 </TableRow>
@@ -162,6 +206,45 @@ export function DevicesPage() {
         hostname={accessTarget?.hostname || ''}
         onClose={() => setAccessTarget(null)}
       />
-    </Panel>
+
+      <Drawer
+        open={!!infoTarget}
+        title={`设备信息 · ${infoTarget?.hostname || infoTarget?.agentId || ''}`}
+        subtitle={infoTarget ? `${infoTarget.agentId} · ${infoTarget.os}` : ''}
+        width={820}
+        onClose={() => setInfoTarget(null)}
+        footer={
+          <>
+            {infoTarget ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={infoLoading}
+                onClick={() => void loadDeviceInfo(infoTarget)}
+              >
+                <IconRefresh size={13} stroke={1.8} className={infoLoading ? 'rg-spin' : undefined} />
+                {infoLoading ? '采集中…' : '重新采集'}
+              </button>
+            ) : null}
+            <button type="button" className="btn btn-sm ml-auto" onClick={() => setInfoTarget(null)}>
+              关闭
+            </button>
+          </>
+        }
+      >
+        {infoLoading ? (
+          <div className="flex items-center gap-2 py-10 text-sm text-muted-fg">
+            <span className="rg-spinner" /> 正在采集设备信息…
+          </div>
+        ) : infoError ? (
+          <div className="rounded-lg border border-danger/30 bg-danger/[0.06] px-3 py-2.5 text-xs text-danger">
+            {infoError}
+          </div>
+        ) : deviceInfo ? (
+          <DeviceInfoView info={deviceInfo} />
+        ) : null}
+      </Drawer>
+      </Panel>
+    </div>
   )
 }

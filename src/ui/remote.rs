@@ -288,6 +288,8 @@ fn command_kind_label(value: i32) -> &'static str {
         CommandKind::KillProcess => "结束进程",
         CommandKind::BlockIp => "封禁 IP",
         CommandKind::CollectForensics => "采集取证",
+        CommandKind::RunScript => "自定义脚本",
+        CommandKind::CollectDeviceInfo => "采集设备信息",
         CommandKind::Unspecified => "未知",
     }
 }

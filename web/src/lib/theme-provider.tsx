@@ -5,17 +5,19 @@ import {
   loadAppearance,
   resolveDark,
   saveAppearance,
+  withThemeTransition,
   type Appearance,
   type LayoutMode,
   type SidebarVariant,
   type ThemeMode,
+  type TransitionOrigin,
 } from './theme'
 
 /** 外观上下文：设置面板修改后立即生效并持久化 */
 
 interface ThemeContextValue extends Appearance {
   dark: boolean
-  setMode: (mode: ThemeMode) => void
+  setMode: (mode: ThemeMode, origin?: TransitionOrigin) => void
   setPrimaryColor: (color: string) => void
   setFontSize: (size: number) => void
   setSidebarVariant: (variant: SidebarVariant) => void
@@ -66,7 +68,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     () => ({
       ...appearance,
       dark,
-      setMode: mode => update({ mode }),
+      setMode: (mode, origin) => {
+        if (resolveDark(mode) === dark) {
+          update({ mode })
+          return
+        }
+        withThemeTransition(origin ?? null, () => update({ mode }))
+      },
       setPrimaryColor: color => update({ primaryColor: color }),
       setFontSize: fontSizePx => update({ fontSizePx }),
       setSidebarVariant: sidebarVariant => update({ sidebarVariant }),

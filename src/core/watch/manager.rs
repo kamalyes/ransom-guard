@@ -11,19 +11,22 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use notify::{recommended_watcher, Event, RecursiveMode, Watcher};
+use notify::{recommended_watcher, Event, EventKind, RecursiveMode, Watcher};
 
 use crate::config::config_dir;
 use crate::constants::limits::{
     BURST_THRESHOLD_MIN, DIR_SCENARIO_BLACKHOLE_SECS, ENTROPY_SAMPLE_BYTES, ENTROPY_THRESHOLD,
     SCENARIO_BLACKHOLE_SECS, SCENARIO_LEAK_SPEED_SECS, WATCH_POLL_TIMEOUT_MS,
 };
+use crate::core::attribution::{Confidence, WriterAttributor};
+use crate::core::detect::ransom_behavior::{Actor, OpKind};
 use crate::core::detect::scenario::{Overflow, Scenario, ScenarioEngine};
 use crate::core::util::file::sample_file_entropy;
 use crate::core::util::text::truncate;
 use crate::model::*;
 use crate::platform;
 
+use super::behavior_feed;
 use super::burst::BurstWindow;
 use super::canary::{
     ensure_canaries, guess_process_for_watcher, is_canary_path, list_canaries, verify_canary,
@@ -138,6 +141,7 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
             attack: &["T1485"],
         };
         let mut engine = ScenarioEngine::new();
+        let mut attributor = WriterAttributor::new();
         loop {
             match rx.recv_timeout(Duration::from_millis(WATCH_POLL_TIMEOUT_MS)) {
                 Ok(Ok(ev)) => {
@@ -160,6 +164,49 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                     let now = Instant::now();
                     let rate = window.record(now);
                     let bucket = ten_min_bucket();
+
+                    // 进程级勒索行为评分：notify 事件不带 PID，统一记入匿名桶，
+                    // 判定时用磁盘写入差分归因（高置信度才作为处置依据）
+                    let attribution = attributor.observe(now);
+                    let is_create = matches!(ev.kind, EventKind::Create(_));
+                    let benign = attribution
+                        .as_ref()
+                        .filter(|a| a.confidence == Confidence::High)
+                        .map(|a| behavior_feed::actor_is_benign(&shared, Some(a.pid)))
+                        .unwrap_or(false);
+                    let pairs: Vec<behavior_feed::NotifyOp> =
+                        if is_rename && paths.len() == 2 && paths[1].exists() {
+                            vec![behavior_feed::NotifyOp::Op(
+                                OpKind::Rename,
+                                paths[0].clone(),
+                                Some(paths[1].clone()),
+                            )]
+                        } else {
+                            paths
+                                .iter()
+                                .map(|p| {
+                                    behavior_feed::classify_notify(
+                                        p, is_rename, is_remove, is_create, p.exists(),
+                                    )
+                                })
+                                .collect()
+                        };
+                    // 精确事件源（ETW / 原生 ESF）生效时，同一操作已带 PID 提交过，不再记入匿名桶
+                    let pairs = if behavior_feed::precise_source() { Vec::new() } else { pairs };
+                    for item in pairs {
+                        if let behavior_feed::NotifyOp::Op(kind, path, target) = item {
+                            let op = behavior_feed::build_op(
+                                Actor::Unattributed,
+                                kind,
+                                path,
+                                target,
+                                &exts_l,
+                                benign,
+                                now,
+                            );
+                            behavior_feed::submit(&shared, &op, attribution.as_ref(), now);
+                        }
+                    }
 
                     let mut suspicious_hit: Option<(String, String)> = None;
                     let mut canary_hit: Option<String> = None;
@@ -567,6 +614,7 @@ pub fn start(shared: Arc<Mutex<Shared>>) {
                     let now = Instant::now();
                     let rate = window.prune(now);
                     engine.prune(now, Duration::from_secs(3600));
+                    behavior_feed::prune(now);
                     let mut s = shared.lock().unwrap();
                     s.file_rate = rate;
                 }

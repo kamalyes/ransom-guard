@@ -325,7 +325,7 @@ export function Select({
             <div
               ref={menuRef}
               role="listbox"
-              className="fixed z-[9999] overflow-y-auto rounded-[10px] border border-border bg-card p-1 shadow-xl"
+              className="rg-select-menu fixed z-[9999] overflow-y-auto rounded-[10px] border border-border bg-card p-1 shadow-xl"
               style={{
                 left: menuStyle.left,
                 top: menuStyle.top,

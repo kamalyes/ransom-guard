@@ -53,6 +53,15 @@ pub enum NativeEvent {
     Stats { processed: u64, denied: u64 },
     /// helper 启动或运行错误
     Error { code: i64, message: String },
+    /// 已放行的文件写操作（带精确 PID），供勒索行为评分引擎使用
+    File {
+        pid: u32,
+        action: String,
+        path: String,
+        target: Option<String>,
+    },
+    /// 进程退出
+    Exit { pid: u32 },
 }
 
 fn field_str(v: &serde_json::Value, keys: &[&str]) -> String {
@@ -119,6 +128,24 @@ pub fn parse_line(line: &str) -> Result<Option<NativeEvent>, String> {
         "esf_stats" => Ok(Some(NativeEvent::Stats {
             processed: field_u64(&v, &["processed"]),
             denied: field_u64(&v, &["denied"]),
+        })),
+        "esf_file" => {
+            let path = field_str(&v, &["path"]);
+            let action = field_str(&v, &["action"]).to_ascii_lowercase();
+            let pid = field_u64(&v, &["pid"]) as u32;
+            if path.is_empty() || action.is_empty() || pid == 0 {
+                return Err("esf_file 缺少 pid、path 或 action".into());
+            }
+            let target = field_str(&v, &["target"]);
+            Ok(Some(NativeEvent::File {
+                pid,
+                action,
+                path,
+                target: if target.is_empty() { None } else { Some(target) },
+            }))
+        }
+        "esf_exit" => Ok(Some(NativeEvent::Exit {
+            pid: field_u64(&v, &["pid"]) as u32,
         })),
         "esf_error" => Ok(Some(NativeEvent::Error {
             code: field_u64(&v, &["code"]) as i64,
@@ -334,6 +361,29 @@ pub fn handle_line(shared: &Arc<Mutex<Shared>>, line: &str) -> Result<(), String
             }
         }
         NativeEvent::Block { .. } => record_block(shared, &ev),
+        NativeEvent::File {
+            pid,
+            action,
+            path,
+            target,
+        } => {
+            use crate::core::detect::ransom_behavior::OpKind;
+            crate::core::watch::behavior_feed::set_precise_source(true);
+            let kind = match action.as_str() {
+                "create" => OpKind::Create,
+                "rename" => OpKind::Rename,
+                "unlink" => OpKind::Delete,
+                _ => OpKind::Write,
+            };
+            crate::core::watch::behavior_feed::submit_pid_event(
+                shared,
+                *pid,
+                kind,
+                path,
+                target.as_deref(),
+            );
+        }
+        NativeEvent::Exit { pid } => crate::core::watch::behavior_feed::forget_pid(*pid),
         NativeEvent::Stats { processed, denied } => {
             let mut s = shared.lock().unwrap();
             s.esf_stats.processed = s.esf_stats.processed.max(*processed);
@@ -716,5 +766,30 @@ mod tests {
             .alerts
             .iter()
             .any(|a| a.title.contains("ESF 内核拦截未生效")));
+    }
+
+    #[test]
+    fn parses_file_telemetry_events() {
+        let ev = parse_line(r#"{"event":"esf_file","pid":321,"action":"rename","path":"/u/a.docx","target":"/u/a.docx.k9"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            NativeEvent::File {
+                pid: 321,
+                action: "rename".into(),
+                path: "/u/a.docx".into(),
+                target: Some("/u/a.docx.k9".into()),
+            }
+        );
+        let ev = parse_line(r#"{"event":"esf_file","pid":321,"action":"write","path":"/u/b.txt","target":""}"#)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, NativeEvent::File { target: None, .. }));
+        assert!(parse_line(r#"{"event":"esf_file","pid":0,"action":"write","path":"/u/b"}"#).is_err());
+        assert_eq!(
+            parse_line(r#"{"event":"esf_exit","pid":9}"#).unwrap(),
+            Some(NativeEvent::Exit { pid: 9 })
+        );
     }
 }

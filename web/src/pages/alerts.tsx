@@ -10,6 +10,7 @@ import {
 } from '@tabler/icons-react'
 import { toast } from 'sonner'
 import { useConfirm } from '@/components/confirm'
+import { HighlightText } from '@/components/highlight'
 import {
   EmptyState,
   Panel,
@@ -97,11 +98,18 @@ export function AlertsPage() {
 
   const ack = async (alertUuid: string) => {
     setAcking(alertUuid)
+    const previous = queryClient.getQueryData<AlertSummary[]>(['alerts'])
+    queryClient.setQueryData<AlertSummary[]>(['alerts'], list =>
+      list?.map(item =>
+        item.alertUuid === alertUuid ? { ...item, status: 'ALERT_STATUS_ACKNOWLEDGED' } : item,
+      ),
+    )
     try {
       await api.ackAlert(alertUuid)
       toast.success('告警已确认')
       void queryClient.invalidateQueries({ queryKey: ['alerts'] })
     } catch (error) {
+      queryClient.setQueryData(['alerts'], previous)
       toast.error(error instanceof Error ? error.message : '确认失败')
     } finally {
       setAcking(null)
@@ -277,6 +285,7 @@ export function AlertsPage() {
                     open={open}
                     expanded={isExpanded}
                     device={deviceLabel(alert.agentId)}
+                    query={keyword}
                     acking={acking === alert.alertUuid}
                     onToggle={() => setExpanded(current => (current === alert.alertUuid ? null : alert.alertUuid))}
                     onAck={() => void ack(alert.alertUuid)}
@@ -297,6 +306,7 @@ function AlertRow({
   open,
   expanded,
   device,
+  query,
   acking,
   onToggle,
   onAck,
@@ -306,6 +316,7 @@ function AlertRow({
   open: boolean
   expanded: boolean
   device: string
+  query: string
   acking: boolean
   onToggle: () => void
   onAck: () => void
@@ -324,14 +335,18 @@ function AlertRow({
           </StatusBadge>
         </TableCell>
         <TableCell>
-          <div className="font-semibold">{alert.title}</div>
+          <div className="font-semibold">
+            <HighlightText text={alert.title} query={query} />
+          </div>
           {alert.detail ? (
             <div className="mt-0.5 max-w-[460px] truncate text-[11px] text-muted-fg" title={alert.detail}>
-              {alert.detail}
+              <HighlightText text={alert.detail} query={query} />
             </div>
           ) : null}
         </TableCell>
-        <TableCell>{device}</TableCell>
+        <TableCell>
+          <HighlightText text={device} query={query} />
+        </TableCell>
         <TableCell className="text-muted-fg">{alert.category}</TableCell>
         <TableCell className="text-xs text-muted-fg">{fmtUnix(alert.receivedAtUnix || alert.occurredAtUnix)}</TableCell>
         <TableCell>
@@ -356,7 +371,7 @@ function AlertRow({
         </TableCell>
       </TableRow>
       {expanded ? (
-        <TableRow className="bg-muted/30 hover:bg-muted/30">
+        <TableRow className="rg-detail-row bg-muted/30 hover:bg-muted/30">
           <TableCell />
           <TableCell colSpan={7}>
             <div className="grid gap-2 text-xs">

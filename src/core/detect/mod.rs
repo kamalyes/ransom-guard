@@ -1,8 +1,10 @@
 //! 检测领域 / Detection domain
 
 pub mod engine;
+pub mod file_probe;
 pub mod posture;
 pub mod posture_policy;
+pub mod ransom_behavior;
 pub mod registry;
 pub mod rules_activity;
 pub mod rules_command;

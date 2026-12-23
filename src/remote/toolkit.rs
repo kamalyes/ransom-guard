@@ -1,15 +1,15 @@
 //! Agent 远程工具箱 / Agent remote toolkit
 //!
-//! 文件分块读写支持断点续传，终端为 Agent 本机 shell，摄像头输出 PNG 帧，麦克风输出 PCM 片段；
-//! 真实摄像头与麦克风依赖 ffmpeg，演示模式生成合成帧与正弦波用于链路联调
+//! 文件分块读写支持断点续传，终端为 Agent 本机 shell，摄像头输出 JPEG 帧，麦克风输出 PCM 片段；
+//! 真实摄像头与麦克风使用系统原生采集，演示模式生成合成帧与正弦波用于链路联调
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -285,6 +285,7 @@ struct MediaTask {
 pub struct AgentToolkit {
     shells: HashMap<String, ShellProc>,
     media: HashMap<String, MediaTask>,
+    operator_inputs: HashMap<String, std_mpsc::SyncSender<Vec<u8>>>,
 }
 
 impl Default for AgentToolkit {
@@ -298,6 +299,7 @@ impl AgentToolkit {
         Self {
             shells: HashMap::new(),
             media: HashMap::new(),
+            operator_inputs: HashMap::new(),
         }
     }
 
@@ -452,6 +454,13 @@ impl AgentToolkit {
             );
             return;
         }
+        if matches!(
+            kind,
+            RemoteMediaKind::OperatorCamera | RemoteMediaKind::OperatorMicrophone
+        ) {
+            self.start_operator_media(req, kind, tx);
+            return;
+        }
         let key = media_key(&req.session_id, kind);
         if let Some(existing) = self.media.remove(&key) {
             existing.stop.store(true, Ordering::SeqCst);
@@ -507,12 +516,113 @@ impl AgentToolkit {
         );
     }
 
+    /// 启动操作端媒体接收：摄像头帧落盘供被控端查看，麦克风 PCM 通过本机扬声器播放
+    fn start_operator_media(
+        &mut self,
+        req: &RemoteMediaStart,
+        kind: RemoteMediaKind,
+        tx: mpsc::Sender<AgentHello>,
+    ) {
+        let key = media_key(&req.session_id, kind);
+        self.operator_inputs.remove(&key);
+        if let Some(existing) = self.media.remove(&key) {
+            existing.stop.store(true, Ordering::SeqCst);
+            if let Ok(mut slot) = existing.child.lock() {
+                if let Some(child) = slot.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_slot = Arc::new(Mutex::new(None::<Child>));
+        let (sender, receiver) = std_mpsc::sync_channel::<Vec<u8>>(8);
+        let request_id = req.request_id.clone();
+        let session_id = req.session_id.clone();
+        let stop_thread = stop.clone();
+        let tx_thread = tx.clone();
+        let spawn = thread::Builder::new()
+            .name(format!("rg-media-sink-{}", kind as i32))
+            .spawn(move || {
+                let mime = match kind {
+                    RemoteMediaKind::OperatorCamera => "image/jpeg",
+                    _ => "audio/pcm",
+                };
+                send_media_result(
+                    &tx_thread,
+                    &request_id,
+                    &session_id,
+                    kind,
+                    true,
+                    0,
+                    0,
+                    mime,
+                    "",
+                );
+                let camera_path = operator_camera_path(&session_id);
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match receiver.recv_timeout(Duration::from_millis(200)) {
+                        Ok(data) => {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if kind == RemoteMediaKind::OperatorCamera {
+                                let _ = std::fs::write(&camera_path, &data);
+                            } else {
+                                play_pcm_chunk(&data);
+                            }
+                        }
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+        if let Err(e) = spawn {
+            send_media_result(
+                &tx,
+                &req.request_id,
+                &req.session_id,
+                kind,
+                false,
+                0,
+                0,
+                "",
+                &format!("启动操作端媒体接收线程失败: {e}"),
+            );
+            return;
+        }
+        self.operator_inputs.insert(key.clone(), sender);
+        self.media.insert(
+            key,
+            MediaTask {
+                session_id: req.session_id.clone(),
+                stop,
+                child: child_slot,
+            },
+        );
+    }
+
+    /// 处理 Master 转发的操作端媒体块：按会话与类型投递给对应接收线程
+    pub fn handle_operator_media(&self, chunk: &RemoteMediaChunk) {
+        let kind = RemoteMediaKind::try_from(chunk.kind).unwrap_or(RemoteMediaKind::Unspecified);
+        if !matches!(
+            kind,
+            RemoteMediaKind::OperatorCamera | RemoteMediaKind::OperatorMicrophone
+        ) {
+            return;
+        }
+        let key = media_key(&chunk.session_id, kind);
+        if let Some(sender) = self.operator_inputs.get(&key) {
+            let _ = sender.try_send(chunk.data.clone());
+        }
+    }
+
     pub fn stop_media(&mut self, req: &RemoteMediaStop) {
         let kind = RemoteMediaKind::try_from(req.kind).unwrap_or(RemoteMediaKind::Unspecified);
         if kind == RemoteMediaKind::Unspecified {
             return;
         }
         let key = media_key(&req.session_id, kind);
+        self.operator_inputs.remove(&key);
         if let Some(task) = self.media.remove(&key) {
             task.stop.store(true, Ordering::SeqCst);
             if let Ok(mut slot) = task.child.lock() {
@@ -543,6 +653,7 @@ impl AgentToolkit {
             .map(|(k, _)| k.clone())
             .collect();
         for key in media_keys {
+            self.operator_inputs.remove(&key);
             if let Some(task) = self.media.remove(&key) {
                 task.stop.store(true, Ordering::SeqCst);
                 if let Ok(mut slot) = task.child.lock() {
@@ -564,6 +675,7 @@ impl AgentToolkit {
         }
         let media_keys: Vec<String> = self.media.keys().cloned().collect();
         for key in media_keys {
+            self.operator_inputs.remove(&key);
             if let Some(task) = self.media.remove(&key) {
                 task.stop.store(true, Ordering::SeqCst);
                 if let Ok(mut slot) = task.child.lock() {
@@ -584,6 +696,197 @@ impl Drop for AgentToolkit {
 
 fn media_key(session_id: &str, kind: RemoteMediaKind) -> String {
     format!("{session_id}:{}", kind as i32)
+}
+
+fn operator_camera_path(session_id: &str) -> PathBuf {
+    let safe: String = session_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    std::env::temp_dir().join(format!("ransom-guard-operator-camera-{safe}.jpg"))
+}
+
+static WAV_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// 对讲播放队列：16kHz 单声道 PCM 线性重采样到输出设备采样率
+/// [EN] Intercom playback queue: linearly resample 16kHz mono PCM to the output device rate
+struct IntercomQueue {
+    samples: VecDeque<f32>,
+    ratio: f32,
+    carry: f32,
+    phase: f32,
+    channels: usize,
+}
+
+impl IntercomQueue {
+    fn push_pcm16(&mut self, pcm: &[u8]) {
+        for pair in pcm.chunks_exact(2) {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+            let mut phase = self.phase;
+            while phase < 1.0 {
+                let value = self.carry + (sample - self.carry) * phase;
+                self.samples.push_back(value);
+                phase += self.ratio;
+            }
+            self.phase = phase - 1.0;
+            self.carry = sample;
+        }
+        let cap = 48000usize * self.channels;
+        while self.samples.len() > cap {
+            self.samples.pop_front();
+        }
+    }
+
+    fn next(&mut self) -> f32 {
+        self.samples.pop_front().unwrap_or(0.0)
+    }
+}
+
+fn intercom_sender() -> Option<&'static std_mpsc::SyncSender<Vec<u8>>> {
+    static TX: OnceLock<Option<std_mpsc::SyncSender<Vec<u8>>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std_mpsc::sync_channel::<Vec<u8>>(16);
+        thread::Builder::new()
+            .name("rg-intercom-play".to_string())
+            .spawn(move || run_intercom_player(rx))
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
+}
+
+/// 常驻对讲播放线程：独占输出流并把收到的 PCM 块推入重采样队列
+/// [EN] Persistent intercom playback thread owning the output stream and queue
+fn run_intercom_player(rx: std_mpsc::Receiver<Vec<u8>>) {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        return;
+    };
+    let Ok(supported) = device.default_output_config() else {
+        return;
+    };
+    if supported.sample_format() != cpal::SampleFormat::F32 {
+        return;
+    }
+    let config: cpal::StreamConfig = supported.into();
+    let channels = config.channels as usize;
+    let queue = Arc::new(Mutex::new(IntercomQueue {
+        samples: VecDeque::new(),
+        ratio: 16000.0 / config.sample_rate.0.max(1) as f32,
+        carry: 0.0,
+        phase: 0.0,
+        channels,
+    }));
+    let callback_queue = queue.clone();
+    let Ok(stream) = device.build_output_stream(
+        &config,
+        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            if let Ok(mut guard) = callback_queue.lock() {
+                for frame in data.chunks_mut(channels) {
+                    let value = guard.next();
+                    for slot in frame.iter_mut() {
+                        *slot = value;
+                    }
+                }
+            }
+        },
+        |err| log::warn!("对讲播放错误: {err}"),
+        None,
+    ) else {
+        return;
+    };
+    if stream.play().is_err() {
+        return;
+    }
+    while let Ok(pcm) = rx.recv() {
+        if let Ok(mut guard) = queue.lock() {
+            guard.push_pcm16(&pcm);
+        }
+    }
+    drop(stream);
+}
+
+/// 将 16kHz 单声道 16 位 PCM 推入常驻输出流，失败时回退到系统播放器
+fn play_pcm_chunk(pcm: &[u8]) {
+    if pcm.len() < 2 {
+        return;
+    }
+    if let Some(tx) = intercom_sender() {
+        match tx.try_send(pcm.to_vec()) {
+            Ok(()) => return,
+            Err(std_mpsc::TrySendError::Full(_)) => return,
+            Err(std_mpsc::TrySendError::Disconnected(_)) => {}
+        }
+    }
+    let seq = WAV_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "ransom-guard-intercom-{}-{seq}.wav",
+        std::process::id()
+    ));
+    if std::fs::write(&path, pcm_to_wav(pcm)).is_err() {
+        return;
+    }
+    let _ = play_wav_file(&path);
+    let _ = std::fs::remove_file(&path);
+}
+
+fn pcm_to_wav(pcm: &[u8]) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&16000u32.to_le_bytes());
+    out.extend_from_slice(&(16000u32 * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+fn play_wav_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = Command::new("afplay");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let script = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", &script]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut c = Command::new("aplay");
+        c.arg("-q").arg(path);
+        c
+    };
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        return Ok(());
+    }
+    #[cfg(any(unix, windows))]
+    {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        child.wait()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -798,105 +1101,20 @@ fn run_media(
     demo_data: bool,
     tx: mpsc::Sender<AgentHello>,
     stop: Arc<AtomicBool>,
-    child_slot: Arc<Mutex<Option<Child>>>,
+    _child_slot: Arc<Mutex<Option<Child>>>,
 ) {
     if demo_data {
         run_demo_media(request_id, session_id, kind, fps, &tx, &stop);
         return;
     }
-    match spawn_ffmpeg(kind, fps) {
-        Ok(mut child) => {
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            if let Ok(mut slot) = child_slot.lock() {
-                *slot = Some(child);
-            }
-            let err_buf = Arc::new(Mutex::new(String::new()));
-            if let Some(err) = stderr {
-                let err_buf = err_buf.clone();
-                let _ = thread::Builder::new()
-                    .name("rg-media-stderr".to_string())
-                    .spawn(move || {
-                        let mut reader = err;
-                        let mut buf = [0u8; 1024];
-                        while let Ok(n) = reader.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            if let Ok(mut text) = err_buf.lock() {
-                                text.push_str(&String::from_utf8_lossy(&buf[..n]));
-                                if text.len() > 2000 {
-                                    let keep = text.len() - 1000;
-                                    *text = text[keep..].to_string();
-                                }
-                            }
-                        }
-                    });
-            }
-            let Some(stdout) = stdout else {
-                send_media_result(
-                    &tx,
-                    request_id,
-                    session_id,
-                    kind,
-                    false,
-                    0,
-                    0,
-                    "",
-                    "媒体进程缺少输出管道",
-                );
-                return;
-            };
-            let (width, height, mime) = if kind == RemoteMediaKind::Camera {
-                (640, 480, "image/png")
-            } else {
-                (0, 0, "audio/pcm")
-            };
-            send_media_result(
-                &tx,
-                request_id,
-                session_id,
-                kind,
-                true,
-                width,
-                height,
-                mime,
-                "",
-            );
-            let exit_error = match kind {
-                RemoteMediaKind::Camera => read_png_stream(
-                    stdout,
-                    request_id,
-                    session_id,
-                    &tx,
-                    &stop,
-                ),
-                _ => read_pcm_stream(stdout, request_id, session_id, &tx, &stop),
-            };
-            if !stop.load(Ordering::Relaxed) {
-                let detail = err_buf.lock().map(|s| s.trim().to_string()).unwrap_or_default();
-                let message = if detail.is_empty() {
-                    "媒体采集进程已退出，请检查设备与系统权限".to_string()
-                } else {
-                    format!("媒体采集失败: {detail}")
-                };
-                let _ = exit_error;
-                send_media_chunk(
-                    &tx,
-                    request_id,
-                    session_id,
-                    kind,
-                    0,
-                    Vec::new(),
-                    0,
-                    0,
-                    "",
-                    &message,
-                );
-            }
-        }
-        Err(e) => {
-            send_media_result(&tx, request_id, session_id, kind, false, 0, 0, "", &e);
+    let outcome = if kind == RemoteMediaKind::Camera {
+        run_camera_native(request_id, session_id, fps, &tx, &stop)
+    } else {
+        run_mic_native(request_id, session_id, &tx, &stop)
+    };
+    if let Err(message) = outcome {
+        if !stop.load(Ordering::Relaxed) {
+            send_media_result(&tx, request_id, session_id, kind, false, 0, 0, "", &message);
         }
     }
 }
@@ -1005,292 +1223,289 @@ fn demo_camera_frame(seq: u64) -> Frame {
     }
 }
 
-/// 启动 ffmpeg 采集：macOS 使用 avfoundation，Windows 使用 dshow，Linux 使用 v4l2 与 alsa
-fn spawn_ffmpeg(kind: RemoteMediaKind, fps: u32) -> Result<Child, String> {
-    let mut command = Command::new("ffmpeg");
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command.args(["-hide_banner", "-loglevel", "error"]);
-    if cfg!(target_os = "macos") {
-        if kind == RemoteMediaKind::Camera {
-            command.args([
-                "-f",
-                "avfoundation",
-                "-framerate",
-                &fps.to_string(),
-                "-video_size",
-                "640x480",
-                "-i",
-                "0:none",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "-",
-            ]);
-        } else {
-            command.args([
-                "-f",
-                "avfoundation",
-                "-i",
-                ":0",
-                "-f",
-                "s16le",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                "-",
-            ]);
-        }
-    } else if cfg!(target_os = "windows") {
-        let device = list_dshow_device(kind)?;
-        if kind == RemoteMediaKind::Camera {
-            command.args([
-                "-f",
-                "dshow",
-                "-framerate",
-                &fps.to_string(),
-                "-video_size",
-                "640x480",
-                "-i",
-                &format!("video={device}"),
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "-",
-            ]);
-        } else {
-            command.args([
-                "-f",
-                "dshow",
-                "-i",
-                &format!("audio={device}"),
-                "-f",
-                "s16le",
-                "-ar",
-                "16000",
-                "-ac",
-                "1",
-                "-",
-            ]);
-        }
-    } else if kind == RemoteMediaKind::Camera {
-        command.args([
-            "-f",
-            "v4l2",
-            "-framerate",
-            &fps.to_string(),
-            "-video_size",
-            "640x480",
-            "-i",
-            "/dev/video0",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "png",
-            "-",
-        ]);
-    } else {
-        command.args([
-            "-f",
-            "alsa",
-            "-i",
-            "default",
-            "-f",
-            "s16le",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-",
-        ]);
-    }
-    command
-        .spawn()
-        .map_err(|e| format!("无法启动 ffmpeg 采集（请安装 ffmpeg 并授予摄像头与麦克风权限）: {e}"))
-}
-
-fn list_dshow_device(kind: RemoteMediaKind) -> Result<String, String> {
-    let output = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-list_devices",
-            "true",
-            "-f",
-            "dshow",
-            "-i",
-            "dummy",
-        ])
-        .output()
-        .map_err(|e| format!("无法启动 ffmpeg 枚举设备: {e}"))?;
-    let text = String::from_utf8_lossy(&output.stderr);
-    let marker = if kind == RemoteMediaKind::Camera {
-        "(video)"
-    } else {
-        "(audio)"
-    };
-    for line in text.lines() {
-        if let Some(pos) = line.find(marker) {
-            let before = &line[..pos];
-            if let Some(start) = before.find('"') {
-                if let Some(end) = before.rfind('"') {
-                    if end > start {
-                        return Ok(before[start + 1..end].to_string());
-                    }
-                }
-            }
-        }
-    }
-    Err(format!("ffmpeg 未找到可用的{marker}设备"))
-}
-
-/// 从 MJPEG 流解析 PNG 帧：按签名与 IEND 块切分并读取 IHDR 宽高
-fn read_png_stream(
-    mut reader: impl Read,
+/// 原生摄像头采集：逐帧解码为 RGBA 后编码 JPEG 回传，不依赖外部 ffmpeg
+/// [EN] Native camera capture: decode frames to RGBA and stream JPEG chunks without external ffmpeg
+fn run_camera_native(
     request_id: &str,
     session_id: &str,
+    fps: u32,
     tx: &mpsc::Sender<AgentHello>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    const IEND: [u8; 12] = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    use nokhwa::pixel_format::RgbAFormat;
+    use nokhwa::utils::{ApiBackend, RequestedFormat, RequestedFormatType};
+    use nokhwa::Camera;
+
+    let devices = nokhwa::query(ApiBackend::Auto)
+        .map_err(|e| format!("枚举摄像头设备失败: {e}"))?;
+    let Some(info) = devices.first() else {
+        return Err("未检测到可用的摄像头设备".to_string());
+    };
+    let format = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+    let mut camera =
+        Camera::new(info.index().clone(), format).map_err(|e| format!("打开摄像头失败: {e}"))?;
+    camera
+        .open_stream()
+        .map_err(|e| format!("启动摄像头失败: {e}"))?;
+    send_media_result(
+        tx,
+        request_id,
+        session_id,
+        RemoteMediaKind::Camera,
+        true,
+        0,
+        0,
+        "image/jpeg",
+        "",
+    );
+    let interval = Duration::from_millis((1000 / fps.clamp(1, 15) as u64).max(66));
     let mut seq = 0u64;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        match camera.frame() {
+            Ok(frame) => match frame.decode_image::<RgbAFormat>() {
+                Ok(decoded) => {
+                    let width = decoded.width();
+                    let height = decoded.height();
+                    let raw = decoded.as_raw();
+                    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+                    for pixel in raw.chunks_exact(4) {
+                        rgb.extend_from_slice(&pixel[..3]);
+                    }
+                    let mut jpeg = Vec::new();
+                    let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 75);
+                    if let Err(e) = encoder.encode(
+                        &rgb,
+                        width as u16,
+                        height as u16,
+                        jpeg_encoder::ColorType::Rgb,
+                    ) {
+                        send_media_chunk(
+                            tx,
+                            request_id,
+                            session_id,
+                            RemoteMediaKind::Camera,
+                            0,
+                            Vec::new(),
+                            0,
+                            0,
+                            "",
+                            &format!("摄像头帧编码失败: {e}"),
+                        );
+                        break;
+                    }
+                    seq += 1;
+                    if !send_media_chunk(
+                        tx,
+                        request_id,
+                        session_id,
+                        RemoteMediaKind::Camera,
+                        seq,
+                        jpeg,
+                        width,
+                        height,
+                        "image/jpeg",
+                        "",
+                    ) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    send_media_chunk(
+                        tx,
+                        request_id,
+                        session_id,
+                        RemoteMediaKind::Camera,
+                        0,
+                        Vec::new(),
+                        0,
+                        0,
+                        "",
+                        &format!("摄像头帧解码失败: {e}"),
+                    );
+                    break;
+                }
+            },
             Err(e) => {
-                if !stop.load(Ordering::Relaxed) {
-                    return Err(format!("读取摄像头流失败: {e}"));
-                }
+                send_media_chunk(
+                    tx,
+                    request_id,
+                    session_id,
+                    RemoteMediaKind::Camera,
+                    0,
+                    Vec::new(),
+                    0,
+                    0,
+                    "",
+                    &format!("读取摄像头帧失败: {e}"),
+                );
                 break;
             }
-        };
-        pending.extend_from_slice(&buf[..n]);
-        loop {
-            let Some(start) = find_subslice(&pending, &SIG) else {
-                if pending.len() > 1024 * 1024 {
-                    pending.clear();
-                }
-                break;
-            };
-            if start > 0 {
-                pending.drain(..start);
-            }
-            let Some(end_pos) = find_subslice(&pending[8..], &IEND) else {
-                break;
-            };
-            let frame_end = 8 + end_pos + IEND.len();
-            let png = pending[..frame_end].to_vec();
-            pending.drain(..frame_end);
-            let (width, height) = png_dimensions(&png).unwrap_or((0, 0));
-            seq += 1;
-            if !send_media_chunk(
-                tx,
-                request_id,
-                session_id,
-                RemoteMediaKind::Camera,
-                seq,
-                png,
-                width,
-                height,
-                "image/png",
-                "",
-            ) {
-                return Ok(());
-            }
+        }
+        let elapsed = started.elapsed();
+        if elapsed < interval {
+            thread::sleep(interval - elapsed);
         }
     }
+    let _ = camera.stop_stream();
     Ok(())
 }
 
-fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
-    if png.len() < 24 || &png[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
-    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-    Some((width, height))
+/// 麦克风重采样缓冲：设备采样率多声道混为单声道并线性重采样到 16kHz 16 位 PCM
+/// [EN] Microphone resampler: downmix channels to mono and linearly resample to 16kHz PCM16
+struct MicResampler {
+    channels: usize,
+    step: f32,
+    pending: Vec<f32>,
+    pos: f32,
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+impl MicResampler {
+    fn new(channels: usize, device_rate: u32) -> Self {
+        Self {
+            channels: channels.max(1),
+            step: device_rate.max(1) as f32 / 16000.0,
+            pending: Vec::new(),
+            pos: 0.0,
+        }
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+
+    fn push(&mut self, samples: &[f32]) {
+        for frame in samples.chunks_exact(self.channels) {
+            let sum: f32 = frame.iter().sum();
+            self.pending.push(sum / self.channels as f32);
+        }
+        if self.pending.len() > 48000 {
+            let drop = self.pending.len() - 24000;
+            self.pending.drain(..drop);
+        }
+    }
+
+    fn drain_pcm(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut index = self.pos;
+        while (index as usize) + 1 < self.pending.len() {
+            let i = index as usize;
+            let frac = index - i as f32;
+            let sample = self.pending[i] * (1.0 - frac) + self.pending[i + 1] * frac;
+            let value = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out.extend_from_slice(&value.to_le_bytes());
+            index += self.step;
+        }
+        let consumed = index as usize;
+        if consumed > 0 && consumed <= self.pending.len() {
+            self.pending.drain(..consumed);
+        }
+        self.pos = index - consumed as f32;
+        out
+    }
 }
 
-/// 读取 PCM 流并按 0.25 秒切片回传
-fn read_pcm_stream(
-    mut reader: impl Read,
+fn build_mic_stream(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    resampler: Arc<Mutex<MicResampler>>,
+) -> Result<cpal::Stream, String> {
+    use cpal::traits::DeviceTrait;
+    use cpal::{FromSample, Sample, SizedSample};
+
+    fn build<T>(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        resampler: Arc<Mutex<MicResampler>>,
+    ) -> Result<cpal::Stream, String>
+    where
+        T: SizedSample + FromSample<f32>,
+        f32: FromSample<T>,
+    {
+        device
+            .build_input_stream(
+                config,
+                move |data: &[T], _: &cpal::InputCallbackInfo| {
+                    if let Ok(mut guard) = resampler.lock() {
+                        let mono: Vec<f32> =
+                            data.iter().map(|&sample| f32::from_sample(sample)).collect();
+                        guard.push(&mono);
+                    }
+                },
+                |err| log::warn!("麦克风采集错误: {err}"),
+                None,
+            )
+            .map_err(|e| format!("启动麦克风采集失败: {e}"))
+    }
+
+    match format {
+        cpal::SampleFormat::F32 => build::<f32>(device, config, resampler),
+        cpal::SampleFormat::I16 => build::<i16>(device, config, resampler),
+        cpal::SampleFormat::U16 => build::<u16>(device, config, resampler),
+        other => Err(format!("不支持的麦克风采样格式: {other:?}")),
+    }
+}
+
+fn run_mic_native(
     request_id: &str,
     session_id: &str,
     tx: &mpsc::Sender<AgentHello>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let mut pending: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "未找到可用的麦克风设备".to_string())?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("读取麦克风配置失败: {e}"))?;
+    let sample_format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let resampler = Arc::new(Mutex::new(MicResampler::new(
+        config.channels as usize,
+        config.sample_rate.0,
+    )));
+    let stream = build_mic_stream(&device, &config, sample_format, resampler.clone())?;
+    stream
+        .play()
+        .map_err(|e| format!("启动麦克风采集流失败: {e}"))?;
+    send_media_result(
+        tx,
+        request_id,
+        session_id,
+        RemoteMediaKind::Microphone,
+        true,
+        0,
+        0,
+        "audio/pcm",
+        "",
+    );
     let mut seq = 0u64;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(200));
+        let pcm = resampler
+            .lock()
+            .map(|mut guard| guard.drain_pcm())
+            .unwrap_or_default();
+        if pcm.is_empty() {
+            continue;
         }
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                if !stop.load(Ordering::Relaxed) {
-                    return Err(format!("读取麦克风流失败: {e}"));
-                }
-                break;
-            }
-        };
-        pending.extend_from_slice(&buf[..n]);
-        while pending.len() >= MIC_CHUNK_BYTES {
-            let chunk: Vec<u8> = pending.drain(..MIC_CHUNK_BYTES).collect();
-            seq += 1;
-            if !send_media_chunk(
-                tx,
-                request_id,
-                session_id,
-                RemoteMediaKind::Microphone,
-                seq,
-                chunk,
-                0,
-                0,
-                "audio/pcm",
-                "",
-            ) {
-                return Ok(());
-            }
-        }
-    }
-    if !pending.is_empty() {
         seq += 1;
-        send_media_chunk(
+        if !send_media_chunk(
             tx,
             request_id,
             session_id,
             RemoteMediaKind::Microphone,
             seq,
-            pending,
+            pcm,
             0,
             0,
             "audio/pcm",
             "",
-        );
+        ) {
+            break;
+        }
     }
+    drop(stream);
     Ok(())
 }
 

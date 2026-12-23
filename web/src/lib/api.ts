@@ -209,8 +209,58 @@ export interface CommandTask {
   approvedBy?: string
   reason?: string
   createdAtUnix?: string | number
+  completedAtUnix?: string | number
   result?: string
   error?: string
+}
+
+export interface ScriptRuntimeInfo {
+  language: string
+  name: string
+  path: string
+  version: string
+}
+
+export interface DeviceInfo {
+  agentId?: string
+  agent_id?: string
+  hostname: string
+  os: string
+  osVersion?: string
+  os_version?: string
+  arch: string
+  username: string
+  homeDir?: string
+  home_dir?: string
+  currentDir?: string
+  current_dir?: string
+  localIps?: string[]
+  local_ips?: string[]
+  cpuCount?: number
+  cpu_count?: number
+  totalMemoryMb?: number
+  total_memory_mb?: number
+  uptimeSecs?: number
+  uptime_secs?: number
+  runtimes?: ScriptRuntimeInfo[]
+  collectedAtUnix?: string | number
+  collected_at_unix?: string | number
+}
+
+export interface ScriptDebugPayload {
+  kind?: string
+  debug?: boolean
+  language?: string
+  runtime?: string
+  runtime_version?: string
+  script_path?: string
+  args?: string[]
+  exit_code?: number | null
+  timed_out?: boolean
+  duration_ms?: number
+  stdout?: string
+  stderr?: string
+  device?: DeviceInfo
 }
 
 export interface AuditRecord {
@@ -239,6 +289,16 @@ export const api = {
   }) => post<CommandTask>('/api/v1/commands', body),
   approveCommand: (commandId: string, approve: boolean) =>
     post<CommandTask>(`/api/v1/commands/${commandId}/approve`, { approve, reason: 'web console' }),
+  debugCommand: (body: {
+    agentId: string
+    language: string
+    code: string
+    args?: string
+    timeoutSecs?: number
+    reason?: string
+  }) => post<CommandTask>('/api/v1/commands/debug', body),
+  deviceInfo: (agentId: string) =>
+    post<CommandTask>(`/api/v1/remote/device-info/${encodeURIComponent(agentId)}`, {}),
   audits: () => get<{ records?: AuditRecord[] }>('/api/v1/audit?limit=150').then(r => r.records || []),
 
   getAccess: (agentId: string) =>
@@ -349,15 +409,32 @@ export const api = {
       { cols, rows },
     ),
 
-  startMedia: (sessionId: string, kind: 'camera' | 'mic', fps = 2) =>
+  startMedia: (sessionId: string, kind: MediaKind, fps = 2) =>
     post<RemoteMediaResult>(`/api/v1/remote/sessions/${sessionId}/media`, { kind, fps }),
-  stopMedia: (sessionId: string, kind: 'camera' | 'mic') =>
+  stopMedia: (sessionId: string, kind: MediaKind) =>
     post<{ accepted?: boolean }>(`/api/v1/remote/sessions/${sessionId}/media/stop`, { kind }),
   getMedia: (sessionId: string, kind: 'camera' | 'mic', afterSeq: number) =>
     get<RemoteMediaChunk>(
       `/api/v1/remote/sessions/${sessionId}/media?kind=${kind}&after_seq=${afterSeq}`,
     ),
+  sendMedia: (
+    sessionId: string,
+    kind: 'operator_camera' | 'operator_mic',
+    data: string,
+    width = 0,
+    height = 0,
+    mime = '',
+  ) =>
+    post<{ accepted?: boolean }>(`/api/v1/remote/sessions/${sessionId}/media/send`, {
+      kind,
+      data,
+      width,
+      height,
+      mime,
+    }),
 }
+
+export type MediaKind = 'camera' | 'mic' | 'operator_camera' | 'operator_mic'
 
 export const b64ToBytes = (value?: string) => {
   const binary = atob(value || '')

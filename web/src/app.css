@@ -371,3 +371,1469 @@
   user-select: all;
   cursor: pointer;
 }
+
+/* ============ 交互体验升级 / UX polish layer ============ */
+:root {
+  --rg-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --rg-glow: color-mix(in oklab, var(--primary) 18%, transparent);
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background:
+    radial-gradient(1100px 520px at 8% -12%, color-mix(in oklab, var(--primary) 7%, transparent), transparent 60%),
+    radial-gradient(900px 480px at 100% 0%, color-mix(in oklab, var(--primary) 4%, transparent), transparent 55%),
+    var(--app-bg);
+}
+
+::selection {
+  background: color-mix(in oklab, var(--primary) 22%, transparent);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in oklab, var(--muted-foreground) 28%, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklab, var(--muted-foreground) 46%, transparent);
+  background-clip: content-box;
+}
+
+.console-main {
+  background:
+    radial-gradient(1000px 420px at 100% -10%, color-mix(in oklab, var(--primary) 6%, transparent), transparent 60%),
+    var(--background);
+}
+
+.console-main > header {
+  position: relative;
+  z-index: 20;
+  background: color-mix(in oklab, var(--background) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(140%);
+}
+
+.console-sidebar {
+  background: color-mix(in oklab, var(--card) 88%, transparent);
+  backdrop-filter: blur(16px) saturate(140%);
+  transition: width 0.25s var(--rg-ease), box-shadow 0.25s ease;
+}
+
+/* 导航 */
+.nav-item {
+  position: relative;
+  height: 38px;
+  border-radius: 10px;
+  transition:
+    background 0.18s ease,
+    color 0.18s ease,
+    transform 0.18s var(--rg-ease);
+}
+
+.nav-item:hover {
+  transform: translateX(2px);
+}
+
+.nav-item.is-active {
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--primary) 13%, transparent),
+    color-mix(in oklab, var(--primary) 4%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--primary) 14%, transparent);
+}
+
+.nav-item.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--primary);
+  animation: rg-bar-in 0.22s var(--rg-ease);
+}
+
+.nav-item.is-compact.is-active::before {
+  left: -2px;
+}
+
+@keyframes rg-bar-in {
+  from {
+    transform: scaleY(0.2);
+    opacity: 0;
+  }
+  to {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+/* 按钮与焦点 */
+.btn,
+.btn-remove {
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    transform 0.12s var(--rg-ease),
+    box-shadow 0.2s ease;
+}
+
+.btn:not(:disabled):active,
+.btn-remove:active {
+  transform: scale(0.965);
+}
+
+.btn-primary {
+  background: linear-gradient(180deg, color-mix(in oklab, var(--primary) 92%, white 8%), var(--primary));
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.12),
+    0 6px 18px -10px var(--rg-glow);
+}
+
+:where(.btn, .btn-remove, .nav-item, .rg-command-trigger, .rg-palette-item, .rg-vkey, .rg-tabs button):focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--ring);
+}
+
+.input,
+.textarea,
+.select {
+  transition: border-color 0.16s ease, box-shadow 0.2s ease, background 0.16s ease;
+}
+
+.input:focus,
+.textarea:focus,
+.select:focus {
+  border-color: color-mix(in oklab, var(--primary) 42%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 12%, transparent);
+  outline: none;
+}
+
+/* 卡片与统计 */
+.panel,
+.kpi,
+.rg-card {
+  transition:
+    border-color 0.22s ease,
+    box-shadow 0.28s var(--rg-ease),
+    transform 0.28s var(--rg-ease);
+}
+
+.panel:hover,
+.kpi:hover,
+.rg-card:hover {
+  border-color: color-mix(in oklab, var(--primary) 16%, var(--border));
+  box-shadow: var(--shadow-card-hover);
+}
+
+.kpi {
+  position: relative;
+  overflow: hidden;
+}
+
+.kpi::after {
+  content: '';
+  position: absolute;
+  right: -20%;
+  bottom: -65%;
+  width: 190px;
+  height: 190px;
+  border-radius: 50%;
+  background: radial-gradient(circle, color-mix(in oklab, var(--primary) 10%, transparent), transparent 65%);
+  pointer-events: none;
+  opacity: 0.85;
+}
+
+.gs-table tbody tr {
+  transition: background 0.16s ease;
+}
+
+/* 页头命令面板触发器 */
+.rg-command-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  min-width: 210px;
+  padding: 0 10px 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--muted) 45%, transparent);
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.2s ease;
+}
+
+.rg-command-trigger:hover {
+  border-color: color-mix(in oklab, var(--primary) 25%, var(--border));
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 4px 14px -10px rgba(0, 0, 0, 0.4);
+}
+
+.rg-command-trigger kbd {
+  margin-left: auto;
+}
+
+kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--card) 70%, transparent);
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+}
+
+/* 命令面板 */
+.rg-palette-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12vh 16px 16px;
+  background: rgba(2, 6, 23, 0.48);
+  backdrop-filter: blur(8px);
+  animation: rg-fade 0.16s ease;
+}
+
+.rg-palette {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: 70vh;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--border-strong) 80%, transparent);
+  border-radius: 16px;
+  background: color-mix(in oklab, var(--card) 92%, transparent);
+  box-shadow:
+    0 30px 80px -20px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  backdrop-filter: blur(20px) saturate(150%);
+  animation: rg-palette-in 0.22s var(--rg-ease);
+}
+
+@keyframes rg-palette-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rg-palette-input {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 56px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+}
+
+.rg-palette-input input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 15px;
+  outline: none;
+}
+
+.rg-palette-input input::placeholder {
+  color: var(--subtle-foreground);
+}
+
+.rg-palette-list {
+  overflow-y: auto;
+  padding: 8px;
+}
+
+.rg-palette-group {
+  padding: 10px 10px 6px;
+  color: var(--subtle-foreground);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.rg-palette-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--foreground);
+  text-align: left;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.rg-palette-item.is-active {
+  border-color: color-mix(in oklab, var(--primary) 18%, transparent);
+  background: color-mix(in oklab, var(--primary) 9%, transparent);
+}
+
+.rg-palette-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 9px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rg-palette-item.is-active .rg-palette-icon {
+  background: color-mix(in oklab, var(--primary) 14%, transparent);
+  color: var(--primary);
+}
+
+.rg-palette-empty {
+  padding: 36px 16px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  text-align: center;
+}
+
+.rg-palette-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in oklab, var(--muted) 35%, transparent);
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.rg-palette-foot kbd {
+  margin-right: 3px;
+}
+
+/* 远程查看器 */
+.rg-viewer-mask {
+  animation: rg-fade 0.18s ease;
+}
+
+.rg-viewer-shell {
+  animation: rg-viewer-in 0.28s var(--rg-ease);
+}
+
+@keyframes rg-viewer-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rg-viewer-head {
+  background: color-mix(in oklab, var(--card) 85%, transparent);
+}
+
+.rg-tab-panel {
+  animation: rg-tab-in 0.22s var(--rg-ease);
+}
+
+@keyframes rg-tab-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rg-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 4px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: color-mix(in oklab, var(--muted) 45%, transparent);
+}
+
+.rg-tabs button {
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 6px 12px;
+  transition:
+    background 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.15s var(--rg-ease);
+}
+
+.rg-tabs button:hover {
+  background: color-mix(in oklab, var(--card) 55%, transparent);
+}
+
+.rg-tabs button.is-active {
+  border-color: var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.08),
+    0 4px 12px -8px rgba(0, 0, 0, 0.25);
+}
+
+.rg-screen {
+  background: radial-gradient(circle at 50% 0%, #0b1526, #02060d 70%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 18px 40px -28px rgba(0, 0, 0, 0.6);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.rg-screen:focus-visible {
+  border-color: color-mix(in oklab, var(--primary) 45%, var(--border));
+  box-shadow:
+    0 0 0 3px color-mix(in oklab, var(--primary) 18%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  outline: none;
+}
+
+.rg-screen:fullscreen {
+  min-height: 100vh;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: #000;
+}
+
+.rg-screen:fullscreen img {
+  max-width: 100vw;
+  max-height: 100vh;
+}
+
+.rg-screen img {
+  transition: opacity 0.18s ease;
+}
+
+.rg-screen-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: rgba(2, 6, 15, 0.72);
+  color: #94a3b8;
+  font-size: 12px;
+  backdrop-filter: blur(2px);
+}
+
+.rg-spinner {
+  width: 24px;
+  height: 24px;
+  border: 2px solid rgba(148, 163, 184, 0.25);
+  border-top-color: #e2e8f0;
+  border-radius: 50%;
+  animation: rg-spin 0.8s linear infinite;
+}
+
+.rg-spin {
+  animation: rg-spin 0.8s linear infinite;
+}
+
+@keyframes rg-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.rg-virtual-cursor {
+  animation: rg-cursor-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes rg-cursor-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.45), 0 0 0 0 color-mix(in oklab, var(--primary) 35%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.45), 0 0 0 8px transparent;
+  }
+}
+
+.rg-vkeyboard {
+  box-shadow: var(--shadow-card);
+  animation: rg-keyboard-in 0.24s var(--rg-ease);
+}
+
+@keyframes rg-keyboard-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rg-vkey {
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease,
+    transform 0.1s var(--rg-ease),
+    box-shadow 0.15s ease;
+}
+
+.rg-vkey:hover {
+  border-color: color-mix(in oklab, var(--primary) 28%, var(--border));
+  box-shadow: 0 2px 8px -6px rgba(0, 0, 0, 0.4);
+}
+
+/* 抽屉与弹窗 */
+.rg-drawer-mask {
+  background: rgba(2, 6, 23, 0.42);
+  backdrop-filter: blur(4px);
+  animation: rg-fade 0.18s ease;
+}
+
+.rg-drawer-panel {
+  transition: transform 0.28s var(--rg-ease), box-shadow 0.28s ease;
+}
+
+.drawer-mask {
+  background: rgba(2, 6, 23, 0.42);
+  backdrop-filter: blur(4px);
+}
+
+.modal-mask {
+  background: rgba(2, 6, 23, 0.45);
+  backdrop-filter: blur(6px);
+}
+
+.modal {
+  border-radius: 16px;
+  box-shadow: 0 30px 80px -24px rgba(0, 0, 0, 0.55);
+  animation: rg-modal-in 0.22s var(--rg-ease);
+}
+
+@keyframes rg-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes rg-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 页面切换与通知 */
+.page-enter {
+  animation: rg-page-in 0.32s var(--rg-ease);
+}
+
+@keyframes rg-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+[data-sonner-toaster] [data-sonner-toast] {
+  border-radius: 12px !important;
+  box-shadow: 0 16px 40px -16px rgba(0, 0, 0, 0.45) !important;
+  backdrop-filter: blur(12px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 虚拟键盘展开时压缩画面高度，保证键盘主体与画面同时可见 */
+.rg-desktop.has-keyboard .rg-screen {
+  min-height: 250px;
+}
+
+.rg-desktop.has-keyboard .rg-screen img {
+  max-height: 38vh;
+}
+
+.rg-vkeyboard {
+  max-height: 44vh;
+  overflow-y: auto;
+}
+
+@media (max-width: 767px) {
+  .rg-command-trigger {
+    width: 32px;
+    min-width: 0;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .rg-command-trigger span,
+  .rg-command-trigger kbd {
+    display: none;
+  }
+}
+
+/* 顶部加载进度条 */
+.rg-top-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2000;
+  height: 2px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--primary) 12%, transparent);
+  pointer-events: none;
+}
+
+.rg-top-progress::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 38%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--primary), transparent);
+  animation: rg-progress-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes rg-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+/* 搜索框清空按钮 */
+.search {
+  position: relative;
+}
+
+.rg-search-clear {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--muted-foreground) 14%, transparent);
+  color: var(--muted-foreground);
+  transform: translateY(-50%);
+  transition: background 0.14s ease, color 0.14s ease, transform 0.14s var(--rg-ease);
+}
+
+.rg-search-clear:hover {
+  background: color-mix(in oklab, var(--muted-foreground) 24%, transparent);
+  color: var(--foreground);
+  transform: translateY(-50%) scale(1.06);
+}
+
+.search:has(.rg-search-clear) .input {
+  padding-right: 32px;
+}
+
+/* 表格行入场与操作反馈 */
+.gs-table tbody tr {
+  animation: rg-row-in 0.22s var(--rg-ease);
+}
+
+@keyframes rg-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.gs-table tbody tr.is-clickable:hover td {
+  background: color-mix(in oklab, var(--primary) 5%, transparent);
+}
+
+.gs-table .cell-actions .btn:disabled {
+  opacity: 0.55;
+}
+
+/* 输入框悬停反馈 */
+.input:hover,
+.textarea:hover,
+.select:hover {
+  border-color: color-mix(in oklab, var(--primary) 22%, var(--border));
+}
+
+/* 远程画面实时状态胶囊 */
+.rg-screen-stats {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  background: rgba(4, 8, 16, 0.68);
+  color: #cbd5e1;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.rg-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #4ade80;
+  box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.55);
+  animation: rg-live-pulse 1.8s ease-out infinite;
+}
+
+@keyframes rg-live-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(74, 222, 128, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(74, 222, 128, 0);
+  }
+}
+
+.rg-screen-stats.is-stalled {
+  border-color: rgba(251, 191, 36, 0.32);
+}
+
+.rg-screen-stats.is-stalled .rg-live-dot {
+  background: #fbbf24;
+  animation: none;
+  box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.18);
+}
+
+.rg-stall-text {
+  color: #fbbf24;
+}
+
+/* 主题切换圆形揭示动画 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 2;
+  animation: rg-theme-reveal 0.42s var(--rg-ease);
+}
+
+@keyframes rg-theme-reveal {
+  from {
+    clip-path: circle(0 at var(--rg-vt-x, 92%) var(--rg-vt-y, 6%));
+  }
+  to {
+    clip-path: circle(150% at var(--rg-vt-x, 92%) var(--rg-vt-y, 6%));
+  }
+}
+
+/* 弹层退场动画 */
+@keyframes rg-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+.rg-palette-mask.is-leaving {
+  pointer-events: none;
+  animation: rg-fade-out 0.15s ease forwards;
+}
+
+.rg-palette-mask.is-leaving .rg-palette {
+  animation: rg-palette-out 0.15s var(--rg-ease) forwards;
+}
+
+@keyframes rg-palette-out {
+  to {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+}
+
+.rg-drawer-mask.is-leaving {
+  pointer-events: none;
+  animation: rg-fade-out 0.28s ease forwards;
+}
+
+.rg-viewer-mask.is-leaving {
+  pointer-events: none;
+  animation: rg-fade-out 0.18s ease forwards;
+}
+
+.rg-viewer-mask.is-leaving .rg-viewer-shell {
+  animation: rg-viewer-out 0.18s var(--rg-ease) forwards;
+}
+
+@keyframes rg-viewer-out {
+  to {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+}
+
+/* 控制面断开提示条 */
+.rg-offline-bar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 32px;
+  border-bottom: 1px solid color-mix(in oklab, var(--warning, #f59e0b) 28%, var(--border));
+  background: color-mix(in oklab, var(--warning, #f59e0b) 9%, var(--background));
+  color: color-mix(in oklab, var(--warning, #f59e0b) 72%, var(--foreground));
+  font-size: 12px;
+  animation: rg-bar-drop 0.22s var(--rg-ease);
+}
+
+.rg-offline-bar .btn {
+  margin-left: auto;
+  height: 26px;
+  color: inherit;
+}
+
+@keyframes rg-bar-drop {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (max-width: 1023px) {
+  .rg-offline-bar {
+    padding: 6px 16px;
+  }
+}
+
+/* 主按钮悬停亮度与分段控件过渡 */
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.segmented button.is-active {
+  transition:
+    background 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.2s ease;
+}
+
+/* 滚动容器与页头随滚动抬升 */
+.scroll-stable {
+  overscroll-behavior: contain;
+}
+
+.console-main-head {
+  transition:
+    box-shadow 0.24s ease,
+    border-color 0.24s ease,
+    background 0.24s ease;
+}
+
+.console-main-head.is-scrolled {
+  border-bottom-color: color-mix(in oklab, var(--primary) 14%, var(--border));
+  box-shadow: 0 10px 28px -22px rgba(0, 0, 0, 0.65);
+}
+
+/* KPI 卡片依次入场 */
+.kpi-grid > .kpi {
+  animation: rg-card-in 0.38s var(--rg-ease) both;
+}
+
+.kpi-grid > .kpi:nth-child(2) {
+  animation-delay: 0.04s;
+}
+
+.kpi-grid > .kpi:nth-child(3) {
+  animation-delay: 0.08s;
+}
+
+.kpi-grid > .kpi:nth-child(4) {
+  animation-delay: 0.12s;
+}
+
+@keyframes rg-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 命令面板搜索命中高亮 */
+.rg-mark {
+  padding: 0 1px;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--primary) 28%, transparent);
+  color: inherit;
+}
+
+.rg-drawer-panel:focus {
+  outline: none;
+}
+
+/* 通知统一使用主题变量 */
+[data-sonner-toaster] {
+  --normal-bg: color-mix(in oklab, var(--card) 92%, transparent);
+  --normal-text: var(--foreground);
+  --normal-border: var(--border);
+}
+
+/* 侧边栏激活项滑动胶囊 */
+.rg-nav-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: 10px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklab, var(--primary) 14%, transparent),
+    color-mix(in oklab, var(--primary) 5%, transparent)
+  );
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--primary) 16%, transparent);
+  will-change: transform, width, height;
+}
+
+.rg-nav-indicator.is-ready {
+  transition:
+    transform 0.32s var(--rg-ease),
+    width 0.32s var(--rg-ease),
+    height 0.32s var(--rg-ease),
+    opacity 0.2s ease;
+}
+
+.nav-item {
+  z-index: 1;
+}
+
+.nav-item.is-active {
+  background: transparent;
+  box-shadow: none;
+}
+
+.nav-item.is-active::before {
+  display: none;
+}
+
+/* 告警详情展开行 */
+.rg-detail-row > td {
+  animation: rg-detail-in 0.24s var(--rg-ease) both;
+}
+
+@keyframes rg-detail-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 激活项高亮完全交给滑动胶囊，覆盖旧版深色背景 */
+.dark .nav-item.is-active,
+.nav-item.is-active:hover,
+.dark .nav-item.is-active:hover {
+  background: transparent;
+  box-shadow: none;
+}
+
+.nav-item.is-active:hover {
+  transform: none;
+}
+
+/* 移动端底部标签栏 */
+.rg-mobile-tabbar {
+  flex-shrink: 0;
+  align-items: stretch;
+  gap: 2px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+  background: color-mix(in oklab, var(--card) 88%, transparent);
+  backdrop-filter: blur(18px) saturate(140%);
+}
+
+.rg-mobile-tab {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 48px;
+  border-radius: 12px;
+  color: var(--muted-fg);
+  font-size: 11px;
+  font-weight: 500;
+  transition:
+    color 0.18s ease,
+    background 0.18s ease,
+    transform 0.18s var(--rg-ease);
+}
+
+.rg-mobile-tab:active {
+  transform: scale(0.96);
+}
+
+.rg-mobile-tab.is-active {
+  color: var(--primary);
+  background: color-mix(in oklab, var(--primary) 12%, transparent);
+}
+
+/* 远程画面缩放控件与放大滚动容器 */
+.rg-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--muted) 55%, transparent);
+}
+
+.rg-zoom-group .btn {
+  height: 28px;
+  padding: 0 8px;
+}
+
+.rg-screen.is-zoomed {
+  align-items: flex-start;
+  justify-content: flex-start;
+  max-height: 64vh;
+  overflow: auto;
+}
+
+.rg-desktop.has-keyboard .rg-screen.is-zoomed {
+  max-height: 38vh;
+}
+
+.rg-screen.is-zoomed img {
+  max-width: none;
+  max-height: none;
+}
+
+/* 下拉面板入场与补充键盘焦点环 */
+.rg-select-menu {
+  animation: rg-select-in 0.14s var(--rg-ease);
+  transform-origin: top center;
+}
+
+@keyframes rg-select-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+:where(.gs-select-trigger, .rg-mobile-tab, .segmented button, .rg-search-clear):focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--background),
+    0 0 0 4px var(--ring);
+}
+
+.switch input:focus-visible + .track {
+  box-shadow:
+    0 0 0 2px var(--background),
+    0 0 0 4px var(--ring);
+}
+
+/* 文本选中高亮跟随主题色 */
+::selection {
+  background: color-mix(in oklab, var(--primary) 30%, transparent);
+}
+
+/* 页头底部滚动进度线 */
+.rg-scroll-progress {
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, color-mix(in oklab, var(--primary) 65%, transparent), var(--primary));
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+/* 小屏下远程查看器全屏铺满，通知避开底部标签栏 */
+@media (max-width: 640px) {
+  .rg-viewer-mask {
+    padding: 0;
+  }
+
+  .rg-viewer-shell {
+    width: 100vw;
+    height: 100dvh;
+    border-width: 0;
+    border-radius: 0;
+  }
+}
+
+@media (max-width: 1023px) {
+  [data-sonner-toaster][data-y-position='bottom'] {
+    bottom: calc(170px + env(safe-area-inset-bottom)) !important;
+  }
+}
+
+/* 查看器会话 ID 复制按钮 */
+.rg-copy-btn {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  color: var(--muted-fg);
+  transition:
+    background 0.16s ease,
+    color 0.16s ease;
+}
+
+.rg-copy-btn:hover {
+  background: color-mix(in oklab, var(--primary) 14%, transparent);
+  color: var(--primary);
+}
+
+/* 回到顶部悬浮按钮 */
+.rg-back-top {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--card) 86%, transparent);
+  color: var(--muted-fg);
+  backdrop-filter: blur(14px) saturate(140%);
+  box-shadow: 0 10px 24px -14px rgba(0, 0, 0, 0.6);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(8px) scale(0.94);
+  transition:
+    opacity 0.2s ease,
+    transform 0.24s var(--rg-ease),
+    color 0.18s ease,
+    border-color 0.18s ease;
+}
+
+.rg-back-top.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+
+.rg-back-top:hover {
+  color: var(--primary);
+  border-color: color-mix(in oklab, var(--primary) 40%, var(--border));
+}
+
+@media (max-width: 1023px) {
+  .rg-back-top {
+    right: 14px;
+    bottom: calc(74px + env(safe-area-inset-bottom));
+  }
+}
+
+/* 自定义组件类自带 display，会覆盖 Tailwind 响应式显隐，这里显式补齐 */
+@media (width >= 64rem) {
+  .console-main-head .btn.lg\:hidden {
+    display: none;
+  }
+}
+
+@media (width < 64rem) {
+  .console-main-head .btn.max-lg\:hidden {
+    display: none;
+  }
+}
+
+@media (width < 40rem) {
+  .console-main-head .btn.max-sm\:hidden,
+  .console-main-head .sync-status.max-sm\:hidden {
+    display: none;
+  }
+}
+
+/* 活跃远程会话右下角常驻提示 */
+.rg-active-pill {
+  position: fixed;
+  right: 22px;
+  bottom: 72px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 360px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in oklab, var(--primary) 35%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--card) 88%, transparent);
+  color: var(--foreground);
+  font-size: 12px;
+  backdrop-filter: blur(14px) saturate(140%);
+  box-shadow: 0 12px 30px -16px rgba(0, 0, 0, 0.65);
+  transition:
+    transform 0.2s var(--rg-ease),
+    border-color 0.18s ease;
+}
+
+.rg-active-pill:hover {
+  border-color: var(--primary);
+  transform: translateY(-1px);
+}
+
+.rg-active-pill-text {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rg-active-pill-device {
+  overflow: hidden;
+  max-width: 130px;
+  color: var(--muted-fg);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1023px) {
+  .rg-active-pill {
+    right: 14px;
+    bottom: calc(124px + env(safe-area-inset-bottom));
+  }
+}
+
+/* 远程画面右下角远控水印 */
+.rg-screen-watermark {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: rgba(8, 12, 20, 0.55);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 11px;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+/* 键盘快捷键面板 */
+.rg-shortcut-panel {
+  width: min(560px, 94vw);
+  max-height: 84vh;
+  overflow-y: auto;
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: 0 24px 60px rgb(0 0 0 / 0.32);
+  outline: none;
+  animation: rg-modal-in 0.18s ease;
+}
+
+.rg-shortcut-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.rg-shortcut-grid {
+  display: grid;
+  gap: 16px;
+}
+
+.rg-shortcut-grid h4 {
+  margin-bottom: 8px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--muted-fg);
+}
+
+.rg-shortcut-grid ul {
+  display: grid;
+  gap: 8px;
+}
+
+.rg-shortcut-grid li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  font-size: 13px;
+  border: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--card) 88%, var(--primary) 4%);
+}
+
+.rg-shortcut-keys {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.rg-shortcut-panel kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--muted);
+}
+
+/* 移动端查看器标签单行横向滚动 */
+@media (max-width: 639px) {
+  .rg-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-inline: 2px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 10px,
+      #000 calc(100% - 10px),
+      transparent 100%
+    );
+  }
+
+  .rg-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .rg-tabs button {
+    flex: 0 0 auto;
+    scroll-snap-align: start;
+  }
+}
+
+/* 控制台与查看器细滚动条 */
+.scroll-stable,
+.rg-viewer-body {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--foreground) 22%, transparent) transparent;
+}

@@ -1,6 +1,7 @@
 //! Control HTTP 路由与转发 / Control HTTP routes and forwarding
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
@@ -11,7 +12,9 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tonic::transport::Channel;
 
+use crate::protocol::control_service_client::ControlServiceClient;
 use crate::protocol::*;
 
 use super::auth::Identity;
@@ -52,6 +55,7 @@ pub async fn router(options: ControlOptions) -> Result<Router, String> {
         .route("/api/v1/hunts", get(list_hunts).post(create_hunt))
         .route("/api/v1/hunts/:hunt_id", get(get_hunt))
         .route("/api/v1/commands", get(list_commands).post(create_command))
+        .route("/api/v1/commands/debug", post(debug_command))
         .route("/api/v1/commands/:command_id", get(get_command))
         .route("/api/v1/commands/:command_id/approve", post(approve_command))
         .route(
@@ -80,6 +84,10 @@ pub async fn router(options: ControlOptions) -> Result<Router, String> {
             post(send_remote_input),
         )
         .route("/api/v1/remote/devices", get(list_remote_devices))
+        .route(
+            "/api/v1/remote/device-info/:agent_id",
+            post(collect_device_info),
+        )
         .route(
             "/api/v1/remote/access/:agent_id",
             get(get_remote_access).post(set_remote_access),
@@ -124,6 +132,10 @@ pub async fn router(options: ControlOptions) -> Result<Router, String> {
         .route(
             "/api/v1/remote/sessions/:session_id/media/stop",
             post(stop_remote_media),
+        )
+        .route(
+            "/api/v1/remote/sessions/:session_id/media/send",
+            post(send_remote_media),
         )
         .route("/api/v1/audit", get(list_audit))
         .route("/api/v1/retention", get(get_retention))
@@ -334,6 +346,10 @@ fn parse_command_kind(v: Option<&Value>) -> Result<CommandKind, String> {
                 "block_ip" | "command_kind_block_ip" => Ok(CommandKind::BlockIp),
                 "collect_forensics" | "command_kind_collect_forensics" => {
                     Ok(CommandKind::CollectForensics)
+                }
+                "run_script" | "command_kind_run_script" => Ok(CommandKind::RunScript),
+                "collect_device_info" | "command_kind_collect_device_info" => {
+                    Ok(CommandKind::CollectDeviceInfo)
                 }
                 other => Err(format!("kind 非法: {other}")),
             }
@@ -554,6 +570,143 @@ async fn create_command(
         Ok(resp) => (StatusCode::CREATED, Json(resp.into_inner())).into_response(),
         Err(e) => errors::grpc_error(e),
     }
+}
+
+/// 等待命令进入终态或超时，返回当前命令快照
+/// [EN] Wait until the command reaches a terminal state or times out, returning the latest snapshot
+async fn wait_command_done(
+    client: &mut ControlServiceClient<Channel>,
+    created: &CommandTask,
+    timeout_secs: u64,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut current = created.clone();
+    loop {
+        let status = CommandStatus::try_from(current.status).unwrap_or(CommandStatus::Unspecified);
+        if matches!(
+            status,
+            CommandStatus::Succeeded
+                | CommandStatus::Failed
+                | CommandStatus::Rejected
+                | CommandStatus::Expired
+        ) {
+            return Json(current).into_response();
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Json(current).into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        match client
+            .get_command(GetCommandRequest {
+                command_id: created.command_id.clone(),
+            })
+            .await
+        {
+            Ok(resp) => current = resp.into_inner(),
+            Err(e) => return errors::grpc_error(e),
+        }
+    }
+}
+
+/// 调试运行自定义脚本：需要审批权限，自动放行并等待执行结果，返回日志与设备信息
+/// [EN] Debug-run a custom script: requires approve permission, auto-approves and waits for logs and device info
+async fn debug_command(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<Value>,
+) -> Response {
+    let agent_id = body
+        .get("agentId")
+        .or_else(|| body.get("agent_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if agent_id.is_empty() {
+        return errors::json_error(StatusCode::BAD_REQUEST, "agentId 不能为空");
+    }
+    let mut params = value_string_map(body.get("params"));
+    let language = body
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| params.get("language").cloned())
+        .unwrap_or_default();
+    let code = body
+        .get("code")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| params.get("code").cloned())
+        .unwrap_or_default();
+    if language.trim().is_empty() || code.trim().is_empty() {
+        return errors::json_error(StatusCode::BAD_REQUEST, "language 与 code 不能为空");
+    }
+    params.insert("language".to_string(), language);
+    params.insert("code".to_string(), code);
+    params.insert("debug".to_string(), "1".to_string());
+    if let Some(secs) = body
+        .get("timeoutSecs")
+        .or_else(|| body.get("timeout_secs"))
+        .and_then(value_u64)
+    {
+        params.insert("timeout_secs".to_string(), secs.min(300).to_string());
+    }
+    if let Some(args) = body.get("args").and_then(|v| v.as_str()) {
+        params.insert("args".to_string(), args.to_string());
+    }
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("web console debug run");
+    let actor = identity.actor("");
+    let mut client = state.client.clone();
+    let created = match client
+        .create_command(CreateCommandRequest {
+            agent_id,
+            kind: CommandKind::RunScript as i32,
+            params,
+            reason: reason.to_string(),
+            actor,
+            ttl_secs: 120,
+            auto_approve: true,
+        })
+        .await
+    {
+        Ok(resp) => resp.into_inner(),
+        Err(e) => return errors::grpc_error(e),
+    };
+    wait_command_done(&mut client, &created, 20).await
+}
+
+/// 采集指定设备信息：自动下发采集命令并等待返回主机、系统、网络与运行时
+/// [EN] Collect device info: auto-dispatch the collection command and wait for host, OS, network and runtimes
+async fn collect_device_info(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(agent_id): Path<String>,
+) -> Response {
+    let agent_id = agent_id.trim().to_string();
+    if agent_id.is_empty() {
+        return errors::json_error(StatusCode::BAD_REQUEST, "agent_id 不能为空");
+    }
+    let mut client = state.client.clone();
+    let created = match client
+        .create_command(CreateCommandRequest {
+            agent_id,
+            kind: CommandKind::CollectDeviceInfo as i32,
+            params: HashMap::new(),
+            reason: "web console device info".to_string(),
+            actor: identity.actor(""),
+            ttl_secs: 60,
+            auto_approve: true,
+        })
+        .await
+    {
+        Ok(resp) => resp.into_inner(),
+        Err(e) => return errors::grpc_error(e),
+    };
+    wait_command_done(&mut client, &created, 8).await
 }
 
 async fn get_command(
@@ -1224,6 +1377,11 @@ fn parse_media_kind(raw: Option<&Value>) -> Result<RemoteMediaKind, String> {
         "mic" | "microphone" | "audio" | "2" | "remote_media_kind_microphone" => {
             Ok(RemoteMediaKind::Microphone)
         }
+        "operator_camera" | "operator_video" | "3" | "remote_media_kind_operator_camera" => {
+            Ok(RemoteMediaKind::OperatorCamera)
+        }
+        "operator_mic" | "operator_microphone" | "4"
+        | "remote_media_kind_operator_microphone" => Ok(RemoteMediaKind::OperatorMicrophone),
         other => Err(format!("媒体类型非法: {other}")),
     }
 }
@@ -1276,6 +1434,76 @@ async fn stop_remote_media(
             session_id,
             actor,
             kind: kind as i32,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp.into_inner()).into_response(),
+        Err(e) => errors::grpc_error(e),
+    }
+}
+
+async fn send_remote_media(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let kind = match parse_media_kind(body.get("kind")) {
+        Ok(k) => k,
+        Err(e) => return errors::json_error(StatusCode::BAD_REQUEST, &e),
+    };
+    if !matches!(
+        kind,
+        RemoteMediaKind::OperatorCamera | RemoteMediaKind::OperatorMicrophone
+    ) {
+        return errors::json_error(
+            StatusCode::BAD_REQUEST,
+            "媒体上行仅支持操作端摄像头或麦克风",
+        );
+    }
+    let encoded = body
+        .get("data")
+        .and_then(|v| v.as_str())
+        .or_else(|| body.get("data_base64").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if encoded.is_empty() {
+        return errors::json_error(StatusCode::BAD_REQUEST, "媒体数据不能为空");
+    }
+    let data = match base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(data) => data,
+        Err(e) => {
+            return errors::json_error(
+                StatusCode::BAD_REQUEST,
+                &format!("媒体数据 base64 非法: {e}"),
+            )
+        }
+    };
+    let width = body
+        .get("width")
+        .and_then(value_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let height = body
+        .get("height")
+        .and_then(value_u64)
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let mime = body
+        .get("mime")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let actor = identity.actor("anonymous");
+    let mut client = state.client.clone();
+    match client
+        .send_remote_media(SendRemoteMediaRequest {
+            session_id,
+            actor,
+            kind: kind as i32,
+            data,
+            width,
+            height,
+            mime,
         })
         .await
     {
@@ -1385,6 +1613,14 @@ mod tests {
         assert_eq!(
             parse_command_kind(Some(&json!("COMMAND_KIND_BLOCK_IP"))).unwrap(),
             CommandKind::BlockIp
+        );
+        assert_eq!(
+            parse_command_kind(Some(&json!("run_script"))).unwrap(),
+            CommandKind::RunScript
+        );
+        assert_eq!(
+            parse_command_kind(Some(&json!("collect_device_info"))).unwrap(),
+            CommandKind::CollectDeviceInfo
         );
         assert!(parse_command_kind(Some(&json!("nope"))).is_err());
     }

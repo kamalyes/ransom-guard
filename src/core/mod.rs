@@ -1,5 +1,6 @@
 //! 领域核心逻辑 / Domain core
 
+pub mod attribution;
 pub mod audit;
 pub mod backup;
 pub mod behavior;
@@ -10,6 +11,7 @@ pub mod detect;
 pub mod dllhijack;
 pub mod esf;
 pub mod esf_native;
+pub mod etw;
 pub mod family;
 pub mod forensics;
 pub mod http;

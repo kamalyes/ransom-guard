@@ -24,6 +24,8 @@ use crate::core::respond::file_guard::{self, GuardDecision};
 use crate::core::util::file::sample_file_entropy;
 use crate::core::util::text::truncate;
 use crate::core::util::time::now_hms;
+use crate::core::detect::ransom_behavior::OpKind;
+use crate::core::watch::behavior_feed;
 use crate::core::watch::canary::{is_canary_path, resolve_process_for_pid, verify_canary};
 use crate::core::watch::filters::{
     normalize_extensions, suspicious_extension, ten_min_bucket,
@@ -475,7 +477,15 @@ pub fn handle_event_decide(
             signing,
             ..
         } => {
+            let before = shared.lock().unwrap().alerts.first().map(|a| a.id).unwrap_or(0);
             handle_exec(shared, *pid, path, args, signing.as_ref());
+            let (hits, procs) = {
+                let s = shared.lock().unwrap();
+                let hits = behavior_feed::precursor_hits(&s, before);
+                let procs = if hits.is_empty() { Vec::new() } else { s.procs.clone() };
+                (hits, procs)
+            };
+            behavior_feed::prime_precursors(&hits, &procs);
             None
         }
         EsfEvent::Mmap { pid, path } => {
@@ -499,20 +509,26 @@ pub fn handle_event_decide(
             None
         }
         EsfEvent::Exit { pid } => {
-            let mut s = shared.lock().unwrap();
-            s.esf_parents.remove(pid);
+            {
+                let mut s = shared.lock().unwrap();
+                s.esf_parents.remove(pid);
+            }
+            behavior_feed::forget_pid(*pid);
             None
         }
         EsfEvent::Rename { pid, path, target } => {
             handle_file_event(shared, *pid, path, "rename", Some(target));
+            behavior_feed::submit_pid_event(shared, *pid, OpKind::Rename, path, Some(target));
             None
         }
         EsfEvent::Unlink { pid, path } => {
             handle_file_event(shared, *pid, path, "unlink", None);
+            behavior_feed::submit_pid_event(shared, *pid, OpKind::Delete, path, None);
             None
         }
         EsfEvent::Write { pid, path } => {
             handle_file_event(shared, *pid, path, "write", None);
+            behavior_feed::submit_pid_event(shared, *pid, OpKind::Write, path, None);
             None
         }
         EsfEvent::Auth {

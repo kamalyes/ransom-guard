@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { IconCheck, IconCopy, IconPlayerPlay, IconX } from '@tabler/icons-react'
 import { toast } from 'sonner'
 import { useConfirm } from '@/components/confirm'
+import { HighlightText } from '@/components/highlight'
 import { useViewer } from '@/components/remote-viewer'
 import {
   EmptyState,
@@ -22,6 +23,7 @@ import {
 } from '@/components/ui'
 import { api, type RemoteSession } from '@/lib/api'
 import { REMOTE_STATUS, fmtUnix } from '@/lib/display'
+import { copyText } from '@/lib/format'
 
 type SessionFilter = 'all' | 'active' | 'pending' | 'ended'
 
@@ -36,6 +38,7 @@ export function SessionsPage() {
   const devices = useQuery({ queryKey: ['devices'], queryFn: api.devices, refetchInterval: 4000 })
   const [keyword, setKeyword] = useState('')
   const [filter, setFilter] = useState<SessionFilter>('all')
+  const [busyId, setBusyId] = useState<string | null>(null)
 
   const deviceLabel = (agentId: string) => {
     const device = (devices.data || []).find(item => item.agentId === agentId)
@@ -73,12 +76,20 @@ export function SessionsPage() {
   }, [all, keyword, filter, devices.data])
 
   const approve = async (session: RemoteSession) => {
+    setBusyId(session.sessionId)
+    const previous = queryClient.getQueryData<RemoteSession[]>(['sessions'])
+    queryClient.setQueryData<RemoteSession[]>(['sessions'], list =>
+      list?.map(item => (item.sessionId === session.sessionId ? { ...item, status: ACTIVE } : item)),
+    )
     try {
       await api.approveSession(session.sessionId, true)
       toast.success('已审批通过')
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
     } catch (error) {
+      queryClient.setQueryData(['sessions'], previous)
       toast.error(error instanceof Error ? error.message : '审批失败')
+    } finally {
+      setBusyId(null)
     }
   }
 
@@ -90,20 +101,27 @@ export function SessionsPage() {
       danger: true,
     })
     if (!ok) return
+    setBusyId(session.sessionId)
+    const previous = queryClient.getQueryData<RemoteSession[]>(['sessions'])
+    queryClient.setQueryData<RemoteSession[]>(['sessions'], list =>
+      list?.map(item =>
+        item.sessionId === session.sessionId ? { ...item, status: 'REMOTE_SESSION_STATUS_ENDED' } : item,
+      ),
+    )
     try {
       await api.closeSession(session.sessionId)
       toast.success('会话已关闭')
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
     } catch (error) {
+      queryClient.setQueryData(['sessions'], previous)
       toast.error(error instanceof Error ? error.message : '关闭失败')
+    } finally {
+      setBusyId(null)
     }
   }
 
   const copy = (value: string) => {
-    void navigator.clipboard?.writeText(value).then(
-      () => toast.success('已复制会话 ID'),
-      () => toast.error('复制失败'),
-    )
+    void copyText(value).then(ok => (ok ? toast.success('已复制会话 ID') : toast.error('复制失败')))
   }
 
   return (
@@ -199,26 +217,36 @@ export function SessionsPage() {
                         className="inline-flex items-center gap-1 font-mono text-xs hover:text-primary"
                         onClick={() => copy(session.sessionId)}
                       >
-                        {session.sessionId} <IconCopy size={11} />
+                        <HighlightText text={session.sessionId} query={keyword} /> <IconCopy size={11} />
                       </button>
                       {session.reason ? (
                         <div className="mt-0.5 max-w-[220px] truncate text-[11px] text-muted-fg" title={session.reason}>
-                          {session.reason}
+                          <HighlightText text={session.reason} query={keyword} />
                         </div>
                       ) : null}
                     </TableCell>
-                    <TableCell>{deviceLabel(session.agentId)}</TableCell>
+                    <TableCell>
+                      <HighlightText text={deviceLabel(session.agentId)} query={keyword} />
+                    </TableCell>
                     <TableCell>
                       <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
                     </TableCell>
-                    <TableCell>{session.requestedBy}</TableCell>
+                    <TableCell>
+                      <HighlightText text={session.requestedBy || '—'} query={keyword} />
+                    </TableCell>
                     <TableCell className="text-muted-fg">{session.approvedBy || '—'}</TableCell>
                     <TableCell className="text-xs text-muted-fg">{fmtUnix(session.createdAtUnix)}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1.5">
                         {session.status === PENDING ? (
-                          <button type="button" className="btn btn-xs btn-primary" onClick={() => void approve(session)}>
-                            <IconCheck size={13} /> 审批通过
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-primary"
+                            disabled={busyId === session.sessionId}
+                            onClick={() => void approve(session)}
+                          >
+                            <IconCheck size={13} className={busyId === session.sessionId ? 'rg-spin' : undefined} />
+                            {busyId === session.sessionId ? '审批中…' : '审批通过'}
                           </button>
                         ) : null}
                         {session.status === ACTIVE ? (
@@ -226,8 +254,14 @@ export function SessionsPage() {
                             <button type="button" className="btn btn-xs btn-primary" onClick={() => viewer.open(session)}>
                               <IconPlayerPlay size={13} /> 打开
                             </button>
-                            <button type="button" className="btn btn-xs btn-danger" onClick={() => void close(session)}>
-                              <IconX size={13} /> 关闭
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-danger"
+                              disabled={busyId === session.sessionId}
+                              onClick={() => void close(session)}
+                            >
+                              <IconX size={13} />
+                              {busyId === session.sessionId ? '关闭中…' : '关闭'}
                             </button>
                           </>
                         ) : null}

@@ -1953,12 +1953,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Windows minifilter：安装后由 SCM 加载，启动时检测一次供界面展示
+    // Windows minifilter：安装后由 SCM 加载，启动时检测状态并接入内核拦截事件通道
     if !demo && cfg!(target_os = "windows") {
         let status = platform::minifilter_status();
-        let mut s = shared.lock().unwrap();
-        s.esf_native_status = status.clone();
-        s.log(format!("Windows minifilter: {status}"));
+        {
+            let mut s = shared.lock().unwrap();
+            s.esf_native_status = status.clone();
+            s.log(format!("Windows minifilter: {status}"));
+        }
+        platform::start_minifilter_events(shared.clone());
+    }
+
+    // Windows ETW 内核文件事件：免驱动获取带 PID 的文件操作，供进程级勒索行为评分
+    #[cfg(target_os = "windows")]
+    if !demo {
+        let msg = match ransom_guard::core::etw::start(&shared) {
+            Ok(m) => m,
+            Err(e) => format!("ETW 内核文件事件未接入（回退到磁盘写入归因）: {e}"),
+        };
+        shared.lock().unwrap().log(msg);
     }
 
     // 启动时与运行期间按配置间隔自动同步云端威胁情报（多源订阅 + 命中告警通知）

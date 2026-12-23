@@ -104,6 +104,15 @@ pub fn minifilter_status() -> String {
     "当前平台不支持内核级文件拦截".into()
 }
 
+pub fn minifilter_reload() -> Result<String, String> {
+    Err("当前平台不支持 minifilter".into())
+}
+
+pub fn start_minifilter_events(
+    _shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>,
+) {
+}
+
 pub fn disable_persistence(_service: &crate::model::ServiceInfo) -> Result<String, String> {
     Err("当前平台不支持持久化项处置".into())
 }

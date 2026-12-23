@@ -101,3 +101,28 @@ export function loadBadgeClass(load?: number | null): string {
   if (value >= 0.6) return 'meter-fill is-warn'
   return 'meter-fill'
 }
+
+/** 复制文本到剪贴板，优先异步剪贴板 API，失败回退 execCommand */
+export async function copyText(value: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+      return true
+    }
+  } catch {
+    /* 回退到 execCommand */
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = value
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    area.remove()
+    return ok
+  } catch {
+    return false
+  }
+}

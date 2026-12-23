@@ -1,4 +1,4 @@
-# 构建 Windows minifilter 驱动（需在 Windows 上执行）
+﻿# 构建 Windows minifilter 驱动（需在 Windows 上执行）
 #
 # 前置条件：
 #   - Visual Studio 2022（含「使用 C++ 的桌面开发」）

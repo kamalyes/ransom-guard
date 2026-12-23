@@ -502,10 +502,10 @@ fn inject_event(
         }
         RemoteInputKind::MouseWheel => {
             if event.delta_y != 0 {
-                enigo.mouse_scroll_y(event.delta_y, false);
+                <Enigo as MouseControllable>::mouse_scroll_y(enigo, event.delta_y);
             }
             if event.delta_x != 0 {
-                enigo.mouse_scroll_x(event.delta_x, false);
+                <Enigo as MouseControllable>::mouse_scroll_x(enigo, event.delta_x);
             }
         }
         RemoteInputKind::KeyDown => {

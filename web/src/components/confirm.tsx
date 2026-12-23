@@ -17,6 +17,7 @@ const ConfirmContext = createContext<ConfirmFn>(() => Promise.resolve(false))
 export function ConfirmProvider({ children }: { children: ReactNode }) {
   const [options, setOptions] = useState<ConfirmOptions | null>(null)
   const resolver = useRef<((result: boolean) => void) | null>(null)
+  const focusRef = useRef<HTMLButtonElement>(null)
 
   const confirm = useCallback<ConfirmFn>(next => {
     setOptions(next)
@@ -33,11 +34,20 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!options) return
+    const previousFocus = document.activeElement as HTMLElement | null
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') settle(false)
     }
     document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
+    // 危险操作默认聚焦取消按钮，其余默认聚焦确认按钮，回车即可确认
+    const frame = requestAnimationFrame(() => focusRef.current?.focus())
+    return () => {
+      cancelAnimationFrame(frame)
+      document.removeEventListener('keydown', onKeyDown)
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        previousFocus.focus({ preventScroll: true })
+      }
+    }
   }, [options, settle])
 
   return (
@@ -59,10 +69,16 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             </div>
             <div className="modal-body">{options.message}</div>
             <div className="modal-foot">
-              <button type="button" className="btn btn-sm" onClick={() => settle(false)}>
+              <button
+                ref={options.danger ? focusRef : undefined}
+                type="button"
+                className="btn btn-sm"
+                onClick={() => settle(false)}
+              >
                 {options.cancelText ?? '取消'}
               </button>
               <button
+                ref={options.danger ? undefined : focusRef}
                 type="button"
                 className={options.danger ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary'}
                 onClick={() => settle(true)}

@@ -125,6 +125,8 @@ stage_windows() {
      "$ROOT/scripts/install-minifilter.ps1" "$ROOT/scripts/uninstall-minifilter.ps1" \
      "$ROOT/README.md" "$out/"
   cp -R "$ROOT/rules" "$out/rules"
+  # 随包附带 minifilter 驱动源码与构建脚本，便于在 Windows 上用 WDK 构建并签名后启用内核拦截
+  cp -R "$ROOT/drivers" "$out/drivers"
   rm -f "$zip"
   (cd "$ROOT/dist" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$zip")
 }

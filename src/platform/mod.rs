@@ -142,6 +142,16 @@ pub fn minifilter_status() -> String {
     imp::minifilter_status()
 }
 
+/// 通知 Windows minifilter 重载策略
+pub fn minifilter_reload() -> Result<String, String> {
+    imp::minifilter_reload()
+}
+
+/// 启动 Windows minifilter 内核拦截事件接收（其它平台为空实现）
+pub fn start_minifilter_events(shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>) {
+    imp::start_minifilter_events(shared)
+}
+
 /// 禁用 / 移除持久化项：Windows 服务停止并置为 disabled，macOS launchd 项 bootout 并重命名 plist
 pub fn disable_persistence(service: &crate::model::ServiceInfo) -> Result<String, String> {
     imp::disable_persistence(service)

@@ -392,6 +392,18 @@ message StopRemoteMediaRequest {
   RemoteMediaKind kind = 3; // 媒体类型 | [EN] Media kind
 }
 
+// 操作端媒体上行请求：浏览器采集的摄像头帧或麦克风 PCM 经 Control 转发给 Agent
+// [EN] Operator media upload request: browser camera frames or microphone PCM forwarded to the agent
+message SendRemoteMediaRequest {
+  string session_id = 1; // 会话标识 | [EN] Session identifier
+  string actor = 2; // 操作人 | [EN] Actor
+  RemoteMediaKind kind = 3; // 媒体类型，仅支持操作端摄像头或麦克风 | [EN] Media kind, operator camera or microphone only
+  bytes data = 4; // 媒体数据（JPEG 或 16kHz 单声道 PCM）| [EN] Media payload (JPEG or 16kHz mono PCM)
+  uint32 width = 5; // 视频宽度 | [EN] Video width
+  uint32 height = 6; // 视频高度 | [EN] Video height
+  string mime = 7; // 媒体格式 | [EN] Media MIME type
+}
+
 // 读取最新媒体块请求：after_seq 避免重复传输
 // [EN] Get latest media chunk request: after_seq avoids resending
 message GetRemoteMediaRequest {
@@ -612,6 +624,10 @@ service ControlService {
   // 读取最新媒体块：返回序号大于 after_seq 的最新数据块
   // [EN] Get the latest media chunk whose sequence exceeds after_seq
   rpc GetRemoteMedia(GetRemoteMediaRequest) returns (RemoteMediaChunk);
+
+  // 转发操作端媒体数据块：操作端摄像头或麦克风上行到 Agent
+  // [EN] Forward an operator media chunk (camera or microphone) to the agent
+  rpc SendRemoteMedia(SendRemoteMediaRequest) returns (RemoteInputAck);
 
   // ======== 审计 | audit ========
 

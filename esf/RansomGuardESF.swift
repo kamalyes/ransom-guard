@@ -12,6 +12,11 @@
 //   {"event":"esf_status","state":"connected","message":"..."}
 //   {"event":"esf_block","pid":123,"action":"write","path":"...","target":"...","reason":"...","process":"..."}
 //   {"event":"esf_stats","processed":10,"denied":2}
+//   {"event":"esf_file","pid":123,"action":"write|create|rename|unlink|truncate","path":"...","target":"..."}
+//   {"event":"esf_exit","pid":123}
+//
+// esf_file 是已放行的文件写操作（带精确 PID），供 Rust 侧进程级勒索行为评分引擎使用；
+// 写入以 NOTIFY_CLOSE(modified) 为准，此时内容已落盘，可做格式与熵探测。
 //   {"event":"esf_error","code":2,"message":"..."}
 
 import Darwin
@@ -104,8 +109,16 @@ func createDestination(_ event: es_event_create_t) -> String? {
 
 // MARK: - 决策引擎
 
+/// 不参与行为评分的系统路径前缀（系统卷与系统数据库写入量大且与用户数据无关）
+let telemetrySkipPrefixes = [
+    "/System/", "/usr/", "/bin/", "/sbin/", "/dev/", "/private/var/db/",
+    "/private/var/log/", "/Library/Caches/", "/private/var/folders/",
+]
+
 final class Engine {
     let policy: Policy
+    /// RansomGuard 主进程 PID：其自身写入不回传
+    var ownerPid: Int32 = 0
     private var processed = 0
     private var denied = 0
     private let lock = NSLock()
@@ -183,8 +196,37 @@ final class Engine {
         return (true, "未命中拦截规则")
     }
 
+    private func emitFile(pid: Int32, action: String, path: String, target: String?) {
+        if path.isEmpty || pid == ownerPid || pid == getpid() { return }
+        if telemetrySkipPrefixes.contains(where: { path.hasPrefix($0) }) { return }
+        emit([
+            "event": "esf_file",
+            "pid": Int(pid),
+            "action": action,
+            "path": path,
+            "target": target ?? "",
+        ])
+    }
+
     func handle(client: OpaquePointer, message: UnsafePointer<es_message_t>) {
         let msg = message.pointee
+        let msgPid = Int32(bitPattern: msg.process.pointee.audit_token.val.5)
+
+        // NOTIFY 事件无需回应：只回传遥测
+        switch msg.event_type {
+        case ES_EVENT_TYPE_NOTIFY_CLOSE:
+            if msg.event.close.modified {
+                emitFile(
+                    pid: msgPid, action: "write",
+                    path: tokenString(msg.event.close.target.pointee.path), target: nil)
+            }
+            return
+        case ES_EVENT_TYPE_NOTIFY_EXIT:
+            emit(["event": "esf_exit", "pid": Int(msgPid)])
+            return
+        default:
+            break
+        }
         var action = ""
         var path = ""
         var target: String?
@@ -227,7 +269,7 @@ final class Engine {
         }
 
         let processPath = tokenString(msg.process.pointee.executable.pointee.path)
-        let pid = msg.process.pointee.audit_token.val.5
+        let pid = msgPid
         let (allow, reason) = decide(
             action: action, path: path, target: target, processPath: processPath)
 
@@ -242,6 +284,10 @@ final class Engine {
         } else {
             let result: es_auth_result_t = allow ? ES_AUTH_RESULT_ALLOW : ES_AUTH_RESULT_DENY
             es_respond_auth_result(client, message, result, false)
+        }
+
+        if allow && !isOpen {
+            emitFile(pid: pid, action: action, path: path, target: target)
         }
 
         if !allow {
@@ -335,6 +381,8 @@ let events: [es_event_type_t] = [
     ES_EVENT_TYPE_AUTH_TRUNCATE,
     ES_EVENT_TYPE_AUTH_RENAME,
     ES_EVENT_TYPE_AUTH_UNLINK,
+    ES_EVENT_TYPE_NOTIFY_CLOSE,
+    ES_EVENT_TYPE_NOTIFY_EXIT,
 ]
 let subscribeResult = events.withUnsafeBufferPointer { buffer in
     es_subscribe(esClient, buffer.baseAddress!, UInt32(buffer.count))
@@ -369,6 +417,7 @@ for sig in [SIGTERM, SIGINT] {
 
 // 父进程退出后自动结束，避免残留 root ESF 客户端
 if let parent = argValue("--parent-pid").flatMap({ Int32($0) }), parent > 0 {
+    engine.ownerPid = parent
     let timer = DispatchSource.makeTimerSource(queue: queue)
     timer.schedule(deadline: .now() + 5, repeating: 5)
     timer.setEventHandler {

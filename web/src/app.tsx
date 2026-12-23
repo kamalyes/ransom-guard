@@ -11,6 +11,7 @@ import { CommandsPage } from '@/pages/commands'
 import { DevicesPage } from '@/pages/devices'
 import { OverviewPage } from '@/pages/overview'
 import { SessionsPage } from '@/pages/sessions'
+import { WallPage } from '@/pages/wall'
 import { ThemeProvider, useTheme } from '@/lib/theme-provider'
 
 const queryClient = new QueryClient({
@@ -25,7 +26,7 @@ const queryClient = new QueryClient({
 
 function AppToaster() {
   const { mode } = useTheme()
-  return <Toaster position="bottom-right" richColors closeButton theme={mode} />
+  return <Toaster position="bottom-right" richColors closeButton theme={mode} offset={{ bottom: 120, right: 22 }} />
 }
 
 export default function App() {
@@ -40,6 +41,7 @@ export default function App() {
                   <Routes>
                     <Route path="/" element={<OverviewPage />} />
                     <Route path="/devices" element={<DevicesPage />} />
+                    <Route path="/wall" element={<WallPage />} />
                     <Route path="/sessions" element={<SessionsPage />} />
                     <Route path="/alerts" element={<AlertsPage />} />
                     <Route path="/commands" element={<CommandsPage />} />

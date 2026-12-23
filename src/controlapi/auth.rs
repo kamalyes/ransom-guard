@@ -280,6 +280,11 @@ pub fn permission_for(method: &Method, path: &str) -> Permission {
     if path.ends_with("/approve") {
         return Permission::Approve;
     }
+    if path == "/api/v1/commands/debug" {
+        // 调试运行会跳过双人复核直接执行脚本，要求审批权限
+        // [EN] Debug runs bypass dual approval and execute scripts directly, so require approve permission
+        return Permission::Approve;
+    }
     if path.starts_with("/api/v1/retention") || path.starts_with("/api/v1/admin") {
         return Permission::Admin;
     }
@@ -399,6 +404,10 @@ mod tests {
         assert_eq!(
             permission_for(&Method::POST, "/api/v1/commands"),
             Permission::Operate
+        );
+        assert_eq!(
+            permission_for(&Method::POST, "/api/v1/commands/debug"),
+            Permission::Approve
         );
         assert_eq!(
             permission_for(&Method::POST, "/api/v1/retention/run"),

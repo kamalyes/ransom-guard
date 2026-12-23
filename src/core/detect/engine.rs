@@ -90,8 +90,10 @@ pub(super) fn push_alert_with_attack(
 pub fn evaluate(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
     let settings = { shared.lock().unwrap().settings.clone() };
     let mut actions: Vec<Action> = Vec::new();
+    let precursors;
     {
         let mut s = shared.lock().unwrap();
+        let alerts_before = s.alerts.first().map(|a| a.id).unwrap_or(0);
         s.scan_count += 1;
         // 首次采集只建立基线：不对既有临时目录进程 / 服务 / 外联做启发式告警，避免启动即误报
         let first_pass = s.scan_count == 1;
@@ -134,7 +136,10 @@ pub fn evaluate(shared: &Arc<Mutex<Shared>>, snap: &Snapshot) {
         }
 
         refresh_risk(&mut s);
+        precursors = crate::core::watch::behavior_feed::precursor_hits(&s, alerts_before);
     }
+    // 删卷影 / 关防护等前兆命令作为对应进程树的先验证据，加速后续加密行为确认
+    crate::core::watch::behavior_feed::prime_precursors(&precursors, &snap.procs);
 
     // 危险进程实时内存扫描与可疑外联在线威胁情报查询（异步，不阻塞检测循环）
     crate::core::memscan::auto_scan_danger_pids(shared);

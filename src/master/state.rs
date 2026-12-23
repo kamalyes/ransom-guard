@@ -3,7 +3,7 @@
 //! 内存索引 + 可选 PostgreSQL 写穿：存储写入成功后才更新内存并广播事件；
 //! 存储异常返回明确 gRPC 错误，不伪造成功回执
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,10 @@ const MAX_REMOTE_FPS: u32 = 30;
 pub const MAX_REMOTE_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REMOTE_SHELL_BUFFER: usize = 1024 * 1024;
 const REMOTE_REQUEST_MAP_LIMIT: usize = 256;
+/// 操作端媒体单块上限：视频帧与 PCM 分片都应远小于该值
+const MAX_OPERATOR_MEDIA_BYTES: usize = 4 * 1024 * 1024;
+/// 每个 Agent 待转发的操作端媒体队列上限，超出时丢弃最旧分片保持实时性
+const OPERATOR_MEDIA_QUEUE_LIMIT: usize = 48;
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -176,7 +180,9 @@ struct Inner {
     remote_shell_opens: HashMap<String, RemoteShellOpened>,
     remote_shells: HashMap<String, RemoteShellBuffer>,
     remote_media_results: HashMap<String, RemoteMediaResult>,
-    remote_media_chunks: HashMap<String, RemoteMediaChunk>,
+    remote_media_chunks: HashMap<String, VecDeque<RemoteMediaChunk>>,
+    remote_media_inputs: HashMap<String, VecDeque<RemoteMediaChunk>>,
+    remote_media_input_seq: u64,
     audits: Vec<AuditRecord>,
     audit_last_hash: String,
     audit_last_seq: u64,
@@ -245,6 +251,8 @@ impl Inner {
             remote_shells: HashMap::new(),
             remote_media_results: HashMap::new(),
             remote_media_chunks: HashMap::new(),
+            remote_media_inputs: HashMap::new(),
+            remote_media_input_seq: 0,
             audits: loaded.audits,
             audit_last_hash,
             audit_last_seq,
@@ -569,6 +577,58 @@ fn validate_command_params(kind: CommandKind, params: &HashMap<String, String>) 
             Ok(())
         }
         CommandKind::CollectForensics => Ok(()),
+        CommandKind::RunScript => {
+            let language = params
+                .get("language")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| StateError::invalid("run_script 需要参数 language"))?;
+            let allowed = matches!(
+                language.as_str(),
+                "js" | "javascript"
+                    | "node"
+                    | "nodejs"
+                    | "py"
+                    | "python"
+                    | "python3"
+                    | "go"
+                    | "golang"
+                    | "sh"
+                    | "bash"
+                    | "shell"
+                    | "zsh"
+                    | "powershell"
+                    | "ps1"
+            );
+            if !allowed {
+                return Err(StateError::invalid(format!(
+                    "language 非法: {language}，可选 javascript / python / go / shell"
+                )));
+            }
+            let code = params
+                .get("code")
+                .map(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| StateError::invalid("run_script 需要参数 code"))?;
+            if code.len() > 64 * 1024 {
+                return Err(StateError::invalid("脚本代码超过 64 KB 限制"));
+            }
+            if let Some(raw) = params.get("timeout_secs").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                let secs = raw
+                    .parse::<u64>()
+                    .map_err(|_| StateError::invalid("timeout_secs 必须为整数"))?;
+                if secs == 0 || secs > 300 {
+                    return Err(StateError::invalid("timeout_secs 取值范围 1-300"));
+                }
+            }
+            if let Some(raw) = params.get("args") {
+                if raw.len() > 2048 {
+                    return Err(StateError::invalid("args 超过 2048 字节限制"));
+                }
+            }
+            Ok(())
+        }
+        CommandKind::CollectDeviceInfo => Ok(()),
     }
 }
 
@@ -577,6 +637,8 @@ fn command_kind_key(kind: CommandKind) -> &'static str {
         CommandKind::KillProcess => "kill_process",
         CommandKind::BlockIp => "block_ip",
         CommandKind::CollectForensics => "collect_forensics",
+        CommandKind::RunScript => "run_script",
+        CommandKind::CollectDeviceInfo => "collect_device_info",
         CommandKind::Unspecified => "unspecified",
     }
 }
@@ -3422,13 +3484,81 @@ impl SharedState {
             return Ok(());
         }
         let key = remote_media_key(&session_id, kind);
-        if let Some(existing) = inner.remote_media_chunks.get(&key) {
-            if chunk.seq <= existing.seq {
-                return Ok(());
-            }
+        let queue = inner.remote_media_chunks.entry(key).or_default();
+        if queue.back().map(|existing| chunk.seq <= existing.seq).unwrap_or(false) {
+            return Ok(());
         }
-        bounded_insert(&mut inner.remote_media_chunks, key, chunk);
+        // 摄像头只保留最新帧，麦克风保留短队列避免轮询抖动丢块造成断音
+        // [EN] Keep only the latest camera frame; keep a short mic queue to avoid audio gaps
+        if kind == RemoteMediaKind::Microphone {
+            while queue.len() >= 25 {
+                queue.pop_front();
+            }
+        } else {
+            queue.clear();
+        }
+        queue.push_back(chunk);
         Ok(())
+    }
+
+    /// 接收操作端上行的媒体块并放入目标 Agent 的待转发队列
+    pub fn send_remote_media(
+        &self,
+        session_id: &str,
+        _actor: &str,
+        kind: RemoteMediaKind,
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        mime: String,
+    ) -> Result<(), StateError> {
+        if !matches!(
+            kind,
+            RemoteMediaKind::OperatorCamera | RemoteMediaKind::OperatorMicrophone
+        ) {
+            return Err(StateError::invalid("仅支持操作端摄像头或麦克风上行"));
+        }
+        if data.is_empty() {
+            return Err(StateError::invalid("媒体数据不能为空"));
+        }
+        if data.len() > MAX_OPERATOR_MEDIA_BYTES {
+            return Err(StateError::invalid("媒体数据块超过大小限制"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        Self::expire_due_locked(&mut inner)?;
+        let (session_id, agent_id) = {
+            let session = active_remote_session(&inner, session_id)?;
+            (session.session_id.clone(), session.agent_id.clone())
+        };
+        inner.remote_media_input_seq = inner.remote_media_input_seq.wrapping_add(1);
+        let seq = inner.remote_media_input_seq;
+        let chunk = RemoteMediaChunk {
+            request_id: "operator-media".to_string(),
+            session_id,
+            kind: kind as i32,
+            seq,
+            data,
+            width,
+            height,
+            mime,
+            error: String::new(),
+        };
+        let queue = inner.remote_media_inputs.entry(agent_id).or_default();
+        if queue.len() >= OPERATOR_MEDIA_QUEUE_LIMIT {
+            queue.pop_front();
+        }
+        queue.push_back(chunk);
+        Ok(())
+    }
+
+    /// 取出某 Agent 待转发的操作端媒体块，供 AgentGateway 流推送
+    pub fn take_remote_media_inputs(&self, agent_id: &str) -> Vec<RemoteMediaChunk> {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .remote_media_inputs
+            .remove(agent_id.trim())
+            .map(|queue| queue.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// 读取最新媒体块：序号不大于 after_seq 时返回空数据
@@ -3445,21 +3575,23 @@ impl SharedState {
         Self::expire_due_locked(&mut inner)?;
         let session = active_remote_session(&inner, session_id)?;
         let key = remote_media_key(&session.session_id, kind);
-        if let Some(chunk) = inner.remote_media_chunks.get(&key) {
-            if chunk.seq > after_seq {
+        if let Some(queue) = inner.remote_media_chunks.get(&key) {
+            if let Some(chunk) = queue.iter().find(|chunk| chunk.seq > after_seq) {
                 return Ok(chunk.clone());
             }
-            return Ok(RemoteMediaChunk {
-                request_id: chunk.request_id.clone(),
-                session_id: chunk.session_id.clone(),
-                kind: chunk.kind,
-                seq: chunk.seq,
-                data: Vec::new(),
-                width: chunk.width,
-                height: chunk.height,
-                mime: chunk.mime.clone(),
-                error: chunk.error.clone(),
-            });
+            if let Some(last) = queue.back() {
+                return Ok(RemoteMediaChunk {
+                    request_id: last.request_id.clone(),
+                    session_id: last.session_id.clone(),
+                    kind: last.kind,
+                    seq: last.seq,
+                    data: Vec::new(),
+                    width: last.width,
+                    height: last.height,
+                    mime: last.mime.clone(),
+                    error: last.error.clone(),
+                });
+            }
         }
         Ok(RemoteMediaChunk {
             request_id: String::new(),

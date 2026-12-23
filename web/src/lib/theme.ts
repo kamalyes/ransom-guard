@@ -3,7 +3,42 @@
  * 主色由十六进制色值派生语义色，明暗各算一套
  */
 
+import { flushSync } from 'react-dom'
+
 export type ThemeMode = 'light' | 'dark' | 'system'
+
+export interface TransitionOrigin {
+  x: number
+  y: number
+}
+
+/** 明暗切换的圆形揭示动画，浏览器不支持 View Transitions 时直接执行 */
+export function withThemeTransition(origin: TransitionOrigin | null, apply: () => void): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    apply()
+    return
+  }
+  const doc = document as Document & {
+    startViewTransition?: (callback: () => void) => { finished: Promise<void> }
+  }
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (reduce || typeof doc.startViewTransition !== 'function') {
+    apply()
+    return
+  }
+  const root = document.documentElement
+  root.style.setProperty('--rg-vt-x', `${origin?.x ?? window.innerWidth - 96}px`)
+  root.style.setProperty('--rg-vt-y', `${origin?.y ?? 40}px`)
+  const transition = doc.startViewTransition(() => {
+    flushSync(apply)
+  })
+  transition.finished
+    .catch(() => {})
+    .finally(() => {
+      root.style.removeProperty('--rg-vt-x')
+      root.style.removeProperty('--rg-vt-y')
+    })
+}
 export type SidebarVariant = 'inset' | 'floating' | 'attached'
 export type LayoutMode = 'default' | 'compact' | 'full'
 

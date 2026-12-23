@@ -1,4 +1,4 @@
-# 卸载 Ransom Guard Windows minifilter
+﻿# 卸载 Ransom Guard Windows minifilter
 #
 # 用法（管理员 PowerShell）：
 #   powershell -ExecutionPolicy Bypass -File scripts\uninstall-minifilter.ps1

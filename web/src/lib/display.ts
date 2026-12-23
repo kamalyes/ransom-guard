@@ -37,6 +37,8 @@ export const COMMAND_KIND: Record<string, string> = {
   COMMAND_KIND_KILL_PROCESS: '结束进程',
   COMMAND_KIND_BLOCK_IP: '封禁 IP',
   COMMAND_KIND_COLLECT_FORENSICS: '采集取证',
+  COMMAND_KIND_RUN_SCRIPT: '自定义脚本',
+  COMMAND_KIND_COLLECT_DEVICE_INFO: '采集设备信息',
 }
 
 export function joinRemote(dir: string, name: string) {

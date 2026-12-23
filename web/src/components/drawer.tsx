@@ -31,46 +31,88 @@ export function Drawer({
 }) {
   // 挂载后再切 translate，浏览器才会播放滑入过渡
   const [visible, setVisible] = useState(false)
+  const [mounted, setMounted] = useState(open)
   const stackId = useRef(Symbol('drawer')).current
+  const panelRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (!open) {
-      setVisible(false)
-      return
+    if (open) {
+      setMounted(true)
+      const frame = requestAnimationFrame(() => setVisible(true))
+      return () => cancelAnimationFrame(frame)
     }
-    const frame = requestAnimationFrame(() => setVisible(true))
-    return () => cancelAnimationFrame(frame)
+    setVisible(false)
+    const timer = window.setTimeout(() => setMounted(false), 300)
+    return () => window.clearTimeout(timer)
   }, [open])
 
   useEffect(() => {
     if (!open) return
     openDrawers.push(stackId)
+    const previousFocus = document.activeElement as HTMLElement | null
+    const isTopmost = () => openDrawers[openDrawers.length - 1] === stackId
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      if (openDrawers[openDrawers.length - 1] !== stackId) return
-      event.preventDefault()
-      onClose()
+      if (!isTopmost()) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onClose()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const panel = panelRef.current
+      if (!panel) return
+      // 焦点圈定在抽屉内，Tab 与 Shift+Tab 循环
+      // [EN] Keep focus inside the drawer; Tab and Shift+Tab wrap around
+      const nodes = Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter(node => node.offsetParent !== null)
+      if (nodes.length === 0) {
+        event.preventDefault()
+        panel.focus({ preventScroll: true })
+        return
+      }
+      const first = nodes[0]
+      const last = nodes[nodes.length - 1]
+      const active = document.activeElement
+      if (event.shiftKey) {
+        if (active === first || !panel.contains(active)) {
+          event.preventDefault()
+          last.focus()
+        }
+      } else if (active === last || !panel.contains(active)) {
+        event.preventDefault()
+        first.focus()
+      }
     }
     document.addEventListener('keydown', onKeyDown)
     const previous = document.body.style.overflow
     document.body.style.overflow = 'hidden'
+    const frame = requestAnimationFrame(() => panelRef.current?.focus({ preventScroll: true }))
     return () => {
       const index = openDrawers.indexOf(stackId)
       if (index >= 0) openDrawers.splice(index, 1)
+      cancelAnimationFrame(frame)
       document.removeEventListener('keydown', onKeyDown)
       document.body.style.overflow = previous
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        previousFocus.focus({ preventScroll: true })
+      }
     }
   }, [open, onClose, stackId])
 
-  if (!open) return null
+  if (!mounted) return null
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40" onClick={onClose}>
+    <div className={clsx('rg-drawer-mask fixed inset-0 z-50 bg-black/40', !open && 'is-leaving')} onClick={onClose}>
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         className={clsx(
-          'absolute inset-y-0 right-0 flex w-full flex-col border-l border-border bg-card shadow-2xl',
+          'rg-drawer-panel absolute inset-y-0 right-0 flex w-full flex-col border-l border-border bg-card shadow-2xl',
           'transition-transform duration-200 ease-out',
           visible ? 'translate-x-0' : 'translate-x-full',
         )}

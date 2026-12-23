@@ -1,4 +1,4 @@
-# RansomGuard Windows 正常安装脚本（需管理员）
+﻿# RansomGuard Windows 正常安装脚本（需管理员）
 # 用法：右键“以管理员身份运行 PowerShell” 或双击 install-windows.cmd
 param(
     [switch]$NoStart,
@@ -18,13 +18,13 @@ $src = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dst = Join-Path $env:ProgramFiles 'RansomGuard'
 $taskName = 'RansomGuard'
 
-Write-Host "[1/6] 停止旧服务与进程..."
+Write-Host "[1/7] 停止旧服务与进程..."
 try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
 try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
 Get-Process -Name 'ransom-guard' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 
-Write-Host "[2/6] 安装文件到 $dst ..."
+Write-Host "[2/7] 安装文件到 $dst ..."
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 Get-ChildItem -Path $src -Force | Where-Object { $_.Name -notlike '*.zip' } | ForEach-Object {
     Copy-Item -Path $_.FullName -Destination $dst -Recurse -Force
@@ -37,7 +37,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $dst 'rules'))) {
     Write-Warning "未找到 rules 目录，请确认安装包完整解压"
 }
 
-Write-Host "[3/6] 校验安装包 Authenticode 签名..."
+Write-Host "[3/7] 校验安装包 Authenticode 签名..."
 if ($SkipSignatureCheck) {
     Write-Warning '已跳过签名校验（-SkipSignatureCheck）'
 } else {
@@ -60,7 +60,7 @@ if ($SkipSignatureCheck) {
     }
 }
 
-Write-Host "[4/6] 注册开机自启后台守护任务（SYSTEM + 失败自动重启）..."
+Write-Host "[4/7] 注册开机自启后台守护任务（SYSTEM + 失败自动重启）..."
 $action = New-ScheduledTaskAction -Execute $exe -Argument '--watchdog --daemon' -WorkingDirectory $dst
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -74,7 +74,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $taskPrincipal -Settings $settings -Description 'RansomGuard 轻量 EDR 后台守护（watchdog 保活）' -Force | Out-Null
 
-Write-Host "[5/6] 创建开始菜单快捷方式..."
+Write-Host "[5/7] 创建开始菜单快捷方式..."
 $shell = New-Object -ComObject WScript.Shell
 $lnkPath = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\RansomGuard.lnk'
 $lnk = $shell.CreateShortcut($lnkPath)
@@ -83,8 +83,26 @@ $lnk.WorkingDirectory = $dst
 $lnk.Description = 'RansomGuard 轻量 EDR'
 $lnk.Save()
 
+Write-Host "[6/7] 安装 Windows minifilter 内核拦截驱动..."
+$mfScript = Join-Path $dst 'scripts\install-minifilter.ps1'
+$mfSys = @(
+    (Join-Path $dst 'drivers\windows\RansomGuardMinifilter\dist\RansomGuardMinifilter.sys'),
+    (Join-Path $dst 'drivers\windows\RansomGuardMinifilter\x64\Release\RansomGuardMinifilter.sys'),
+    (Join-Path $dst 'RansomGuardMinifilter.sys')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($mfSys -and (Test-Path -LiteralPath $mfScript)) {
+    try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $mfScript -SysPath $mfSys
+        Write-Host '  minifilter 已安装并加载，内核级文件拦截生效'
+    } catch {
+        Write-Warning "minifilter 安装失败（多为驱动未签名），已降级为轮询监控：$($_.Exception.Message)"
+    }
+} else {
+    Write-Host '  未随包提供已签名的 RansomGuardMinifilter.sys，跳过内核拦截（轮询监控兜底）'
+}
+
 if (-not $NoStart) {
-    Write-Host "[6/6] 启动后台守护..."
+    Write-Host "[7/7] 启动后台守护..."
     Start-ScheduledTask -TaskName $taskName
 }
 Write-Host ''

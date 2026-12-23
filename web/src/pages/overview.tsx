@@ -13,6 +13,7 @@ import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { useViewer } from '@/components/remote-viewer'
 import {
+  AnimatedNumber,
   EmptyState,
   Field,
   Kpi,
@@ -113,9 +114,13 @@ export function OverviewPage() {
       <div className="kpi-grid">
         <Kpi
           label="在线 Agent"
+          loading={overview.isLoading}
           value={
             <>
-              {stats.onlineAgents ?? 0} <small className="text-sm font-normal text-muted-fg">/ {stats.totalAgents ?? 0}</small>
+              <AnimatedNumber value={Number(stats.onlineAgents ?? 0)} />{' '}
+              <small className="text-sm font-normal text-muted-fg">
+                / {stats.totalAgents ?? 0}
+              </small>
             </>
           }
           foot={`${onlineDevices.length} 台设备可远程连接`}
@@ -123,15 +128,20 @@ export function OverviewPage() {
         />
         <Kpi
           label="活跃远程会话"
-          value={activeSessions.length}
+          loading={overview.isLoading}
+          value={<AnimatedNumber value={activeSessions.length} />}
           foot={activeSessions.length > 0 ? '正在进行的远程协助' : '当前没有远程会话'}
           tone={activeSessions.length > 0 ? 'good' : undefined}
         />
         <Kpi
           label="待处理告警"
+          loading={overview.isLoading}
           value={
             <>
-              {stats.openAlerts ?? 0} <small className="text-sm font-normal text-muted-fg">/ {stats.totalAlerts ?? 0}</small>
+              <AnimatedNumber value={Number(stats.openAlerts ?? 0)} />{' '}
+              <small className="text-sm font-normal text-muted-fg">
+                / {stats.totalAlerts ?? 0}
+              </small>
             </>
           }
           foot={Number(stats.openAlerts || 0) > 0 ? '建议优先处理严重 / 高危告警' : '当前没有待处理告警'}
@@ -139,7 +149,12 @@ export function OverviewPage() {
         />
         <Kpi
           label="生效策略版本"
-          value={`v${stats.activePolicyVersion ?? 0}`}
+          loading={overview.isLoading}
+          value={
+            <>
+              v<AnimatedNumber value={Number(stats.activePolicyVersion ?? 0)} />
+            </>
+          }
           foot="Master 下发的最新策略"
           tone="good"
         />
@@ -149,7 +164,7 @@ export function OverviewPage() {
         <Panel>
           <PanelHead
             title="快速连接"
-            subtitle="输入设备代码与访问密码即可建立已授权远程会话，等价 ToDesk / 向日葵临时密码连接，全程写入审计"
+            subtitle="输入设备代码与访问密码即可建立已授权远程会话，全程写入审计"
           />
           <form onSubmit={quickConnect} className="flex flex-col gap-3 p-4">
             <div className="grid gap-3 sm:grid-cols-2">
@@ -181,7 +196,7 @@ export function OverviewPage() {
             </Field>
             <div className="flex flex-wrap items-center gap-3">
               <button type="submit" className="btn btn-primary" disabled={connecting}>
-                <IconArrowRight size={16} stroke={1.9} />
+                <IconArrowRight size={16} stroke={1.9} className={connecting ? 'rg-spin' : undefined} />
                 {connecting ? '连接中…' : '立即连接'}
               </button>
               <span className="text-xs text-subtle">需要目标设备已设置访问密钥并在线</span>

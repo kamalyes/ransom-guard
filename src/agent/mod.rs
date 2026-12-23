@@ -5,6 +5,7 @@
 //! 支持策略校验应用、Hunt 本地执行与远程命令本地护栏处置
 
 pub mod commands;
+pub mod device_info;
 pub mod hunt;
 pub mod outbox;
 pub mod policy_sync;
@@ -677,6 +678,9 @@ async fn connect_and_run(
                     }
                     Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteMediaStop(req)) })) => {
                         toolkit.stop_media(&req);
+                    }
+                    Ok(Some(MasterHello { payload: Some(MasterPayload::RemoteMediaChunk(chunk)) })) => {
+                        toolkit.handle_operator_media(&chunk);
                     }
                     Ok(Some(MasterHello { payload: None })) => {}
                     Ok(None) => {

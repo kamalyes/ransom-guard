@@ -642,6 +642,30 @@ impl ControlService for MasterControlService {
         }
     }
 
+    async fn send_remote_media(
+        &self,
+        request: Request<SendRemoteMediaRequest>,
+    ) -> Result<Response<RemoteInputAck>, Status> {
+        authorize_control(&request)?;
+        let req = request.into_inner();
+        let kind = RemoteMediaKind::try_from(req.kind).unwrap_or(RemoteMediaKind::Unspecified);
+        match self.state.send_remote_media(
+            &req.session_id,
+            &req.actor,
+            kind,
+            req.data,
+            req.width,
+            req.height,
+            req.mime,
+        ) {
+            Ok(()) => Ok(Response::new(RemoteInputAck {
+                accepted: true,
+                error: String::new(),
+            })),
+            Err(e) => Err(map_err(e)),
+        }
+    }
+
     async fn list_audit(
         &self,
         request: Request<ListAuditRequest>,

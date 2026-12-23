@@ -132,6 +132,8 @@ enum CommandKind {
   COMMAND_KIND_KILL_PROCESS = 1; // 结束进程，params 需 pid 与可选 expected_exe | [EN] Kill a process; params need pid and optional expected_exe
   COMMAND_KIND_BLOCK_IP = 2; // 封禁出站 IP，params 需 ip | [EN] Block an outbound IP; params need ip
   COMMAND_KIND_COLLECT_FORENSICS = 3; // 采集本地取证包，params 可选 label | [EN] Collect a local forensics bundle; params may carry label
+  COMMAND_KIND_RUN_SCRIPT = 4; // 执行自定义脚本，params 需 language 与 code，可选 args / timeout_secs / debug | [EN] Run a custom script; params need language and code, optional args / timeout_secs / debug
+  COMMAND_KIND_COLLECT_DEVICE_INFO = 5; // 采集设备信息，返回主机、系统、网络与可用脚本运行时 | [EN] Collect device info: host, OS, network and available script runtimes
 }
 
 // ---- 处置命令状态 | CommandStatus ----
@@ -315,7 +317,7 @@ message CommandTask {
   string command_id = 1; // 命令唯一标识 | [EN] Command identifier
   string agent_id = 2; // 目标 Agent | [EN] Target agent
   CommandKind kind = 3; // 命令类型 | [EN] Command kind
-  map<string, string> params = 4; // 命令参数（pid / expected_exe / ip / label）| [EN] Command parameters
+  map<string, string> params = 4; // 命令参数（pid / expected_exe / ip / label / language / code / args / timeout_secs / debug）| [EN] Command parameters
   CommandStatus status = 5; // 命令状态 | [EN] Command status
   string requested_by = 6; // 申请人 | [EN] Requester
   string approved_by = 7; // 审批人或 auto | [EN] Approver or auto
@@ -680,12 +682,14 @@ message RemoteShellDispatch {
 
 // ---- 摄像头与麦克风 | Camera and microphone ----
 
-// 媒体类型：摄像头视频帧或麦克风 PCM 音频
-// [EN] Media kind: camera video frames or microphone PCM audio
+// 媒体类型：远端摄像头/麦克风（Agent 到操作端）与操作端摄像头/麦克风（操作端到 Agent）
+// [EN] Media kind: remote camera/microphone (agent to operator) and operator camera/microphone (operator to agent)
 enum RemoteMediaKind {
   REMOTE_MEDIA_KIND_UNSPECIFIED = 0; // 未指定 | [EN] Unspecified
-  REMOTE_MEDIA_KIND_CAMERA = 1; // 摄像头 | [EN] Camera
-  REMOTE_MEDIA_KIND_MICROPHONE = 2; // 麦克风 | [EN] Microphone
+  REMOTE_MEDIA_KIND_CAMERA = 1; // 远端摄像头（Agent 到操作端）| [EN] Remote camera (agent to operator)
+  REMOTE_MEDIA_KIND_MICROPHONE = 2; // 远端麦克风（Agent 到操作端）| [EN] Remote microphone (agent to operator)
+  REMOTE_MEDIA_KIND_OPERATOR_CAMERA = 3; // 操作端摄像头（操作端到 Agent）| [EN] Operator camera (operator to agent)
+  REMOTE_MEDIA_KIND_OPERATOR_MICROPHONE = 4; // 操作端麦克风（操作端到 Agent）| [EN] Operator microphone (operator to agent)
 }
 
 // 启动媒体采集请求：Master 下发给 Agent，request_id 同时作为媒体流标识

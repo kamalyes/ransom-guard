@@ -1,4 +1,4 @@
-# 安装 / 更新 Ransom Guard Windows minifilter
+﻿# 安装 / 更新 Ransom Guard Windows minifilter
 #
 # 用法（管理员 PowerShell）：
 #   powershell -ExecutionPolicy Bypass -File scripts\install-minifilter.ps1
@@ -92,8 +92,8 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 }
 Copy-Item $source $target -Force
 
-Write-Host "==> 创建文件系统驱动服务"
-& sc.exe create $ServiceName type= filesys start= demand error= normal binPath= $target DisplayName= "Ransom Guard Minifilter" | Out-Null
+Write-Host "==> 创建文件系统驱动服务（开机自动加载）"
+& sc.exe create $ServiceName type= filesys start= system error= normal binPath= $target DisplayName= "Ransom Guard Minifilter" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "创建服务失败（退出码 $LASTEXITCODE）" }
 
 $policy = Read-Policy $ConfigPath
@@ -118,4 +118,5 @@ if ($LASTEXITCODE -ne 0) {
 
 & fltmc.exe filters | Select-String -Pattern $ServiceName | ForEach-Object { Write-Host "==> $_" }
 Write-Host "==> 完成：保险箱 $($policy.VaultDirs.Count) 个目录 / 白名单 $($policy.AllowedProcesses.Count) 项 / 后缀 $($policy.RansomExts.Count) 条"
-Write-Host "    修改配置后重新运行本脚本即可更新策略；卸载使用 scripts\uninstall-minifilter.ps1"
+Write-Host "    RansomGuard 后台守护会自动接入通信端口接收拦截事件，并每 60 秒重载一次策略"
+Write-Host "    修改配置后也可重新运行本脚本立即下发；卸载使用 scripts\uninstall-minifilter.ps1"
