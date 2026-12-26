@@ -256,7 +256,7 @@ pub(crate) fn parse_policy_document(text: &str) -> Result<Vec<PostureRule>, Stri
             .unwrap_or_else(|| id.clone())
             .trim()
             .to_string();
-        if !is_known_condition(&condition) {
+        if !super::posture::CONDITIONS.contains(&condition.as_str()) {
             return Err(format!("规则 {id} 的 condition 非法: {condition}"));
         }
         let platform = c
@@ -296,54 +296,6 @@ pub(crate) fn parse_policy_document(text: &str) -> Result<Vec<PostureRule>, Stri
     Ok(rules)
 }
 
-fn is_known_condition(condition: &str) -> bool {
-    matches!(
-        condition,
-        "ioc_remnants"
-            | "patch_stale"
-            | "os_outdated"
-            | "smb1_enabled"
-            | "rdp_enabled"
-            | "winrm_enabled"
-            | "risky_ports"
-            | "firewall_off"
-            | "defender_off"
-            | "remote_tools"
-            | "mac_sip_off"
-            | "mac_filevault_off"
-            | "mac_gatekeeper_off"
-            | "mac_keylogger"
-            | "hosts_security_tampered"
-            | "win_wdigest_plaintext"
-            | "win_autorun_hijack"
-            | "unix_sudo_nopasswd"
-            | "proxy_hijack"
-            | "defender_excluded"
-            | "win_autostart_suspicious"
-            | "win_wmi_persistence"
-            | "defender_realtime_off"
-            | "defender_tamper_off"
-            | "autologon_plaintext"
-            | "auto_login"
-            | "guest_enabled"
-            | "mac_sharing_on"
-            | "dns_unknown"
-            | "trusted_root_added"
-            | "browser_ext_risky"
-            | "browser_start_hijack"
-            | "wifi_insecure"
-            | "unix_ssh_root_keys"
-            | "unix_ssh_forced_command"
-            | "win_office_macros"
-            | "win_lsa_unprotected"
-            | "win_rdp_nla_off"
-            | "win_ps_logging_off"
-            | "hosts_pharming"
-            | "hosts_update_blocked"
-            | "mac_keyboard_taps"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,7 +303,7 @@ mod tests {
     #[test]
     fn embedded_policy_parses_all_checks() {
         let rules = parse_policy_document(DEFAULT_POLICY_YAML).unwrap();
-        assert_eq!(rules.len(), 42);
+        assert_eq!(rules.len(), 46);
         assert!(rules.iter().any(|r| r.id == "smb1_enabled" && r.attack == vec!["T1210"]));
         assert!(rules.iter().any(|r| r.id == "mac_sip_off" && r.platform == "macos"));
         assert!(rules.iter().any(|r| r.id == "patch_stale" && r.platform == "windows"));

@@ -40,6 +40,10 @@ pub struct SystemPosture {
     pub appinit_dlls: String,
     /// SilentProcessExit 监控程序，每条为「目标程序=>监控命令」（Windows）
     pub silent_exit_monitors: Vec<String>,
+    /// 其它 Autoruns 驻留点，每条为「类别=>值」：lsa_auth / lsa_notify / lsa_security（LSA 认证、通知、安全包）、
+    /// netsh（Netsh 帮助 DLL）、appcert（AppCertDlls）、bootexec（BootExecute）、printmon（打印监视器）、screensaver（屏保程序）、
+    /// officetest（Office Test 键）、outlook_home（Outlook 文件夹主页）（Windows）
+    pub autorun_extras: Vec<String>,
     /// 被设为「启用所有宏」的 Office 组件（Windows）
     pub office_macros_enabled: Vec<String>,
     /// sudoers 中免密全权限 / 关闭身份验证的规则（macOS，需 root 采集）
@@ -62,6 +66,8 @@ pub struct SystemPosture {
     pub trusted_roots: Vec<String>,
     /// Chromium 系浏览器扩展（全平台采集）
     pub browser_extensions: Vec<BrowserExtension>,
+    /// 组策略强制安装的浏览器扩展，每条为「浏览器=>扩展ID;更新地址」（Windows：本机与各用户的 ExtensionInstallForcelist）
+    pub browser_forced_extensions: Vec<String>,
     /// Chromium 系浏览器的主页 / 启动页 / 默认搜索（全平台采集）
     pub browser_start_pages: Vec<BrowserStartPage>,
     /// 当前连接的 Wi-Fi 加密方式（open / wep / wpa / wpa2 / wpa3 / enterprise / owe）；未连 Wi-Fi 为 None
@@ -84,6 +90,13 @@ pub struct SystemPosture {
     pub wmi_consumers: Vec<String>,
     /// 已开启的远程访问共享服务（macOS：远程登录 / 屏幕共享 / 文件共享 / 远程 Apple 事件）
     pub sharing_services: Vec<String>,
+    /// 已安装的配置描述文件，每条为「名称（组织 · 范围）=>载荷类型,…」（macOS；全机范围需 root 采集）
+    pub config_profiles: Vec<String>,
+    /// 系统内置病毒库 XProtect 的版本与距上次更新的天数（macOS；读不到为空 / None）
+    pub xprotect_version: String,
+    pub xprotect_age_days: Option<u32>,
+    /// 被关闭的自动安全更新项（macOS：ConfigDataInstall / CriticalUpdateInstall 显式设为 0）
+    pub security_updates_off: Vec<String>,
 }
 
 /// 浏览器配置里的一条起始设置

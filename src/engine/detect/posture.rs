@@ -55,6 +55,59 @@ fn is_windows_posture(posture: &SystemPosture) -> bool {
             && posture.os_build.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// XProtect 超过这么多天没更新算过期（苹果通常每一两周推送一次）
+const XPROTECT_STALE_DAYS: u32 = 60;
+
+/// 策略可用的全部条件名：新增检查项在这里登记，并在 [`eval_condition`] 里加同名分支（测试保证两边一致）
+pub const CONDITIONS: &[&str] = &[
+    "ioc_remnants",
+    "patch_stale",
+    "os_outdated",
+    "smb1_enabled",
+    "rdp_enabled",
+    "winrm_enabled",
+    "risky_ports",
+    "firewall_off",
+    "defender_off",
+    "remote_tools",
+    "mac_sip_off",
+    "mac_filevault_off",
+    "mac_gatekeeper_off",
+    "mac_keylogger",
+    "hosts_security_tampered",
+    "win_wdigest_plaintext",
+    "win_autorun_hijack",
+    "unix_sudo_nopasswd",
+    "proxy_hijack",
+    "defender_excluded",
+    "win_autostart_suspicious",
+    "win_wmi_persistence",
+    "defender_realtime_off",
+    "defender_tamper_off",
+    "autologon_plaintext",
+    "auto_login",
+    "guest_enabled",
+    "mac_sharing_on",
+    "mac_config_profiles",
+    "mac_xprotect_stale",
+    "mac_security_updates_off",
+    "dns_unknown",
+    "trusted_root_added",
+    "browser_ext_risky",
+    "browser_start_hijack",
+    "browser_ext_forced",
+    "wifi_insecure",
+    "unix_ssh_root_keys",
+    "unix_ssh_forced_command",
+    "win_office_macros",
+    "win_lsa_unprotected",
+    "win_rdp_nla_off",
+    "win_ps_logging_off",
+    "hosts_pharming",
+    "hosts_update_blocked",
+    "mac_keyboard_taps",
+];
+
 /// 按条件名判定并生成告警详情；返回 `(detail, 可选严重级别覆盖)`
 fn eval_condition(
     condition: &str,
@@ -217,21 +270,18 @@ fn eval_condition(
                 None,
             )
         }),
-        "win_autostart_suspicious" => {
-            let mut critical = false;
-            let items: Vec<String> = posture
+        "win_autostart_suspicious" => summarize(
+            posture
                 .autostart_entries
                 .iter()
                 .filter_map(|e| {
                     let (crit, why) = super::autostart::command_risk(e.split_once("=>").map(|x| x.1).unwrap_or(e))?;
-                    critical |= crit;
-                    Some(format!("{}（{why}）", e.replace("=>", " → ")))
+                    Some((crit, format!("{}（{why}）", e.replace("=>", " → "))))
                 })
-                .collect();
-            (!items.is_empty()).then(|| {
-                (format!("{} 个开机 / 定时自动运行的命令可疑：{}", items.len(), list_some(&items)), critical.then_some(Severity::Critical))
-            })
-        }
+                .collect(),
+            Severity::Critical,
+            |n, list| format!("{n} 个开机 / 定时自动运行的命令可疑：{list}"),
+        ),
         "win_wmi_persistence" => (!posture.wmi_consumers.is_empty()).then(|| {
             let critical = posture.wmi_consumers.iter().any(|e| super::autostart::command_risk(e.split_once("=>").map(|x| x.1).unwrap_or(e)).is_some());
             (
@@ -256,6 +306,16 @@ fn eval_condition(
             (format!("账户「{}」开机自动登录，拿到电脑的人无需密码即可进入系统", posture.auto_login_user), None)
         }),
         "guest_enabled" => (posture.guest_enabled == Some(true)).then(|| ("访客账户已启用，任何人都能无密码登录本机".to_string(), None)),
+        "mac_xprotect_stale" => posture.xprotect_age_days.filter(|d| *d > XPROTECT_STALE_DAYS).map(|d| {
+            (format!("系统内置病毒库 XProtect（版本 {}）已 {d} 天未更新，新出现的 Mac 木马查不出来", posture.xprotect_version), None)
+        }),
+        "mac_security_updates_off" => (!posture.security_updates_off.is_empty()).then(|| {
+            (format!("已关闭自动安装：{}；苹果推送的木马查杀特征到不了这台电脑，木马常这样做以躲避查杀", posture.security_updates_off.join("、")), None)
+        }),
+        "mac_config_profiles" => {
+            let items = super::profiles::risky(&posture.config_profiles);
+            (!items.is_empty()).then(|| (format!("{} 个配置描述文件改了系统关键设置：{}", items.len(), list_some(&items)), None))
+        }
         "mac_sharing_on" => (!posture.sharing_services.is_empty()).then(|| {
             (format!("已开启：{}", posture.sharing_services.join("、")), None)
         }),
@@ -270,22 +330,21 @@ fn eval_condition(
         "trusted_root_added" => (!posture.trusted_roots.is_empty()).then(|| {
             (format!("手动信任了 {} 个根证书：{}", posture.trusted_roots.len(), list_some(&posture.trusted_roots)), None)
         }),
-        "browser_ext_risky" => {
-            let risks: Vec<(bool, String)> = posture.browser_extensions.iter().filter_map(crate::engine::detect::browser_ext::risk).collect();
-            (!risks.is_empty()).then(|| {
-                let texts: Vec<String> = risks.iter().map(|r| r.1.clone()).collect();
-                let sev = if risks.iter().any(|r| r.0) { Some(Severity::High) } else { None };
-                (format!("{} 个非商店扩展可读写所有网站：{}", risks.len(), list_some(&texts)), sev)
-            })
-        }
-        "browser_start_hijack" => {
-            let risks: Vec<(bool, String)> = posture.browser_start_pages.iter().filter_map(crate::engine::detect::browser_hijack::risk).collect();
-            (!risks.is_empty()).then(|| {
-                let texts: Vec<String> = risks.iter().map(|r| r.1.clone()).collect();
-                let sev = if risks.iter().any(|r| r.0) { Some(Severity::High) } else { None };
-                (format!("浏览器起始设置被改：{}", list_some(&texts)), sev)
-            })
-        }
+        "browser_ext_risky" => summarize(
+            posture.browser_extensions.iter().filter_map(super::browser_ext::risk).collect(),
+            Severity::High,
+            |n, list| format!("{n} 个非商店扩展可读写所有网站：{list}"),
+        ),
+        "browser_ext_forced" => summarize(
+            posture.browser_forced_extensions.iter().filter_map(|e| super::browser_ext::forced_risk(e)).collect(),
+            Severity::High,
+            |n, list| format!("{n} 个扩展被组策略强制安装：{list}"),
+        ),
+        "browser_start_hijack" => summarize(
+            posture.browser_start_pages.iter().filter_map(super::browser_hijack::risk).collect(),
+            Severity::High,
+            |_, list| format!("浏览器起始设置被改：{list}"),
+        ),
         "wifi_insecure" => posture
             .wifi_security
             .as_deref()
@@ -301,29 +360,19 @@ fn eval_condition(
             (format!("SSH 公钥带下载执行 / 反弹 shell 的强制命令：{}", list_some(&posture.ssh_evil_commands)), None)
         }),
         "win_autorun_hijack" => {
-            let mut items: Vec<String> = Vec::new();
-            let mut critical = false;
-            for e in &posture.ifeo_debuggers {
-                if let Some((sev, why)) = super::autoruns::ifeo_risk(e) {
-                    critical |= sev == "critical";
-                    items.push(why);
-                }
-            }
+            let mut risks: Vec<(bool, String)> = posture.ifeo_debuggers.iter().filter_map(|e| super::autoruns::ifeo_risk(e)).collect();
             if super::autoruns::shell_tampered(&posture.winlogon_shell) {
-                critical = true;
-                items.push(format!("Winlogon Shell 被改为 {}（登录即运行）", posture.winlogon_shell));
+                risks.push((true, format!("Winlogon Shell 被改为 {}（登录即运行）", posture.winlogon_shell)));
             }
             if super::autoruns::userinit_tampered(&posture.winlogon_userinit) {
-                critical = true;
-                items.push(format!("Winlogon Userinit 被追加程序：{}", posture.winlogon_userinit));
+                risks.push((true, format!("Winlogon Userinit 被追加程序：{}", posture.winlogon_userinit)));
             }
             if !posture.appinit_dlls.is_empty() {
-                items.push(format!("AppInit_DLLs 已启用并注入 {}", posture.appinit_dlls));
+                risks.push((false, format!("AppInit_DLLs 已启用并注入 {}", posture.appinit_dlls)));
             }
-            for m in &posture.silent_exit_monitors {
-                items.push(format!("程序退出时拉起：{}", m.replace("=>", " → ")));
-            }
-            (!items.is_empty()).then(|| (list_some(&items), critical.then_some(Severity::Critical)))
+            risks.extend(posture.silent_exit_monitors.iter().map(|m| (false, format!("程序退出时拉起：{}", m.replace("=>", " → ")))));
+            risks.extend(posture.autorun_extras.iter().filter_map(|e| super::autoruns::extra_risk(e)));
+            summarize(risks, Severity::Critical, |_, list| list.to_string())
         }
         "win_office_macros" => (!posture.office_macros_enabled.is_empty()).then(|| {
             (format!("{} 被设置为「启用所有宏」，打开带宏病毒的文档会直接运行", posture.office_macros_enabled.join("、")), None)
@@ -384,6 +433,20 @@ fn keylogger_suspect(t: &crate::domain::KeyboardTap) -> bool {
 }
 
 /// 最多列 6 条，其余汇总
+/// 一批「(是否升级, 说明)」汇总成检查结果：没有命中为 None；任一条需升级时把级别覆盖为 `escalate`
+fn summarize(
+    risks: Vec<(bool, String)>,
+    escalate: Severity,
+    detail: impl FnOnce(usize, &str) -> String,
+) -> Option<(String, Option<Severity>)> {
+    if risks.is_empty() {
+        return None;
+    }
+    let up = risks.iter().any(|r| r.0);
+    let texts: Vec<String> = risks.into_iter().map(|r| r.1).collect();
+    Some((detail(texts.len(), &list_some(&texts)), up.then_some(escalate)))
+}
+
 fn list_some(v: &[String]) -> String {
     if v.len() <= 6 {
         v.join("；")
@@ -436,6 +499,36 @@ pub(super) fn evaluate(s: &mut Shared, snap: &Snapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 一台 macOS 15.2 的空白基线
+    fn mac_posture() -> SystemPosture {
+        SystemPosture { os_name: "macOS".into(), os_version: "15.2".into(), os_build: "24C101".into(), ..Default::default() }
+    }
+
+    /// 判定分支与 CONDITIONS 一一对应：漏登记会让策略加载失败，漏分支会让检查项永不触发
+    #[test]
+    fn conditions_match_eval_arms() {
+        let src = include_str!("posture.rs");
+        let start = src.find("fn eval_condition(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let mut arms: Vec<&str> = Vec::new();
+        for line in src[start..end].lines() {
+            let l = line.trim_start().trim_start_matches("| ");
+            if let Some(rest) = l.strip_prefix('"') {
+                if let Some((name, tail)) = rest.split_once('"') {
+                    if tail.trim_start().starts_with("=>") || tail.trim_start().starts_with('|') {
+                        arms.push(name);
+                    }
+                }
+            }
+        }
+        for c in CONDITIONS {
+            assert!(arms.contains(c), "条件 {c} 已登记但 eval_condition 没有分支");
+        }
+        for a in &arms {
+            assert!(CONDITIONS.contains(a), "eval_condition 分支 {a} 未登记到 CONDITIONS");
+        }
+    }
 
     #[test]
     fn windows_autorun_hijack_and_macro_checks() {
@@ -494,15 +587,28 @@ mod tests {
     }
 
     #[test]
+    fn xprotect_stale_and_updates_off() {
+        let posture = SystemPosture {
+            xprotect_version: "5280".into(),
+            xprotect_age_days: Some(120),
+            security_updates_off: vec!["安全响应与系统数据文件（含 XProtect 特征）".into()],
+            ..mac_posture()
+        };
+        let checks = build_checks(&posture, &Snapshot::default());
+        let get = |id: &str| checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("缺少 {id}: {checks:?}"));
+        assert!(get("mac_xprotect_stale").detail.contains("120 天"));
+        assert_eq!(get("mac_security_updates_off").severity, Severity::High);
+        let fresh = SystemPosture { xprotect_age_days: Some(11), security_updates_off: Vec::new(), ..posture };
+        assert!(!build_checks(&fresh, &Snapshot::default()).iter().any(|c| c.id == "mac_xprotect_stale" || c.id == "mac_security_updates_off"));
+    }
+
+    #[test]
     fn hosts_tampering_becomes_checks() {
         let posture = SystemPosture {
-            os_name: "macOS".into(),
-            os_version: "15.2".into(),
-            os_build: "24C101".into(),
             hosts_entries: crate::engine::detect::hosts::parse(
                 "127.0.0.1 localhost\n0.0.0.0 update.huorong.cn\n45.9.1.2 www.alipay.com\n127.0.0.1 mesu.apple.com\n",
             ),
-            ..Default::default()
+            ..mac_posture()
         };
         let checks = build_checks(&posture, &Snapshot::default());
         let get = |id: &str| checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("缺少 {id}: {checks:?}"));
@@ -525,15 +631,12 @@ mod tests {
             enabled: true,
         };
         let posture = SystemPosture {
-            os_name: "macOS".into(),
-            os_version: "15.2".into(),
-            os_build: "24C101".into(),
             keyboard_taps: vec![
                 tap("/Applications/Karabiner-Elements.app/Contents/MacOS/karabiner_grabber", "开发者 G43BCU2T37", true),
                 tap("/Users/demo/Library/Application Support/.kl/agent", "未签名", false),
                 tap("/private/tmp/x/helper", "开发者 ABCDE12345", true),
             ],
-            ..Default::default()
+            ..mac_posture()
         };
         let checks = build_checks(&posture, &Snapshot::default());
         let kl = checks.iter().find(|c| c.id == "mac_keylogger").expect("应报疑似键盘记录器");

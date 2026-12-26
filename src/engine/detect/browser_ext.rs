@@ -78,9 +78,33 @@ pub fn risk(ext: &BrowserExtension) -> Option<(bool, String)> {
     Some((!sensitive.is_empty(), text))
 }
 
+/// 组策略强制安装的扩展（「浏览器=>扩展ID;更新地址」）：用户在浏览器里无法卸载。
+/// 官方商店来源只提醒（公司统一下发常见）；从其它地址强制安装是广告 / 窃密插件（如 ChromeLoader）的典型手法
+pub fn forced_risk(entry: &str) -> Option<(bool, String)> {
+    let (browser, value) = entry.split_once("=>")?;
+    let (id, url) = value.split_once(';').map(|(i, u)| (i.trim(), u.trim())).unwrap_or((value.trim(), ""));
+    if id.is_empty() {
+        return None;
+    }
+    if url.is_empty() || STORE_UPDATE.iter().any(|s| url.contains(s)) {
+        Some((false, format!("{browser} 被组策略强制安装扩展 {id}（用户无法卸载）")))
+    } else {
+        Some((true, format!("{browser} 被组策略强制从 {url} 安装扩展 {id}（非官方商店）")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_extension_from_own_server_escalates() {
+        assert!(!forced_risk("Chrome=>cjpalhdlnbpafiamejdnhcphjbkeiagm;https://clients2.google.com/service/update2/crx").unwrap().0);
+        assert!(!forced_risk("Edge=>odfafepnkmbhccpbejgmiehpchacaeak").unwrap().0);
+        let bad = forced_risk("Chrome=>abcdefghijklmnopabcdefghijklmnop;http://45.9.1.2/update.xml").unwrap();
+        assert!(bad.0 && bad.1.contains("45.9.1.2"));
+        assert!(forced_risk("Chrome=>").is_none());
+    }
 
     fn tmp(tag: &str) -> crate::util::testdir::TestDir {
         crate::util::testdir::TestDir::new(&format!("ext-{tag}"))

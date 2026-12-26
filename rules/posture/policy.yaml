@@ -52,8 +52,8 @@ checks:
     category: 启动项
     severity: high
     title: 系统启动项被劫持
-    advice: 在「安全工具 › 进程管理」结束相关程序，用管理员权限删除对应注册表项（IFEO 的 Debugger、Winlogon 的 Shell / Userinit 恢复默认、AppInit_DLLs 清空），然后全盘查杀
-    attack: ["T1546.012", "T1546.008", "T1547.004", "T1546.010"]
+    advice: 在「安全工具 › 进程管理」结束相关程序，用管理员权限删除对应注册表项（IFEO 的 Debugger、Winlogon 的 Shell / Userinit 恢复默认、AppInit_DLLs 清空，LSA 包、Netsh、AppCertDlls、BootExecute、打印监视器删去多出的条目，删除 Office test 键与 Outlook WebView 主页），然后全盘查杀
+    attack: ["T1546.012", "T1546.008", "T1547.004", "T1546.010", "T1547.002", "T1547.005", "T1546.007", "T1546.009", "T1547.010", "T1546.002", "T1137.002", "T1137.004"]
 
   - id: win_office_macros
     condition: win_office_macros
@@ -270,6 +270,33 @@ checks:
     advice: 不需要时在「系统设置 › 通用 › 共享」关闭；需要时限制只允许指定用户访问
     attack: ["T1021"]
 
+  - id: mac_xprotect_stale
+    condition: mac_xprotect_stale
+    platform: macos
+    category: 防护状态
+    severity: medium
+    title: 系统内置病毒库长期未更新
+    advice: 打开「系统设置 › 通用 › 软件更新 › 自动更新」，开启「安装安全响应和系统文件」；联网后系统会自动更新 XProtect
+    attack: ["T1562.001"]
+
+  - id: mac_security_updates_off
+    condition: mac_security_updates_off
+    platform: macos
+    category: 防护状态
+    severity: high
+    title: 自动安全更新被关闭
+    advice: 在「系统设置 › 通用 › 软件更新 › 自动更新」重新开启「安装安全响应和系统文件」；如不是自己关的，请全盘查杀
+    attack: ["T1562.001"]
+
+  - id: mac_config_profiles
+    condition: mac_config_profiles
+    platform: macos
+    category: 网络劫持
+    severity: high
+    title: 配置描述文件改了代理 / 证书 / 浏览器设置
+    advice: 如不是公司统一下发的，请在「系统设置 › 通用 › 设备管理（描述文件）」删除该描述文件并全盘查杀；广告软件常用描述文件强制安装浏览器扩展、改主页、装根证书解密网页流量
+    attack: ["T1176", "T1553.004", "T1090"]
+
   - id: proxy_hijack
     condition: proxy_hijack
     platform: any
@@ -305,6 +332,15 @@ checks:
     title: 浏览器装有非商店来源、可读写所有网站的扩展
     advice: 在浏览器「扩展程序」页面核对这些扩展，不认识的立即移除，并修改在该浏览器登录过的重要账号密码
     attack: ["T1176"]
+
+  - id: browser_ext_forced
+    condition: browser_ext_forced
+    platform: windows
+    category: 浏览器安全
+    severity: medium
+    title: 浏览器扩展被组策略强制安装
+    advice: 如不是公司统一下发，用管理员权限删除注册表 Policies 下对应浏览器的 ExtensionInstallForcelist，再到扩展页面移除该扩展并全盘查杀；从非官方地址强制安装的多为广告 / 窃密插件
+    attack: ["T1176", "T1484.001"]
 
   - id: browser_start_hijack
     condition: browser_start_hijack

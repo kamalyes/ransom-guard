@@ -3,14 +3,10 @@
 //! 低频采集（由采集服务缓存）：补丁安装情况、SMBv1/RDP/WinRM/防火墙/Defender、IIS、
 //! 监听端口与常见 IOC 残留文件、凭据防盗加固项（LSA 保护 / WDigest / NLA / 脚本日志），用于漏洞与暴露面自检预警
 
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
 
 use crate::util::text::truncate;
 use crate::domain::SystemPosture;
 
-use super::process::{system_root, CREATE_NO_WINDOW};
 
 const PS_SCRIPT: &str = r#"
 [Console]::OutputEncoding=[System.Text.Encoding]::UTF8;
@@ -65,6 +61,37 @@ try {
     if ($mp) { $spe += "$($_.PSChildName)=>$mp" }
   }
 } catch {}
+# 各用户注册表根（以 SYSTEM 运行时 HKCU 不是登录用户，需逐个遍历 HKEY_USERS）
+$userKeys = @();
+try { $userKeys = @(Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction Stop | Where-Object { $_.PSChildName -notlike '*_Classes' } | ForEach-Object { "Registry::$($_.Name)" }) } catch {}
+# 其它 Autoruns 驻留点：LSA 包、Netsh 帮助 DLL、AppCertDlls、BootExecute、打印监视器、各用户屏保
+$extra = @();
+$lsaKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa';
+foreach ($pair in @(@('Authentication Packages','lsa_auth'), @('Notification Packages','lsa_notify'), @('Security Packages','lsa_security'))) {
+  foreach ($v in @(RegVal $lsaKey $pair[0])) { if ("$v".Trim()) { $extra += "$($pair[1])=>$("$v".Trim())" } }
+}
+foreach ($pair in @(@('HKLM:\SOFTWARE\Microsoft\Netsh','netsh'), @('HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\AppCertDlls','appcert'))) {
+  try { (Get-ItemProperty -LiteralPath $pair[0] -ErrorAction Stop).PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' -and "$($_.Value)".Trim() } | ForEach-Object { $extra += "$($pair[1])=>$("$($_.Value)".Trim())" } } catch {}
+}
+foreach ($v in @(RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'BootExecute')) { if ("$v".Trim()) { $extra += "bootexec=>$("$v".Trim())" } }
+try { Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Print\Monitors' -ErrorAction Stop | ForEach-Object { $d = (Get-ItemProperty -LiteralPath $_.PSPath -Name Driver -ErrorAction SilentlyContinue).Driver; if ($d) { $extra += "printmon=>$d" } } } catch {}
+# 各用户：屏保、Office Test 键、Outlook 文件夹主页
+foreach ($u in $userKeys) {
+  $scr = RegVal "$u\Control Panel\Desktop" 'SCRNSAVE.EXE'; if ($scr) { $extra += "screensaver=>$scr" }
+  $ot = RegVal "$u\Software\Microsoft\Office test\Special\Perf" '(default)'; if ($ot) { $extra += "officetest=>$ot" }
+  Get-ChildItem "$u\Software\Microsoft\Office\*\Outlook\WebView" -ErrorAction SilentlyContinue | ForEach-Object {
+    $url = (Get-ItemProperty -LiteralPath $_.PSPath -Name URL -ErrorAction SilentlyContinue).URL;
+    if ($url) { $extra += "outlook_home=>$($_.PSChildName) $url" }
+  }
+}
+$ot = RegVal 'HKLM:\SOFTWARE\Microsoft\Office test\Special\Perf' '(default)'; if ($ot) { $extra += "officetest=>$ot" }
+# 浏览器组策略强制安装的扩展（本机与各用户）
+$force = @();
+foreach ($b in @(@('Google\Chrome','Chrome'), @('Microsoft\Edge','Edge'), @('BraveSoftware\Brave','Brave'))) {
+  foreach ($root in @('HKLM:\SOFTWARE\Policies') + @($userKeys | ForEach-Object { "$_\Software\Policies" })) {
+    try { (Get-ItemProperty -LiteralPath "$root\$($b[0])\ExtensionInstallForcelist" -ErrorAction Stop).PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { $force += "$($b[1])=>$($_.Value)" } } catch {}
+  }
+}
 # Office 宏：VBAWarnings=1 即「启用所有宏」（含组策略位置）
 $macro = @();
 foreach ($app in 'Word','Excel','PowerPoint') {
@@ -158,6 +185,8 @@ foreach ($p in $cands) { if ($p -and (Test-Path -LiteralPath $p)) { $ioc += $p }
   winlogon_userinit = $wlUserinit;
   appinit_dlls = $appinit;
   silent_exit_monitors = @($spe);
+  autorun_extras = @($extra);
+  browser_forced_extensions = @($force);
   office_macros_enabled = @($macro);
   proxy_settings = @($proxy);
   dns_servers = @($dns);
@@ -177,26 +206,7 @@ foreach ($p in $cands) { if ($p -and (Test-Path -LiteralPath $p)) { $ioc += $p }
 
 /// 采集 Windows 主机安全基线（失败时不阻塞主采集，由调用方记录自检异常）
 pub fn collect_posture() -> Result<SystemPosture, String> {
-    let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let ps = if ps.exists() {
-        ps
-    } else {
-        PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-    };
-    let mut cmd = Command::new(ps);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            PS_SCRIPT,
-        ])
-        .output()
-        .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
+    let out = crate::platform::powershell(PS_SCRIPT)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -308,9 +318,21 @@ mod tests {
         const WORD: &str = r"HKCU\Software\Microsoft\Office\16.0\Word\Security";
         reg(&["add", IFEO, "/v", "Debugger", "/t", "REG_SZ", "/d", r"C:\Users\Public\svc.exe", "/f"]);
         reg(&["add", WORD, "/v", "VBAWarnings", "/t", "REG_DWORD", "/d", "1", "/f"]);
+        // Netsh 帮助 DLL 探针：DLL 文件不存在，只有运行 netsh 时才会尝试加载
+        const NETSH: &str = r"HKLM\SOFTWARE\Microsoft\Netsh";
+        reg(&["add", NETSH, "/v", "rg-ci-probe", "/t", "REG_SZ", "/d", r"C:\Users\Public\rg-ci-helper.dll", "/f"]);
+        // Office Test 探针（当前用户，经 HKEY_USERS 逐用户采集）：DLL 不存在，CI 机器也没装 Office
+        const OFFICE_TEST: &str = r"HKCU\Software\Microsoft\Office test\Special\Perf";
+        reg(&["add", OFFICE_TEST, "/ve", "/t", "REG_SZ", "/d", r"C:\Users\Public\rg-ci-office.dll", "/f"]);
+        // 浏览器强制扩展探针（当前用户策略，非商店地址）
+        const FORCE: &str = r"HKCU\Software\Policies\Google\Chrome\ExtensionInstallForcelist";
+        reg(&["add", FORCE, "/v", "91", "/t", "REG_SZ", "/d", "rgciprobeaaaaaaaaaaaaaaaaaaaaaaa;http://127.0.0.1/rg-ci.xml", "/f"]);
         let p = super::collect_posture();
         reg(&["delete", IFEO, "/f"]);
         reg(&["delete", WORD, "/v", "VBAWarnings", "/f"]);
+        reg(&["delete", NETSH, "/v", "rg-ci-probe", "/f"]);
+        reg(&["delete", r"HKCU\Software\Microsoft\Office test", "/f"]);
+        reg(&["delete", FORCE, "/v", "91", "/f"]);
         let p = p.expect("基线采集应成功");
         assert!(
             p.ifeo_debuggers.iter().any(|e| e.starts_with("rg-ci-probe.exe=>") && e.contains("Public")),
@@ -319,6 +341,15 @@ mod tests {
         );
         assert!(p.office_macros_enabled.contains(&"Word".to_string()), "未采到宏设置: {:?}", p.office_macros_enabled);
         assert!(!p.winlogon_userinit.is_empty(), "Userinit 未采到");
+        let extras = &p.autorun_extras;
+        assert!(extras.iter().any(|e| e == "lsa_auth=>msv1_0"), "未采到 LSA 认证包: {extras:?}");
+        assert!(extras.iter().any(|e| e.starts_with("bootexec=>autocheck")), "未采到 BootExecute: {extras:?}");
+        let probe = extras.iter().find(|e| e.starts_with("netsh=>") && e.contains("rg-ci-helper")).expect("未采到 Netsh 探针");
+        assert!(crate::engine::detect::autoruns::extra_risk(probe).is_some());
+        assert!(extras.iter().any(|e| e.starts_with("officetest=>") && e.contains("rg-ci-office")), "未采到 Office Test 探针: {extras:?}");
+        let forced = p.browser_forced_extensions.iter().find(|e| e.contains("rgciprobe")).expect("未采到强制扩展探针");
+        assert!(crate::engine::detect::browser_ext::forced_risk(forced).unwrap().0, "{forced}");
+        println!("其它驻留点 {extras:?}");
         println!("IFEO {:?} · Shell {} · Userinit {} · 宏 {:?}", p.ifeo_debuggers, p.winlogon_shell, p.winlogon_userinit, p.office_macros_enabled);
     }
 

@@ -32,6 +32,7 @@ pub fn collect_posture() -> Result<SystemPosture, String> {
     let gatekeeper = run("/usr/sbin/spctl", &["--status"])
         .map(|s| s.to_ascii_lowercase().contains("assessments enabled"));
 
+    let (xprotect_version, xprotect_age_days) = xprotect();
     Ok(SystemPosture {
         os_name,
         os_version,
@@ -52,16 +53,46 @@ pub fn collect_posture() -> Result<SystemPosture, String> {
         auto_login_user: run("/usr/bin/defaults", &["read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"]).unwrap_or_default(),
         guest_enabled: run("/usr/bin/defaults", &["read", "/Library/Preferences/com.apple.loginwindow", "GuestEnabled"]).map(|v| v == "1"),
         sharing_services: sharing_services(),
+        config_profiles: run("/usr/bin/profiles", &["list", "-output", "stdout-xml"])
+            .and_then(|x| super::plist::text_to_json(&x))
+            .map(|v| crate::engine::detect::profiles::entries(&v))
+            .unwrap_or_default(),
+        xprotect_version,
+        xprotect_age_days,
+        security_updates_off: security_updates_off(),
         ..Default::default()
     })
+}
+
+const XPROTECT_PLIST: &str = "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist";
+
+/// XProtect 版本与距上次更新的天数（以 Info.plist 修改时间为准）
+fn xprotect() -> (String, Option<u32>) {
+    let path = std::path::Path::new(XPROTECT_PLIST);
+    let version = super::plist::file_to_json(path)
+        .and_then(|v| v.get("CFBundleShortVersionString").and_then(|x| x.as_str()).map(String::from))
+        .unwrap_or_default();
+    let age = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| (d.as_secs() / 86_400) as u32);
+    (version, age)
+}
+
+/// 「自动安装安全响应和系统数据文件」相关开关被显式关闭的项（键不存在即系统默认开启）
+fn security_updates_off() -> Vec<String> {
+    [("ConfigDataInstall", "安全响应与系统数据文件（含 XProtect 特征）"), ("CriticalUpdateInstall", "关键安全更新")]
+        .iter()
+        .filter(|(k, _)| run("/usr/bin/defaults", &["read", "/Library/Preferences/com.apple.SoftwareUpdate", *k]).as_deref() == Some("0"))
+        .map(|(_, name)| name.to_string())
+        .collect()
 }
 
 /// sudoers 与 sudoers.d 中的危险规则（非 root 读不到时为空）
 fn sudo_risky() -> Vec<String> {
     let mut files = vec![std::path::PathBuf::from("/etc/sudoers")];
-    if let Ok(rd) = std::fs::read_dir("/etc/sudoers.d") {
-        files.extend(rd.flatten().map(|e| e.path()));
-    }
+    files.extend(crate::util::file::list_dir("/etc/sudoers.d"));
     files
         .iter()
         .filter_map(|f| std::fs::read_to_string(f).ok())
