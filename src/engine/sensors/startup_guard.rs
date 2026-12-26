@@ -4,7 +4,7 @@
 //! 新增项交给 [`startup_watch::assess`] 定级告警。运行在界面进程：需要读取当前登录用户的 HKCU。
 //!
 //! macOS 的 LaunchAgents / LaunchDaemons 由文件监控实时覆盖，这里只盯冷门驻留点（登录钩子、emond 规则、
-//! 旧式启动项），在守护进程里以 root 每分钟比对一次，用独立基线文件：升级后首次运行只建基线，不把已有项当新增
+//! 旧式启动项）与 App 包内注册的后台登录项（BTM），在守护进程里以 root 每分钟比对一次，用独立基线文件：升级后首次运行只建基线，不把已有项当新增
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

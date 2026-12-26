@@ -6,6 +6,35 @@ use std::time::{Duration, Instant};
 
 use crate::domain::ServiceInfo;
 
+/// 用系统 plutil 把 plist 文件（XML 或二进制）转成 JSON
+pub fn file_to_json(path: &std::path::Path) -> Option<serde_json::Value> {
+    let out = std::process::Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(path).output().ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// 只取 plist 里一个键的值（文本形式）：含 `<data>` / `<date>` 的 plist 转不了 JSON，
+/// 整文件转换会失败；关键开关和命令按键单取，攻击者塞一个二进制字段也藏不住
+pub fn extract_raw(path: &std::path::Path, key: &str) -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/plutil").args(["-extract", key, "raw", "-o", "-"]).arg(path).stdin(std::process::Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
+}
+
+/// 把 plist 文本转成 JSON（plutil 从标准输入读）
+pub fn text_to_json(text: &str) -> Option<serde_json::Value> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(text.as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
 /// 扫描 launchd plist，提取持久化程序路径用于检测（30 秒 TTL 缓存，减少每 2 秒重复读盘）
 pub fn collect_launchd_services() -> Vec<ServiceInfo> {
     static CACHE: OnceLock<Mutex<(Instant, Vec<ServiceInfo>)>> = OnceLock::new();

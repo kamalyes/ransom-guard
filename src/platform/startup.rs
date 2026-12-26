@@ -3,7 +3,7 @@
 //! - Windows：Run / RunOnce 注册表（当前用户与本机）、启动文件夹、计划任务（`schtasks /query /xml ONE`）
 //! - macOS：LaunchAgents（当前用户 / 所有用户）与 LaunchDaemons 下的 plist（`/System` 下的系统项不列），
 //!   以及对标 KnockKnock 的冷门驻留点：登录 / 注销钩子（loginwindow LoginHook / LogoutHook）、
-//!   emond 规则（/etc/emond.d/rules）、旧式启动项（/Library/StartupItems）
+//!   emond 规则（/etc/emond.d/rules）、旧式启动项（/Library/StartupItems）、后台登录项（BTM，仅 root 可读）
 //!
 //! 禁用方式都可恢复：注册表删值（恢复时按原命令写回）、计划任务停用、文件类（启动文件夹、plist）移到备份目录。
 
@@ -162,12 +162,8 @@ mod imp {
     }
 
     fn run(exe: &str, args: &[&str]) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let out = std::process::Command::new(format!(r"{root}\System32\{exe}"))
+        let out = crate::platform::system_tool(exe)
             .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("启动 {exe} 失败: {e}"))?;
         if out.status.success() {
@@ -200,12 +196,8 @@ mod imp {
     pub fn after_restore(_item: &StartupItem) {}
 
     pub fn task_items() -> Vec<StartupItem> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let Ok(out) = std::process::Command::new(format!(r"{root}\System32\schtasks.exe"))
+        let Ok(out) = crate::platform::system_tool("schtasks.exe")
             .args(["/query", "/xml", "ONE"])
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
         else {
             return Vec::new();
@@ -227,26 +219,22 @@ mod imp {
         ]
     }
 
-    use crate::engine::detect::startup_watch::{EMOND, LOGIN_HOOK, STARTUP_ITEMS};
+    use crate::engine::detect::startup_watch::{BTM, BTM_UNSIGNED, EMOND, FOLDER_ACTIONS, LOGIN_HOOK, STARTUP_ITEMS};
+    use crate::platform::mac::plist::{extract_raw, file_to_json};
+    use crate::util::file::list_dir;
 
     /// loginwindow 偏好：root 域是 `defaults write com.apple.loginwindow LoginHook` 的落点，另一个是全局域
     const LOGINWINDOW: &[&str] = &["/var/root/Library/Preferences/com.apple.loginwindow.plist", "/Library/Preferences/com.apple.loginwindow.plist"];
     const HOOK_KEYS: &[&str] = &["LoginHook", "LogoutHook"];
     const EMOND_RULES: &str = "/etc/emond.d/rules";
 
-    fn plist_json(path: &std::path::Path) -> Option<serde_json::Value> {
-        let out = std::process::Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(path).output().ok()?;
-        serde_json::from_slice(&out.stdout).ok()
-    }
-
     /// 登录 / 注销钩子：以 root 身份在每次登录 / 注销时执行
     fn login_hooks() -> Vec<StartupItem> {
         let mut out = Vec::new();
         for plist in LOGINWINDOW {
-            let Some(v) = plist_json(std::path::Path::new(plist)) else { continue };
             for key in HOOK_KEYS {
-                if let Some(cmd) = v.get(*key).and_then(|x| x.as_str()).filter(|c| !c.trim().is_empty()) {
-                    out.push(StartupItem { location: LOGIN_HOOK.into(), name: (*key).into(), command: cmd.into(), path: String::new() });
+                if let Some(cmd) = extract_raw(std::path::Path::new(plist), key).filter(|c| !c.trim().is_empty()) {
+                    out.push(StartupItem { location: LOGIN_HOOK.into(), name: (*key).into(), command: cmd, path: String::new() });
                 }
             }
         }
@@ -270,15 +258,13 @@ mod imp {
     }
 
     fn emond_rules() -> Vec<StartupItem> {
-        let Ok(rd) = std::fs::read_dir(EMOND_RULES) else { return Vec::new() };
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "plist")).collect();
-        files.sort();
-        files
+        list_dir(EMOND_RULES)
             .into_iter()
+            .filter(|p| p.extension().is_some_and(|x| x == "plist"))
             // 苹果自带的示例规则不执行任何东西
             .filter(|p| p.file_name().is_some_and(|n| n != "SampleRules.plist"))
             .map(|p| {
-                let command = plist_json(&p).map(|v| emond_commands(&v).join("; ")).unwrap_or_default();
+                let command = file_to_json(&p).map(|v| emond_commands(&v).join("; ")).unwrap_or_default();
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 StartupItem { location: EMOND.into(), name, command, path: p.display().to_string() }
             })
@@ -287,10 +273,9 @@ mod imp {
 
     /// 旧式启动项：每个子目录里放一个同名可执行脚本，开机以 root 运行
     fn legacy_startup_items() -> Vec<StartupItem> {
-        let Ok(rd) = std::fs::read_dir("/Library/StartupItems") else { return Vec::new() };
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        dirs.sort();
-        dirs.into_iter()
+        list_dir("/Library/StartupItems")
+            .into_iter()
+            .filter(|p| p.is_dir())
             .map(|d| {
                 let name = d.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 StartupItem { location: STARTUP_ITEMS.into(), command: d.join(&name).display().to_string(), name, path: d.display().to_string() }
@@ -298,21 +283,50 @@ mod imp {
             .collect()
     }
 
+    const FOLDER_ACTIONS_PREFS: &str = "Library/Preferences/com.apple.FolderActionsDispatcher";
+    const FOLDER_ACTIONS_SCRIPTS: &str = "Library/Scripts/Folder Action Scripts";
+    /// 已开启文件夹操作、但脚本不在标准目录时的占位项：开关本身也纳入基线
+    const FOLDER_ACTIONS_ON: &str = "文件夹操作总开关";
+
+    fn folder_actions_prefs() -> PathBuf {
+        crate::platform::paths::home_dir().join(FOLDER_ACTIONS_PREFS)
+    }
+
+    /// 文件夹操作：总开关关闭时一个脚本也不会执行，不列；开启后列出用户脚本目录里的脚本
+    fn folder_actions() -> Vec<StartupItem> {
+        // 偏好域名本身带点，不能用 with_extension 拼后缀；文件里有 <data> 字段，只能按键单取
+        let prefs = PathBuf::from(format!("{}.plist", folder_actions_prefs().display()));
+        let on = extract_raw(&prefs, "folderActionsEnabled").is_some_and(|v| v == "true" || v == "1");
+        if !on {
+            return Vec::new();
+        }
+        let dir = crate::platform::paths::home_dir().join(FOLDER_ACTIONS_SCRIPTS);
+        let files: Vec<PathBuf> = list_dir(&dir).into_iter().filter(|p| p.is_file()).collect();
+        if files.is_empty() {
+            return vec![StartupItem { location: FOLDER_ACTIONS.into(), name: FOLDER_ACTIONS_ON.into(), command: "已开启（脚本不在标准目录）".into(), path: String::new() }];
+        }
+        files
+            .into_iter()
+            .map(|p| {
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                StartupItem { location: FOLDER_ACTIONS.into(), name, command: p.display().to_string(), path: p.display().to_string() }
+            })
+            .collect()
+    }
+
+    /// 后台登录项（BTM）：`sfltool dumpbtm` 只有 root 能读，界面进程读不到时为空
+    fn btm_items() -> Vec<StartupItem> {
+        let Ok(out) = std::process::Command::new("/usr/bin/sfltool").arg("dumpbtm").stdin(std::process::Stdio::null()).output() else {
+            return Vec::new();
+        };
+        crate::engine::detect::startup_watch::parse_dumpbtm(&String::from_utf8_lossy(&out.stdout))
+    }
+
     /// 读取 plist：(Label, 命令, 已禁用)
     fn read_plist(path: &std::path::Path) -> Option<(String, String, bool)> {
-        let v = plist_json(path)?;
+        let v = file_to_json(path)?;
         let label = v.get("Label").and_then(|x| x.as_str()).unwrap_or_default().to_string();
-        let args: Vec<String> = v
-            .get("ProgramArguments")
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let program = v.get("Program").and_then(|x| x.as_str()).map(String::from);
-        let command = match (program, args.is_empty()) {
-            (Some(p), true) => p,
-            (Some(p), false) => format!("{p} {}", args[1..].join(" ")),
-            (None, _) => args.join(" "),
-        };
+        let command = crate::engine::detect::startup_watch::launchd_command(&v);
         let disabled = v.get("Disabled").and_then(|x| x.as_bool()).unwrap_or(false);
         Some((label, command, disabled))
     }
@@ -320,10 +334,7 @@ mod imp {
     pub fn quick_items() -> Vec<StartupItem> {
         let mut out = Vec::new();
         for (dir, location) in dirs() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "plist")).collect();
-            files.sort();
-            for p in files {
+            for p in list_dir(&dir).into_iter().filter(|p| p.extension().is_some_and(|x| x == "plist")) {
                 let Some((label, command, disabled)) = read_plist(&p) else { continue };
                 if disabled {
                     continue;
@@ -335,6 +346,11 @@ mod imp {
         out.extend(login_hooks());
         out.extend(emond_rules());
         out.extend(legacy_startup_items());
+        out.extend(folder_actions());
+        // sfltool 非 root 时会等授权，只在守护进程（root）里读
+        if crate::platform::is_root() {
+            out.extend(btm_items());
+        }
         out
     }
 
@@ -376,12 +392,18 @@ mod imp {
 
     /// 登录钩子不是文件：从 loginwindow 偏好里删掉对应键（只删命令一致的那份）
     pub fn disable(item: &StartupItem) -> Result<(), String> {
+        if item.location == BTM || item.location == BTM_UNSIGNED {
+            return Err("请在「系统设置 → 通用 → 登录项与扩展」里关闭该项的「允许在后台」".into());
+        }
+        if item.location == FOLDER_ACTIONS {
+            return defaults(&["write", &folder_actions_prefs().display().to_string(), "folderActionsEnabled", "-bool", "false"]);
+        }
         if item.location != LOGIN_HOOK {
             return Err(format!("{} 不支持禁用", item.location));
         }
         let mut hit = false;
         for plist in LOGINWINDOW {
-            let same = plist_json(std::path::Path::new(plist)).and_then(|v| v.get(&item.name).and_then(|x| x.as_str()).map(|c| c == item.command)).unwrap_or(false);
+            let same = extract_raw(std::path::Path::new(plist), &item.name).is_some_and(|c| c == item.command);
             if same {
                 defaults(&["delete", plist.trim_end_matches(".plist"), &item.name])?;
                 hit = true;
@@ -391,6 +413,9 @@ mod imp {
     }
 
     pub fn restore(item: &StartupItem) -> Result<(), String> {
+        if item.location == FOLDER_ACTIONS {
+            return defaults(&["write", &folder_actions_prefs().display().to_string(), "folderActionsEnabled", "-bool", "true"]);
+        }
         if item.location != LOGIN_HOOK {
             return Err(format!("{} 不支持恢复", item.location));
         }

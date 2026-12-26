@@ -2,6 +2,7 @@
 pub mod arp_spoof;
 pub mod attribution;
 pub mod autoruns;
+pub mod profiles;
 pub mod behavior;
 pub mod correlate;
 pub mod cred_theft;
