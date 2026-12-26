@@ -50,14 +50,7 @@ impl Entry {
 
     /// 用时：「12 秒」「3 分 05 秒」「1 小时 02 分」
     pub fn elapsed_text(&self) -> String {
-        let s = self.elapsed_ms / 1000;
-        if s < 60 {
-            format!("{} 秒", s.max(if self.elapsed_ms > 0 { 1 } else { 0 }))
-        } else if s < 3600 {
-            format!("{} 分 {:02} 秒", s / 60, s % 60)
-        } else {
-            format!("{} 小时 {:02} 分", s / 3600, s % 3600 / 60)
-        }
+        crate::util::text::fmt_elapsed(self.elapsed_ms)
     }
 }
 
@@ -127,7 +120,7 @@ mod tests {
 
     #[test]
     fn elapsed_text() {
-        assert_eq!(entry(0, 0, false, 400).elapsed_text(), "1 秒");
+        assert_eq!(entry(0, 0, false, 400).elapsed_text(), "不到 1 秒");
         assert_eq!(entry(0, 0, false, 12_300).elapsed_text(), "12 秒");
         assert_eq!(entry(0, 0, false, 185_000).elapsed_text(), "3 分 05 秒");
         assert_eq!(entry(0, 0, false, 3_720_000).elapsed_text(), "1 小时 02 分");

@@ -169,7 +169,7 @@ impl RansomGuardApp {
         self.home.handled.clear();
         self.home.unselected.clear();
         self.home.result_closed = false;
-        self.home.last = Some(Finished { mode: ScanMode::Quick, report, at: chrono::Local::now().format("%m-%d %H:%M").to_string() });
+        self.home.last = Some(Finished { mode: ScanMode::Custom(vec![PathBuf::from("/Users/demo/Downloads")]), report, at: chrono::Local::now().format("%m-%d %H:%M").to_string() });
     }
 
     pub(in crate::ui) fn poll_scan(&mut self, ctx: &egui::Context) {
@@ -203,11 +203,11 @@ impl RansomGuardApp {
             format!("{}完成：发现 {found} 个威胁，请处理", mode.label())
         };
         self.shared.lock().unwrap().log(format!(
-            "{msg}（遍历 {} 个文件，深度检查 {} 个，其中 {} 个未改动免读，用时 {:.1} 秒）",
+            "{msg}（遍历 {} 个文件，深度检查 {} 个，其中 {} 个未改动免读，用时 {}）",
             report.scanned,
             report.checked,
             report.cached,
-            report.elapsed.as_secs_f32()
+            crate::util::text::fmt_elapsed(report.elapsed.as_millis() as u64)
         ));
         if self.tab != Tab::Home {
             self.show_toast(msg, found > 0);
@@ -673,9 +673,9 @@ impl RansomGuardApp {
         let mode_label = f.mode.label();
         let pending: Vec<Detection> = r.detections.iter().filter(|d| !self.home.handled.contains_key(&d.path)).cloned().collect();
         let summary = format!(
-            "{mode_label} · 扫描 {} 个文件，用时 {:.1} 秒{}{}",
+            "{mode_label} · 扫描 {} 个文件，用时 {}{}{}",
             fmt_count(r.scanned),
-            r.elapsed.as_secs_f32(),
+            crate::util::text::fmt_elapsed(r.elapsed.as_millis() as u64),
             if r.cached > 0 { format!("（{} 个未改动文件已跳过）", fmt_count(r.cached)) } else { String::new() },
             if r.cancelled { " · 已手动停止，结果不完整" } else { "" }
         );

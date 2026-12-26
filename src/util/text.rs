@@ -1,5 +1,19 @@
 //! 文本工具 / Text helpers
 
+/// 耗时的中文写法：不到 1 秒、12 秒、3 分 05 秒、1 小时 02 分
+pub fn fmt_elapsed(ms: u64) -> String {
+    let s = ms / 1000;
+    if s == 0 {
+        if ms == 0 { "0 秒".into() } else { "不到 1 秒".into() }
+    } else if s < 60 {
+        format!("{s} 秒")
+    } else if s < 3600 {
+        format!("{} 分 {:02} 秒", s / 60, s % 60)
+    } else {
+        format!("{} 小时 {:02} 分", s / 3600, s % 3600 / 60)
+    }
+}
+
 /// 截断长文本（按字符，避免截断 UTF-8）
 pub fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
