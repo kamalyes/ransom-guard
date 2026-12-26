@@ -26,12 +26,6 @@ fn tor_browser(exe_l: &str) -> bool {
     exe_l.contains("tor browser") || exe_l.contains("torbrowser") || exe_l.contains("tor browser.app")
 }
 
-fn user_dir(exe_l: &str) -> bool {
-    ["\\temp\\", "\\appdata\\", "\\programdata\\", "\\users\\public\\", "/tmp/", "/private/tmp/", "/var/tmp/", "/users/shared/"]
-        .iter()
-        .any(|d| exe_l.contains(d))
-}
-
 /// `name`、`exe_l` 为小写进程名与路径；`remote` 为远端地址
 pub fn judge(name: &str, exe_l: &str, remote: &str, remote_port: u32) -> Option<Hit> {
     if !crate::util::net::is_public_ip(remote) {
@@ -43,7 +37,7 @@ pub fn judge(name: &str, exe_l: &str, remote: &str, remote_port: u32) -> Option<
     if tor_browser(exe_l) {
         return None;
     }
-    if matches!(name, "tor" | "tor.exe") && user_dir(exe_l) {
+    if matches!(name, "tor" | "tor.exe") && crate::util::file::user_writable_dir(exe_l) {
         return hit(Severity::High, "隐藏的 Tor 客户端外联", &["T1090.003"]);
     }
     if TOR_PORTS.contains(&remote_port) {

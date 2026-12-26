@@ -2,14 +2,10 @@
 //!
 //! 通过 PowerShell 调用 Microsoft.Update COM 接口扫描并安装可用软件更新（需管理员权限）。
 
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
 
 use crate::util::text::truncate;
 use crate::domain::{PatchInstall, PatchScan};
 
-use super::process::{system_root, CREATE_NO_WINDOW};
 
 const SCAN_SCRIPT: &str = r#"
 [Console]::OutputEncoding=[System.Text.Encoding]::UTF8;
@@ -69,27 +65,7 @@ try {
 "#;
 
 fn run_ps(script: &str) -> Result<String, String> {
-    let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let ps = if ps.exists() {
-        ps
-    } else {
-        PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-    };
-    let mut cmd = Command::new(ps);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
+    let out = crate::platform::powershell(script)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(

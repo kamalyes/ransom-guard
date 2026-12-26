@@ -329,19 +329,10 @@ pub fn recent_log_clears(minutes: u32) -> Result<Vec<crate::engine::detect::log_
     }
 }
 
-/// 不弹窗口地跑一段 PowerShell，返回标准输出
+/// 跑一段读事件日志的 PowerShell，返回标准输出（查不到事件时 Get-WinEvent 以 1 退出，不算失败）
 #[cfg(target_os = "windows")]
 fn powershell(script: &str) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-    let out = std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::platform::powershell(script).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 #[cfg(all(test, target_os = "windows"))]

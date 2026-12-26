@@ -76,6 +76,28 @@ const SHADY_DIRS: &[&str] = &[
     "\\appdata\\local\\temp\\", "\\windows\\temp\\", "\\users\\public\\", "\\downloads\\",
 ];
 
+/// 用户可写、正规软件很少从这里运行的目录：在 [`SHADY_DIRS`] 之外再算上 AppData / ProgramData / 回收站
+/// （Windows 木马最常见的落地点；用于注册表驻留点、隐藏网络工具等「本就少见」的场景）
+const USER_WRITABLE_DIRS: &[&str] = &[
+    "\\temp\\", "\\appdata\\", "\\programdata\\", "\\users\\public\\", "\\downloads\\", "\\$recycle.bin\\",
+    "/tmp/", "/private/tmp/", "/var/tmp/", "/users/shared/",
+];
+
+pub fn user_writable_dir(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    USER_WRITABLE_DIRS.iter().any(|d| low.contains(d)) || {
+        let win = low.replace('/', "\\");
+        USER_WRITABLE_DIRS.iter().filter(|d| d.starts_with('\\')).any(|d| win.contains(d))
+    }
+}
+
+/// 目录下的条目（按路径排序，结果稳定便于基线比对）；目录不存在或读不了时为空
+pub fn list_dir(dir: impl AsRef<Path>) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    out.sort();
+    out
+}
+
 /// 路径是否落在木马常见的落脚点：临时 / 共享 / 下载目录，或路径中有以 . 开头的隐藏目录（文件名本身不算）
 pub fn shady_location(path: &str) -> bool {
     let low = path.to_ascii_lowercase();
@@ -91,6 +113,17 @@ pub fn shady_location(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_dir_is_sorted_and_tolerates_missing() {
+        let dir = crate::util::testdir::TestDir::new("list-dir");
+        for name in ["b.plist", "a.plist", "c"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let names: Vec<String> = list_dir(&dir).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["a.plist", "b.plist", "c"]);
+        assert!(list_dir(dir.join("missing")).is_empty());
+    }
 
     #[test]
     fn sha256_matches_known_vector() {

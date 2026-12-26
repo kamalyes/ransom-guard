@@ -64,12 +64,8 @@ pub fn stream(mut on_change: impl FnMut(Vec<SensorUse>)) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn reg(args: &[&str]) -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-    let out = std::process::Command::new(root.join(r"System32\reg.exe"))
+    let out = crate::platform::system_tool("reg.exe")
         .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("启动 reg.exe 失败: {e}"))?;
     if out.status.success() {

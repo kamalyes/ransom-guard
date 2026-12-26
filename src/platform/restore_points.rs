@@ -108,10 +108,7 @@ const DATA_VOLUME: &str = "/System/Volumes/Data";
 #[cfg(target_os = "macos")]
 pub fn open(select: &dyn Fn(&Candidates) -> Vec<Source>) -> Result<Opened, String> {
     use std::process::Command;
-    extern "C" {
-        fn geteuid() -> u32;
-    }
-    if unsafe { geteuid() } != 0 {
+    if !crate::platform::is_root() {
         return Err("读取 APFS 本地快照需要 root（以 LaunchDaemon 安装时即具备）".into());
     }
     let out = Command::new("/usr/bin/tmutil")
@@ -169,10 +166,7 @@ const LIST_SCRIPT: &str = "$v=@{}; Get-CimInstance Win32_Volume | Where-Object {
 /// 枚举本机还原点，交给 `select` 挑选后打开（Windows 卷影无需挂载）
 #[cfg(target_os = "windows")]
 pub fn open(select: &dyn Fn(&Candidates) -> Vec<Source>) -> Result<Opened, String> {
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", LIST_SCRIPT])
-        .output()
-        .map_err(|e| format!("无法执行 PowerShell: {e}"))?;
+    let out = crate::platform::powershell(LIST_SCRIPT)?;
     let all: Vec<(SystemTime, Source)> = parse_shadow_list(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
         .map(|s| (s.created, s))
@@ -232,10 +226,7 @@ pub fn create(sample: Option<&str>) -> Result<String, String> {
         let script = format!(
             "$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{{Volume='{volume}';Context='ClientAccessible'}}; \"$($r.ReturnValue)|$($r.ShadowID)\""
         );
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .map_err(|e| format!("无法执行 PowerShell: {e}"))?;
+        let out = crate::platform::powershell(&script)?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let mut parts = text
             .rsplit_once('|')

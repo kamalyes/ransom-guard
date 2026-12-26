@@ -87,15 +87,6 @@ pub fn protect_targets() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn is_root() -> bool {
-    std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "macos")]
 fn chflags(flag: &str, path: &std::path::Path) -> Result<(), String> {
     let out = std::process::Command::new("/usr/bin/chflags")
         .arg("-R")
@@ -122,7 +113,7 @@ pub fn apply_protection() -> Result<String, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let preferred = if is_root() { "schg" } else { "uchg" };
+        let preferred = if crate::platform::is_root() { "schg" } else { "uchg" };
         let mut applied = Vec::new();
         for t in &targets {
             match chflags(preferred, t) {

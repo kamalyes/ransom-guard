@@ -10,16 +10,12 @@
 //! - 用户 / 空闲唤醒 / 网络包与累计计数 / 能耗：Windows 无低开销的按进程接口，保持 null（界面显示 —）
 
 use std::collections::HashMap;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::util::text::truncate;
 use crate::domain::{EventInfo, ServiceInfo, Snapshot};
 
-use super::process::{system_root, CREATE_NO_WINDOW};
 
 /// 服务 / 7045 事件 / GPU 采样较重，低频刷新，避免每 2 秒阻塞采集
 const HEAVY_REFRESH: Duration = Duration::from_secs(15);
@@ -68,27 +64,8 @@ pub fn collect_snapshot() -> Result<Snapshot, String> {
                 .unwrap_or(true)
         })
         .unwrap_or(true);
-    let ps = system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let ps = if ps.exists() {
-        ps
-    } else {
-        PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-    };
-    let mut cmd = Command::new(ps);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.env("RG_HEAVY", if heavy { "1" } else { "0" });
-    let out = cmd
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            PS_SCRIPT,
-        ])
-        .output()
-        .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
+    let script = format!("$env:RG_HEAVY='{}'; {PS_SCRIPT}", if heavy { "1" } else { "0" });
+    let out = crate::platform::powershell(&script)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(

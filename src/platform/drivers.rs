@@ -20,7 +20,7 @@ mod imp {
             return Vec::new();
         }
         let n = (needed as usize / std::mem::size_of::<usize>()).min(bases.len());
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let root = crate::platform::windows_dir().to_string_lossy().into_owned();
         let mut out = Vec::new();
         for base in &bases[..n] {
             let mut buf = vec![0u16; 1024];

@@ -75,11 +75,7 @@ fn number(v: &str) -> Option<u32> {
 
 #[cfg(target_os = "windows")]
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let mut cmd = std::process::Command::new(format!(r"{root}\System32\{program}"));
-    cmd.args(args);
-    crate::platform::no_console_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("{program}: {e}"))?;
+    let out = crate::platform::system_tool(program).args(args).output().map_err(|e| format!("{program}: {e}"))?;
     if !out.status.success() {
         return Err(format!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }

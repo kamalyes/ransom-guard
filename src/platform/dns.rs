@@ -8,12 +8,8 @@
 pub fn enable_logging() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-        let out = std::process::Command::new(root.join(r"System32\wevtutil.exe"))
+        let out = crate::platform::system_tool("wevtutil.exe")
             .args(["sl", "Microsoft-Windows-DNS-Client/Operational", "/e:true"])
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("启动 wevtutil 失败: {e}"))?;
         if out.status.success() {
@@ -32,20 +28,13 @@ pub fn enable_logging() -> Result<(), String> {
 pub fn recent_queries(minutes: u32) -> Result<Vec<crate::engine::detect::dns_threat::DnsQuery>, String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let script = format!(
             "$ErrorActionPreference='SilentlyContinue'; $since=(Get-Date).AddMinutes(-{minutes}); \
              Get-WinEvent -FilterHashtable @{{LogName='Microsoft-Windows-DNS-Client/Operational';Id=3008;StartTime=$since}} -MaxEvents 20000 | \
              ForEach-Object {{ @($_.ProcessId,$_.Properties[3].Value,$_.Properties[0].Value) -join [char]9 }}"
         );
-        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-        let out = std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
+        // 查不到事件时 Get-WinEvent 以 1 退出，不算失败
+        let out = crate::platform::powershell(&script)?;
         Ok(crate::engine::detect::dns_threat::parse_windows(&String::from_utf8_lossy(&out.stdout)))
     }
     #[cfg(not(target_os = "windows"))]

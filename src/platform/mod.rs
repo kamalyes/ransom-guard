@@ -60,6 +60,51 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     out.map(|_| ())
 }
 
+/// 当前进程是否以 root 运行（macOS / Linux；以 LaunchDaemon 安装的守护进程即是）
+#[cfg(unix)]
+pub fn is_root() -> bool {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid 无参数、不会失败
+    unsafe { geteuid() == 0 }
+}
+
+/// Windows 目录（%SystemRoot%）；环境变量缺失或被改成相对路径时回落到 C:\Windows
+pub fn windows_dir() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| r"C:\Windows".into())
+}
+
+/// Windows 系统目录下的路径（%SystemRoot%\System32\…）
+pub fn system32(rel: &str) -> std::path::PathBuf {
+    windows_dir().join("System32").join(rel)
+}
+
+/// 系统自带工具：按 [`system32`] 绝对路径启动（不走 PATH，防同名程序劫持），不弹控制台窗口
+pub fn system_tool(rel: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(system32(rel));
+    no_console_window(&mut cmd);
+    cmd
+}
+
+/// 运行一段 PowerShell：系统自带 5.1（绝对路径，不走 PATH）、不弹窗口、跳过配置文件与执行策略、不读标准输入。
+/// 返回原始输出，由调用方决定退出码非 0 算不算失败（如 Get-WinEvent 查不到事件也会以 1 退出）；非 Windows 返回错误
+pub fn powershell(script: &str) -> Result<std::process::Output, String> {
+    #[cfg(target_os = "windows")]
+    {
+        system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("启动 PowerShell 失败: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = script;
+        Err("PowerShell 仅在 Windows 上可用".into())
+    }
+}
+
 /// 子进程不弹控制台窗口（Windows 设置 CREATE_NO_WINDOW，其它平台无操作）
 pub fn no_console_window(cmd: &mut std::process::Command) {
     #[cfg(target_os = "windows")]
@@ -130,9 +175,7 @@ fn user_homes() -> Vec<std::path::PathBuf> {
     } else {
         "/home".into()
     };
-    let mut homes: Vec<std::path::PathBuf> = std::fs::read_dir(&base)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
-        .unwrap_or_default();
+    let mut homes: Vec<std::path::PathBuf> = crate::util::file::list_dir(&base).into_iter().filter(|p| p.is_dir()).collect();
     let me = paths::home_dir();
     if !homes.contains(&me) {
         homes.push(me);
@@ -153,12 +196,8 @@ fn wifi_security() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let out = std::process::Command::new(format!(r"{root}\System32\netsh.exe"))
+        let out = system_tool("netsh.exe")
             .args(["wlan", "show", "interfaces"])
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         crate::engine::detect::wifi::parse_netsh(&String::from_utf8_lossy(&out.stdout)).map(String::from)
@@ -229,8 +268,7 @@ fn browser_extensions() -> Vec<crate::domain::BrowserExtension> {
 /// hosts 文件路径
 pub fn hosts_path() -> std::path::PathBuf {
     if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-        root.join(r"System32\drivers\etc\hosts")
+        system32(r"drivers\etc\hosts")
     } else {
         std::path::PathBuf::from("/etc/hosts")
     }

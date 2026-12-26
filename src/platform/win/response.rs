@@ -3,14 +3,14 @@
 use crate::engine::respond::guard;
 use crate::util::text::truncate;
 
-use super::process::quiet_command;
+use crate::platform::system_tool;
 
 pub fn block_ip(ip: &str) -> Result<String, String> {
     let ip = guard::validate_ip(ip)?;
     let rule_name = guard::firewall_rule_name(&ip);
     let rule_arg = format!("name={rule_name}");
     let ip_arg = format!("remoteip={ip}");
-    let output = quiet_command("netsh.exe")
+    let output = system_tool("netsh.exe")
         .args([
             "advfirewall",
             "firewall",
@@ -44,16 +44,8 @@ pub fn unshare_path(path: &str) -> Result<String, String> {
     let script = format!(
         "$p='{escaped}'; $s=@(Get-SmbShare | Where-Object {{ $_.Path -and ($p -eq $_.Path -or $p.StartsWith($_.Path.TrimEnd('\\') + '\\')) }}); if ($s.Count -eq 0) {{ 'NO_SHARE' }} else {{ $s | ForEach-Object {{ Remove-SmbShare -Name $_.Name -Force; 'REMOVED:' + $_.Name }} }}"
     );
-    let out = quiet_command("powershell.exe")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script.as_str(),
-        ])
-        .output()
-        .map_err(|e| format!("执行 PowerShell 取消共享失败: {e}"))?;
+    // PowerShell 在 System32\WindowsPowerShell\v1.0 下，不能按 System32\powershell.exe 找
+    let out = crate::platform::powershell(&script).map_err(|e| format!("执行 PowerShell 取消共享失败: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if out.status.success() && stdout.contains("NO_SHARE") {
         return Ok(format!(
@@ -84,7 +76,8 @@ pub fn reveal_path(path: &str) -> Result<String, String> {
         return Err("缺少路径信息".into());
     }
     let arg = format!("/select,{}", raw);
-    quiet_command("explorer.exe")
+    // 资源管理器在 Windows 目录下，不在 System32
+    std::process::Command::new(crate::platform::windows_dir().join("explorer.exe"))
         .arg(arg)
         .spawn()
         .map_err(|e| format!("打开位置失败: {e}"))?;
@@ -96,7 +89,7 @@ pub fn unblock_ip(ip: &str) -> Result<String, String> {
     let ip = guard::validate_ip(ip)?;
     let rule_name = guard::firewall_rule_name(&ip);
     let rule_arg = format!("name={rule_name}");
-    let output = quiet_command("netsh.exe")
+    let output = system_tool("netsh.exe")
         .args([
             "advfirewall",
             "firewall",

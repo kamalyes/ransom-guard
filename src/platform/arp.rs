@@ -10,27 +10,16 @@ use crate::engine::detect::arp_spoof::{self, ArpEntry};
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::platform::no_console_window(&mut cmd);
     let out = cmd.output().map_err(|e| format!("启动 {program} 失败: {e}"))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-#[cfg(target_os = "windows")]
-fn system32(exe: &str) -> String {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    format!(r"{root}\System32\{exe}")
 }
 
 /// 当前 ARP 表
 pub fn table() -> Result<Vec<ArpEntry>, String> {
     #[cfg(target_os = "windows")]
     {
-        run(&system32("arp.exe"), &["-a"]).map(|t| arp_spoof::parse_windows(&t))
+        run(&crate::platform::system32("arp.exe").to_string_lossy(), &["-a"]).map(|t| arp_spoof::parse_windows(&t))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -59,7 +48,7 @@ pub fn parse_route_print(text: &str) -> Option<String> {
 pub fn default_gateway() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        run(&system32("route.exe"), &["print", "-4", "0.0.0.0"]).ok().and_then(|t| parse_route_print(&t))
+        run(&crate::platform::system32("route.exe").to_string_lossy(), &["print", "-4", "0.0.0.0"]).ok().and_then(|t| parse_route_print(&t))
     }
     #[cfg(not(target_os = "windows"))]
     {

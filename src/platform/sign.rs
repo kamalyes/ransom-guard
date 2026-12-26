@@ -11,10 +11,7 @@ pub fn verify_signature(path: &Path) -> Option<bool> {
     let script = format!(
         "try {{ (Get-AuthenticodeSignature -LiteralPath '{escaped}').Status }} catch {{ 'UnknownError' }}"
     );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .ok()?;
+    let out = crate::platform::powershell(&script).ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() {
         return None;

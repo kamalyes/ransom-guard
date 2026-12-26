@@ -1,9 +1,6 @@
 //! Windows 进程身份与存活 / Windows process identity and liveness
 
 use std::collections::HashSet;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use crate::engine::respond::guard;
@@ -21,25 +18,6 @@ extern "system" {
 fn suspended_pids() -> &'static Mutex<HashSet<u32>> {
     static SET: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// CREATE_NO_WINDOW：避免弹窗闪烁，也防止恶意程序抢焦点
-pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Windows 系统目录：优先取 %SystemRoot%，避免依赖 PATH
-pub(super) fn system_root() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-}
-
-/// 使用绝对路径创建系统工具命令并隐藏控制台窗口
-pub(super) fn quiet_command(tool: &str) -> Command {
-    let exe = system_root().join("System32").join(tool);
-    let mut cmd = Command::new(exe);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
 }
 
 /// 校验 PID 当前镜像路径是否与检测时一致，避免 PID 复用导致误杀
@@ -79,7 +57,7 @@ pub fn kill_process(pid: u32, expected_exe: Option<&str>) -> Result<String, Stri
     guard::ensure_killable(pid, expected_exe)?;
     verify_process_image(pid, expected_exe)?;
     let pid_s = pid.to_string();
-    let output = quiet_command("taskkill.exe")
+    let output = crate::platform::system_tool("taskkill.exe")
         .args(["/F", "/T", "/PID", pid_s.as_str()])
         .output()
         .map_err(|e| format!("执行 taskkill 失败: {e}"))?;
@@ -219,10 +197,9 @@ pub fn process_alive(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
-    fn system_root_is_absolute() {
-        assert!(system_root().is_absolute());
+    fn system_paths_are_absolute() {
+        assert!(crate::platform::windows_dir().is_absolute());
+        assert!(crate::platform::system32("reg.exe").ends_with(r"System32\reg.exe"));
     }
 }
