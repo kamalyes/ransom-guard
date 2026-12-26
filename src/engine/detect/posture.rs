@@ -508,7 +508,8 @@ mod tests {
     /// 判定分支与 CONDITIONS 一一对应：漏登记会让策略加载失败，漏分支会让检查项永不触发
     #[test]
     fn conditions_match_eval_arms() {
-        let src = include_str!("posture.rs");
+        // Windows 检出可能是 CRLF，先统一换行再按 "\n}\n" 找函数结尾
+        let src = include_str!("posture.rs").replace("\r\n", "\n");
         let start = src.find("fn eval_condition(").unwrap();
         let end = start + src[start..].find("\n}\n").unwrap();
         let mut arms: Vec<&str> = Vec::new();
