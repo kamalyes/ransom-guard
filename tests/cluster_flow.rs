@@ -6,7 +6,7 @@ use std::time::Duration;
 use ransom_guard::agent::{self, AgentOptions};
 use ransom_guard::controlapi::{self, ControlOptions};
 use ransom_guard::master::{self, state::SharedState};
-use ransom_guard::protocol::*;
+use ransom_guard::domain::protocol::*;
 use tokio::net::TcpListener;
 
 async fn wait_tcp(addr: std::net::SocketAddr) {
@@ -29,7 +29,7 @@ where
         if let Some(a) = &auth {
             headers.push(("Authorization", a.as_str()));
         }
-        let resp = ransom_guard::core::http::get(&url, &headers, 2 * 1024 * 1024)
+        let resp = ransom_guard::services::http::get(&url, &headers, 2 * 1024 * 1024)
             .map_err(|e| format!("transport: {e}"))?;
         if resp.status >= 400 {
             return Err(format!("HTTP {}", resp.status));
@@ -50,7 +50,7 @@ where
         if let Some(a) = &auth {
             headers.push(("Authorization", a.as_str()));
         }
-        let resp = ransom_guard::core::http::post_json(&url, &headers, &body, 2 * 1024 * 1024)
+        let resp = ransom_guard::services::http::post_json(&url, &headers, &body, 2 * 1024 * 1024)
             .map_err(|e| format!("post: {e}"))?;
         if resp.status >= 400 {
             return Err(format!("HTTP {}", resp.status));

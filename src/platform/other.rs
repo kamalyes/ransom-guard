@@ -1,7 +1,7 @@
 //! 其它平台降级实现 / Fallback implementation for other platforms
 
-use crate::core::respond::guard;
-use crate::model::{Snapshot, SystemPosture};
+use crate::engine::respond::guard;
+use crate::domain::{Snapshot, SystemPosture};
 
 pub fn platform_name() -> &'static str {
     "other"
@@ -55,11 +55,11 @@ pub fn reveal_path(_path: &str) -> Result<String, String> {
     Err("当前平台不支持打开位置".into())
 }
 
-pub fn scan_patches() -> Result<crate::model::PatchScan, String> {
+pub fn scan_patches() -> Result<crate::domain::PatchScan, String> {
     Err("当前平台不支持自动打补丁".into())
 }
 
-pub fn install_patches() -> Result<crate::model::PatchInstall, String> {
+pub fn install_patches() -> Result<crate::domain::PatchInstall, String> {
     Err("当前平台不支持自动打补丁".into())
 }
 
@@ -76,7 +76,7 @@ pub fn process_identity(_pid: u32) -> Option<(String, String)> {
 }
 
 /// 读取代码签名（仅 macOS 支持，其他平台返回 None）
-pub fn inspect_code_signature(_path: &str) -> Option<crate::model::CodeSignature> {
+pub fn inspect_code_signature(_path: &str) -> Option<crate::domain::CodeSignature> {
     None
 }
 
@@ -109,11 +109,11 @@ pub fn minifilter_reload() -> Result<String, String> {
 }
 
 pub fn start_minifilter_events(
-    _shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>,
+    _shared: std::sync::Arc<std::sync::Mutex<crate::engine::state::Shared>>,
 ) {
 }
 
-pub fn disable_persistence(_service: &crate::model::ServiceInfo) -> Result<String, String> {
+pub fn disable_persistence(_service: &crate::domain::ServiceInfo) -> Result<String, String> {
     Err("当前平台不支持持久化项处置".into())
 }
 

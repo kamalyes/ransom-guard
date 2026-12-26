@@ -1,0 +1,176 @@
+//! 每帧界面数据快照 / Per-frame UI data snapshot
+
+#[allow(unused_imports)]
+use crate::ui::*;
+
+/// 从共享状态克隆出的只读 UI 数据，避免渲染时长时间持锁
+pub(in crate::ui) struct Data {
+    pub(in crate::ui) alerts: Vec<Alert>,
+    pub(in crate::ui) procs: Vec<ProcInfo>,
+    pub(in crate::ui) activities: Vec<ProcActivity>,
+    pub(in crate::ui) conns: Vec<ConnInfo>,
+    pub(in crate::ui) danger: HashMap<u32, String>,
+    pub(in crate::ui) risk: u8,
+    pub(in crate::ui) history: Vec<u8>,
+    pub(in crate::ui) scan_count: u64,
+    pub(in crate::ui) file_rate: usize,
+    pub(in crate::ui) file_total: u64,
+    pub(in crate::ui) file_suspicious: u64,
+    pub(in crate::ui) last_file_hit: String,
+    pub(in crate::ui) auto_log: Vec<String>,
+    pub(in crate::ui) unacked: usize,
+    pub(in crate::ui) blacklist: Vec<String>,
+    pub(in crate::ui) demo: bool,
+    pub(in crate::ui) collect_error: String,
+    pub(in crate::ui) collect_warning: String,
+    pub(in crate::ui) watcher_status: String,
+    pub(in crate::ui) canary_count: usize,
+    pub(in crate::ui) canaries: Vec<CanaryInfo>,
+    pub(in crate::ui) checks: Vec<CheckItem>,
+    pub(in crate::ui) posture: Option<SystemPosture>,
+    pub(in crate::ui) posture_at: String,
+    pub(in crate::ui) posture_error: String,
+    pub(in crate::ui) patch_status: PatchStatus,
+    pub(in crate::ui) flow_chains: Vec<FlowChain>,
+    pub(in crate::ui) decisions: Vec<Decision>,
+    pub(in crate::ui) intel_updated_at: String,
+    pub(in crate::ui) intel_source_label: String,
+    pub(in crate::ui) intel_ips: usize,
+    pub(in crate::ui) intel_domains: usize,
+    pub(in crate::ui) intel_urls: usize,
+    pub(in crate::ui) intel_hashes: usize,
+    pub(in crate::ui) intel_sources: Vec<intel::SourceStatus>,
+    pub(in crate::ui) intel_scan: Option<crate::engine::scan::intel_scan::LocalIntelReport>,
+    pub(in crate::ui) intel_scan_running: bool,
+    /// 进程行为画像（按需采集）
+    pub(in crate::ui) behavior: Option<ProcBehavior>,
+    pub(in crate::ui) behavior_running: bool,
+    /// 本地病毒库与扫描状态
+    pub(in crate::ui) virus: VirusDb,
+    pub(in crate::ui) virus_hits: Vec<VirusHit>,
+    pub(in crate::ui) virus_message: String,
+    /// 保险箱托管业务运行状态与最近操作提示
+    pub(in crate::ui) vault_states: Vec<VaultServiceState>,
+    pub(in crate::ui) vault_message: String,
+    /// 内存取证提取到的疑似密钥与最近一次提取提示
+    pub(in crate::ui) key_findings: Vec<KeyFinding>,
+    pub(in crate::ui) key_message: String,
+    /// 用密钥试解成功（通过明文结构校验）的密文文件与提示
+    pub(in crate::ui) recoveries: Vec<RecoveryResult>,
+    pub(in crate::ui) recovery_message: String,
+    /// 已知明文 / keystream 复用分析结果
+    pub(in crate::ui) ks_message: String,
+    pub(in crate::ui) ks_hits: Vec<crate::domain::ReuseHit>,
+    pub(in crate::ui) ks_ecb_hits: Vec<crate::domain::EcbHit>,
+    pub(in crate::ui) ks_iv_hits: Vec<crate::domain::IvHit>,
+    /// 勒索家族识别结果
+    pub(in crate::ui) family_message: String,
+    pub(in crate::ui) family_candidates: Vec<FamilyCandidate>,
+    /// 备份与快照检查结果
+    pub(in crate::ui) backup_message: String,
+    pub(in crate::ui) backup_items: Vec<crate::domain::SnapshotItem>,
+    pub(in crate::ui) backup_clouds: Vec<crate::domain::CloudHint>,
+    /// DLL 劫持 / proxy DLL 检测结果
+    pub(in crate::ui) dllhijack_message: String,
+    pub(in crate::ui) dllhijack_findings: Vec<DllFinding>,
+    pub(in crate::ui) dllhijack_scanned: usize,
+    /// 系统安全审计（登录 / 开机 / 失败登录）
+    pub(in crate::ui) sysaudit: Option<SysAuditReport>,
+    pub(in crate::ui) sysaudit_message: String,
+    pub(in crate::ui) sysaudit_running: bool,
+    /// C3RB3R 应急恢复与证据封存结果
+    pub(in crate::ui) rescue_message: String,
+    pub(in crate::ui) rescue_footer: Option<crate::domain::RescueFooterReport>,
+    pub(in crate::ui) rescue_decrypt: Option<crate::domain::RescueDecryptReport>,
+    pub(in crate::ui) rescue_scan: Option<crate::domain::RescueKeyScanReport>,
+    pub(in crate::ui) seal_report: Option<crate::domain::SealReport>,
+    pub(in crate::ui) seal_verify: Option<crate::domain::SealVerifyReport>,
+    pub(in crate::ui) indicator_report: Option<crate::domain::IndicatorReport>,
+    /// ESF 原生 helper 连接与运行状态
+    pub(in crate::ui) esf_native_status: String,
+}
+
+impl RansomGuardApp {
+    pub(in crate::ui) fn snapshot(&self) -> Data {
+        let g = self.shared.lock().unwrap();
+        let t = self.tasks.lock().unwrap();
+        let unacked = g
+            .alerts
+            .iter()
+            .filter(|a| !a.acknowledged && (a.severity == Severity::Critical || a.severity == Severity::High))
+            .count();
+        Data {
+            alerts: g.alerts.clone(),
+            procs: g.procs.clone(),
+            activities: g.activities.clone(),
+            conns: g.conns.clone(),
+            danger: g.danger_reason.clone(),
+            risk: g.risk,
+            history: g.history.clone(),
+            scan_count: g.scan_count,
+            file_rate: g.file_rate,
+            file_total: g.file_total,
+            file_suspicious: g.file_suspicious,
+            last_file_hit: g.last_file_hit.clone(),
+            auto_log: g.auto_log.clone(),
+            unacked,
+            blacklist: g.settings.blacklist.clone(),
+            demo: g.settings.demo,
+            collect_error: g.collect_error.clone(),
+            collect_warning: g.collect_warning.clone(),
+            watcher_status: g.watcher_status.clone(),
+            canary_count: g.canary_count,
+            canaries: g.canaries.clone(),
+            checks: g.checks.clone(),
+            posture: g.posture.clone(),
+            posture_at: g.posture_at.clone(),
+            posture_error: g.posture_error.clone(),
+            patch_status: g.patch_status.clone(),
+            flow_chains: g.flow_chains.clone(),
+            decisions: g.decisions.clone(),
+            intel_updated_at: g.intel.updated_at.clone(),
+            intel_source_label: g.intel.source.clone(),
+            intel_ips: g.intel.ips.len(),
+            intel_domains: g.intel.domains.len(),
+            intel_urls: g.intel.urls.len(),
+            intel_hashes: g.intel.sha256.len(),
+            intel_sources: g.intel.sources.clone(),
+            intel_scan: g.intel_scan.clone(),
+            intel_scan_running: g.intel_scan_running,
+            behavior: t.behavior.clone(),
+            behavior_running: t.behavior_running,
+            virus: g.virus.clone(),
+            virus_hits: g.virus_hits.clone(),
+            virus_message: t.virus_message.clone(),
+            vault_states: g.vault_states.clone(),
+            vault_message: g.vault_message.clone(),
+            key_findings: g.key_findings.clone(),
+            key_message: g.key_message.clone(),
+            recoveries: g.recoveries.clone(),
+            recovery_message: g.recovery_message.clone(),
+            ks_message: g.ks_message.clone(),
+            ks_hits: g.ks_hits.clone(),
+            ks_ecb_hits: g.ks_ecb_hits.clone(),
+            ks_iv_hits: g.ks_iv_hits.clone(),
+            family_message: g.family_message.clone(),
+            family_candidates: g.family_candidates.clone(),
+            backup_message: g.backup_message.clone(),
+            backup_items: g.backup_items.clone(),
+            backup_clouds: g.backup_clouds.clone(),
+            dllhijack_message: g.dllhijack_message.clone(),
+            dllhijack_findings: g.dllhijack_findings.clone(),
+            dllhijack_scanned: g.dllhijack_scanned,
+            sysaudit: t.sysaudit.clone(),
+            sysaudit_message: t.sysaudit_message.clone(),
+            sysaudit_running: t.sysaudit_running,
+            rescue_message: t.rescue_message.clone(),
+            rescue_footer: t.rescue_footer.clone(),
+            rescue_decrypt: t.rescue_decrypt.clone(),
+            rescue_scan: t.rescue_scan.clone(),
+            seal_report: t.seal_report.clone(),
+            seal_verify: t.seal_verify.clone(),
+            indicator_report: t.indicator_report.clone(),
+            esf_native_status: g.esf_native_status.clone(),
+        }
+    }
+}

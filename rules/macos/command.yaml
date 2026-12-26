@@ -52,3 +52,35 @@ command_rules:
     title: "osascript 执行 Shell 脚本"
     severity: medium
     attack: ["T1059.002"]
+  - pattern: "dyld_insert_libraries="
+    title: "DYLD 动态库注入"
+    severity: high
+    attack: ["T1574.006"]
+  - pattern: "launchctl setenv dyld_"
+    title: "全局注入 DYLD 环境变量"
+    severity: critical
+    attack: ["T1574.006"]
+  - pattern: "/dev/tcp/"
+    title: "反弹 Shell（bash /dev/tcp）"
+    severity: critical
+    attack: ["T1059.004"]
+  - pattern: "nc -e /bin/"
+    title: "反弹 Shell（nc -e）"
+    severity: critical
+    attack: ["T1059.004"]
+  - pattern: "ncat -e /bin/"
+    title: "反弹 Shell（ncat -e）"
+    severity: critical
+    attack: ["T1059.004"]
+  - pattern: "exec:/bin/"
+    title: "反弹 Shell（socat exec）"
+    severity: critical
+    attack: ["T1059.004"]
+  - pattern: "pty.spawn("
+    title: "反弹 Shell（python pty）"
+    severity: high
+    attack: ["T1059.006"]
+  - pattern: "log erase --all"
+    title: "清空系统统一日志"
+    severity: high
+    attack: ["T1070.002"]

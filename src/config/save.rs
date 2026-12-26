@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::config::paths::config_path;
 use crate::config::sanitize::sanitize_settings;
-use crate::model::Settings;
+use crate::domain::Settings;
 
 /// 原子写入：先写临时文件再重命名，避免断电/崩溃导致配置损坏
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {

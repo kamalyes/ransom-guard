@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tonic::transport::Channel;
 
-use crate::protocol::control_service_client::ControlServiceClient;
+use crate::domain::protocol::control_service_client::ControlServiceClient;
 use crate::security::tls::{self, TlsAcceptor, TlsClientOptions, TlsServerOptions};
 
 #[derive(Clone)]

@@ -5,9 +5,33 @@
 //! - `mac/`：ps/lsof 采集 + libproc 身份校验 + kill/route 黑洞封禁
 //! - `other.rs`：其它平台降级实现（仅演示与 UI 预览）
 
-use crate::model::{CodeSignature, Snapshot, SystemPosture};
+use crate::domain::{CodeSignature, Snapshot, SystemPosture};
 
 pub mod autostart;
+pub mod backup;
+pub mod dump;
+pub mod memory;
+pub mod fs;
+pub mod installer;
+pub mod keepalive;
+pub mod logins;
+pub mod arp;
+pub mod clipboard;
+pub mod usb_hid;
+pub mod startup;
+pub mod tcc;
+pub mod drivers;
+pub mod dns;
+pub mod sensors;
+pub mod machine;
+pub mod notify;
+pub mod paths;
+pub mod origin;
+pub mod procinfo;
+pub mod proc_audit;
+pub mod restore_points;
+pub mod sign;
+pub mod tamper;
 
 #[cfg(target_os = "windows")]
 mod win;
@@ -22,6 +46,50 @@ use win as imp;
 use mac as imp;
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 use other as imp;
+
+/// 用系统默认程序打开网址（浏览器）
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let out = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let out = std::process::Command::new("xdg-open").arg(url).spawn();
+    out.map(|_| ())
+}
+
+/// 子进程不弹控制台窗口（Windows 设置 CREATE_NO_WINDOW，其它平台无操作）
+pub fn no_console_window(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
+/// 拉起一个约 30 秒后自行退出的无害子进程，用于自检挂起 / 恢复 / 结束链路
+pub fn spawn_idle_child() -> std::io::Result<std::process::Child> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "ping -n 30 127.0.0.1 > NUL"]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", "sleep 30"]);
+        c
+    };
+    cmd.spawn()
+}
+
+/// 是否支持原生 EndpointSecurity 客户端（仅 macOS）
+pub const HAS_NATIVE_ESF: bool = cfg!(target_os = "macos");
 
 /// 当前运行平台标识，用于 UI 展示与日志
 pub fn platform_name() -> &'static str {
@@ -44,7 +112,133 @@ pub fn collect_snapshot() -> Result<Snapshot, String> {
 
 /// 采集主机安全基线（补丁 / 暴露面 / 防护状态），由采集服务低频缓存
 pub fn collect_posture() -> Result<SystemPosture, String> {
-    imp::collect_posture()
+    imp::collect_posture().map(|mut p| {
+        p.hosts_entries = read_hosts();
+        p.browser_extensions = browser_extensions();
+        p.browser_start_pages = browser_start_pages();
+        p.wifi_security = wifi_security();
+        p
+    })
+}
+
+/// 各用户主目录（以 root / SYSTEM 运行时也能覆盖登录用户）
+fn user_homes() -> Vec<std::path::PathBuf> {
+    let base = if cfg!(windows) {
+        std::path::PathBuf::from(std::env::var_os("SystemDrive").map(|d| format!("{}\\Users", d.to_string_lossy())).unwrap_or_else(|| r"C:\Users".into()))
+    } else if cfg!(target_os = "macos") {
+        "/Users".into()
+    } else {
+        "/home".into()
+    };
+    let mut homes: Vec<std::path::PathBuf> = std::fs::read_dir(&base)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .unwrap_or_default();
+    let me = paths::home_dir();
+    if !homes.contains(&me) {
+        homes.push(me);
+    }
+    homes
+}
+
+/// 当前连接的 Wi-Fi 加密方式
+fn wifi_security() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/system_profiler").args(["SPAirPortDataType", "-json"]).output().ok()?;
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        j.get("SPAirPortDataType")?.as_array()?.iter().flat_map(|x| x.get("spairport_airport_interfaces").and_then(|v| v.as_array()).cloned().unwrap_or_default()).find_map(|i| {
+            let mode = i.pointer("/spairport_current_network_information/spairport_security_mode")?.as_str()?;
+            crate::engine::detect::wifi::normalize_macos(mode).map(String::from)
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let out = std::process::Command::new(format!(r"{root}\System32\netsh.exe"))
+            .args(["wlan", "show", "interfaces"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        crate::engine::detect::wifi::parse_netsh(&String::from_utf8_lossy(&out.stdout)).map(String::from)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Chromium 系浏览器的用户数据目录（相对用户主目录）
+fn chromium_roots() -> &'static [(&'static str, &'static str)] {
+    if cfg!(windows) {
+        &[("Chrome", r"AppData\Local\Google\Chrome\User Data"), ("Edge", r"AppData\Local\Microsoft\Edge\User Data"), ("Brave", r"AppData\Local\BraveSoftware\Brave-Browser\User Data")]
+    } else if cfg!(target_os = "macos") {
+        &[("Chrome", "Library/Application Support/Google/Chrome"), ("Edge", "Library/Application Support/Microsoft Edge"), ("Brave", "Library/Application Support/BraveSoftware/Brave-Browser"), ("Chromium", "Library/Application Support/Chromium")]
+    } else {
+        &[("Chrome", ".config/google-chrome"), ("Edge", ".config/microsoft-edge"), ("Brave", ".config/BraveSoftware/Brave-Browser"), ("Chromium", ".config/chromium")]
+    }
+}
+
+/// 各浏览器配置（Default / Profile N）的主页、启动页与默认搜索
+fn browser_start_pages() -> Vec<crate::domain::BrowserStartPage> {
+    let mut out: Vec<crate::domain::BrowserStartPage> = Vec::new();
+    for home in user_homes() {
+        for (browser, rel) in chromium_roots() {
+            let Ok(profiles) = std::fs::read_dir(home.join(rel)) else { continue };
+            for profile in profiles.flatten().map(|e| e.path()) {
+                let Ok(raw) = std::fs::read(profile.join("Preferences")) else { continue };
+                let Ok(json) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
+                for p in crate::engine::detect::browser_hijack::parse_preferences(browser, &json) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 扫描 Chromium 系浏览器各配置下已安装的扩展（每个扩展取一个版本目录）
+fn browser_extensions() -> Vec<crate::domain::BrowserExtension> {
+    let mut out = Vec::new();
+    for home in user_homes() {
+        for (browser, rel) in chromium_roots() {
+            let Ok(profiles) = std::fs::read_dir(home.join(rel)) else { continue };
+            for profile in profiles.flatten().map(|e| e.path()) {
+                let Ok(exts) = std::fs::read_dir(profile.join("Extensions")) else { continue };
+                for ext in exts.flatten() {
+                    let id = ext.file_name().to_string_lossy().into_owned();
+                    let Some(ver) = std::fs::read_dir(ext.path()).ok().and_then(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).max()) else { continue };
+                    if let Some(e) = crate::engine::detect::browser_ext::read_manifest(browser, &id, &ver) {
+                        if !out.iter().any(|o: &crate::domain::BrowserExtension| o.browser == e.browser && o.id == e.id) {
+                            out.push(e);
+                        }
+                    }
+                    if out.len() >= 500 {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// hosts 文件路径
+pub fn hosts_path() -> std::path::PathBuf {
+    if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+        root.join(r"System32\drivers\etc\hosts")
+    } else {
+        std::path::PathBuf::from("/etc/hosts")
+    }
+}
+
+fn read_hosts() -> Vec<crate::domain::HostsEntry> {
+    let bytes = std::fs::read(hosts_path()).unwrap_or_default();
+    crate::engine::detect::hosts::parse(&String::from_utf8_lossy(&bytes[..bytes.len().min(2 * 1024 * 1024)]))
 }
 
 /// 安全结束进程：先校验受保护进程、再校验 PID 当前镜像路径，避免误杀与 PID 复用
@@ -88,18 +282,37 @@ pub fn reveal_path(path: &str) -> Result<String, String> {
 }
 
 /// 扫描当前系统可用补丁 / 更新
-pub fn scan_patches() -> Result<crate::model::PatchScan, String> {
+pub fn scan_patches() -> Result<crate::domain::PatchScan, String> {
     imp::scan_patches()
 }
 
 /// 安装当前系统全部可用补丁 / 更新（通常需要管理员 / root 权限）
-pub fn install_patches() -> Result<crate::model::PatchInstall, String> {
+pub fn install_patches() -> Result<crate::domain::PatchInstall, String> {
     imp::install_patches()
 }
 
 /// 监听持久化目录（macOS LaunchAgents / LaunchDaemons，Windows 无文件级持久化目录）
 pub fn persistence_watch_dirs() -> Vec<String> {
     imp::persistence_watch_dirs()
+}
+
+/// macOS：所有进程的标准输入输出上的 TCP 套接字（`lsof -F` 字段输出，解析见 detect::reverse_shell）
+#[cfg(target_os = "macos")]
+pub fn stdio_sockets() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "+c", "0", "-a", "-d", "0,1,2", "-i", "TCP", "-F", "pcfnT"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    // 没有任何匹配时 lsof 退出码为 1，输出为空，属正常
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// macOS：本机全部进程号
+#[cfg(target_os = "macos")]
+pub fn all_pids() -> Vec<u32> {
+    mac::proc::all_pids()
 }
 
 /// 判断 PID 对应进程是否存活（用于单实例锁的陈旧锁清理）
@@ -148,12 +361,12 @@ pub fn minifilter_reload() -> Result<String, String> {
 }
 
 /// 启动 Windows minifilter 内核拦截事件接收（其它平台为空实现）
-pub fn start_minifilter_events(shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>) {
+pub fn start_minifilter_events(shared: std::sync::Arc<std::sync::Mutex<crate::engine::state::Shared>>) {
     imp::start_minifilter_events(shared)
 }
 
 /// 禁用 / 移除持久化项：Windows 服务停止并置为 disabled，macOS launchd 项 bootout 并重命名 plist
-pub fn disable_persistence(service: &crate::model::ServiceInfo) -> Result<String, String> {
+pub fn disable_persistence(service: &crate::domain::ServiceInfo) -> Result<String, String> {
     imp::disable_persistence(service)
 }
 

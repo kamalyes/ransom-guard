@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc;
 
-use crate::model::Settings;
-use crate::protocol::*;
+use crate::domain::Settings;
+use crate::domain::protocol::*;
 
 use capture::{encode_jpeg, fit_capture_size, Frame, ScreenCapture, DEFAULT_JPEG_QUALITY};
 use input::{Enigo, Key, KeyboardControllable, MouseButton, MouseControllable};
@@ -33,7 +33,7 @@ pub fn license_allowed(settings: &Settings, demo: bool) -> bool {
     if demo {
         return true;
     }
-    match crate::core::license::verify_code(settings.license_code.trim()) {
+    match crate::services::license::verify_code(settings.license_code.trim()) {
         Ok(info) if !info.is_uninstall() => info.has_module("remote"),
         _ => false,
     }

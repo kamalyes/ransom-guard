@@ -1,6 +1,6 @@
 //! macOS 采集编排 / macOS collection orchestration
 
-use crate::model::Snapshot;
+use crate::domain::Snapshot;
 
 use super::{activity, net, plist, proc};
 

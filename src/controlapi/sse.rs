@@ -7,8 +7,8 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use tonic::transport::Channel;
 
-use crate::protocol::control_service_client::ControlServiceClient;
-use crate::protocol::{EventKind, WatchEventsRequest};
+use crate::domain::protocol::control_service_client::ControlServiceClient;
+use crate::domain::protocol::{EventKind, WatchEventsRequest};
 
 use super::errors;
 

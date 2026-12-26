@@ -16,8 +16,8 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::core::util::text::truncate;
-use crate::model::{EventInfo, ServiceInfo, Snapshot};
+use crate::util::text::truncate;
+use crate::domain::{EventInfo, ServiceInfo, Snapshot};
 
 use super::process::{system_root, CREATE_NO_WINDOW};
 

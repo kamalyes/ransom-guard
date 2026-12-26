@@ -16,8 +16,8 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tonic::transport::Server;
 
-use crate::protocol::agent_gateway_server::AgentGatewayServer;
-use crate::protocol::control_service_server::ControlServiceServer;
+use crate::domain::protocol::agent_gateway_server::AgentGatewayServer;
+use crate::domain::protocol::control_service_server::ControlServiceServer;
 use crate::security::tls::{self, TlsAcceptor, TlsServerOptions};
 
 use state::{RetentionConfig, SharedState};
@@ -155,7 +155,7 @@ pub async fn serve_listener_with_tls(
         state: state.clone(),
     };
     let control = control_service::MasterControlService { state };
-    let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+    let max = crate::domain::protocol::GRPC_MAX_MESSAGE_BYTES;
     let gateway_service = AgentGatewayServer::new(gateway)
         .max_decoding_message_size(max)
         .max_encoding_message_size(max);

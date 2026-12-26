@@ -70,7 +70,7 @@
 
 ### P0 离线内存载体扫描（已实现）
 
-- 代码：`src/core/offline.rs`；入口：响应记录页「内存取证与密钥提取」卡片的「关机后恢复」按钮
+- 代码：`src/services/offline.rs`；入口：响应记录页「内存取证与密钥提取」卡片的「关机后恢复」按钮
 - 自动探测 `hiberfil.sys`、`pagefile.sys`、`swapfile.sys`、`MEMORY.DMP`、`Minidump\*.dmp`、`%LOCALAPPDATA%\CrashDumps\*.dmp`，以及 macOS 的 `/var/vm/sleepimage` 与 `/var/vm/swapfile*`
 - 复用现有 `keyscan` 流式扫描（单文件 2 GiB 硬上限），单次扫描总量限 4 GiB，超限载体标记为跳过而不静默忽略
 - 命中后按（算法 + 密钥）去重并直接进入现有「试解 + 明文结构校验」链路，只有解出可识别明文头才算恢复成功
@@ -79,7 +79,7 @@
 
 ### P1 已知明文与 keystream 复用检测（已实现）
 
-- 代码：`src/core/keystream.rs`；入口：响应记录页「已知明文 / keystream 复用」卡片，或命令行 `--keystream --plain <明文> --cipher <密文>`
+- 代码：`src/engine/recovery/keystream.rs`；入口：响应记录页「已知明文 / keystream 复用」卡片，或命令行 `--keystream --plain <明文> --cipher <密文>`
 - 用户提供「明文 + 对应密文」样本（同一文件的历史版本即可），推导 `keystream = 明文 XOR 密文`
 - 头部偏移自动尝试 0 / 16 / 12 / 8 / 24 / 32 字节，也可用 `--skip` 指定；选命中文件最多的偏移作为结论
 - 对 CTR / OFB / RC4 / 重复密钥 XOR：同目录其它密文用 keystream 解出头部后必须通过明文结构校验才计入命中，命中即整批解出到 `keystream/recovered`（不覆盖原始密文）
@@ -91,7 +91,7 @@
 
 ### P2 家族识别与解密器匹配（已实现）
 
-- 代码：`src/core/family.rs`；入口：响应记录页「家族识别与解密器匹配」卡片，或命令行 `--family [--dir 目录] [--package]`
+- 代码：`src/engine/detect/family.rs`；入口：响应记录页「家族识别与解密器匹配」卡片，或命令行 `--family [--dir 目录] [--package]`
 - 采集加密后缀、勒索信文件名与勒索信正文片段，按证据加权打分，输出候选家族与可复核证据
 - 内置 9 个公开可核实的家族：STOP/Djvu（Emsisoft 离线解密器）、LockBit（执法密钥库）、BlackCat/ALPHV（FBI 工具）、Hive（FBI 密钥 + keystream 缺陷）、Conti（泄露密钥）、Phobos/Dharma（无通用公开解密器）、Ryuk（无）、WannaCry（wanakiwi）、REvil（万能密钥已失效）
 - 结论只写现实可用的路径：有公开解密器 / 需走执法密钥库 / 只能靠备份与快照，不承诺无解家族可以解
@@ -101,7 +101,7 @@
 
 ### P3 备份与快照检查（已实现）
 
-- 代码：`src/core/backup.rs`；入口：响应记录页「备份与快照检查」卡片，或命令行 `--backup-check [--dir 目录]`
+- 代码：`src/engine/recovery/backup.rs`；入口：响应记录页「备份与快照检查」卡片，或命令行 `--backup-check [--dir 目录]`
 - macOS：调用 `tmutil listlocalsnapshots /` 枚举 Time Machine 本地快照并解析时间戳
 - Windows：通过 `Get-CimInstance Win32_ShadowCopy` 枚举卷影副本（「以前的版本」数据源），兼容单对象与数组两种 JSON 输出
 - 云同步目录：检测 iCloud Drive、OneDrive（含 macOS `Library/CloudStorage` 挂载）、Dropbox、坚果云、Google Drive，并给出各服务版本历史入口

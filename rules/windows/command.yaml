@@ -72,10 +72,6 @@ command_rules:
     title: "bitsadmin 下载载荷"
     severity: high
     attack: ["T1105"]
-  - pattern: "mshta http"
-    title: "mshta 远程执行"
-    severity: high
-    attack: ["T1218.005"]
   - pattern: "recoveryenabled no"
     title: "禁用启动修复"
     severity: critical
@@ -88,14 +84,6 @@ command_rules:
     title: "WMI 创建进程"
     severity: high
     attack: ["T1047"]
-  - pattern: "regsvr32 /s /u /i:http"
-    title: "regsvr32 远程脚本执行"
-    severity: high
-    attack: ["T1218.010"]
-  - pattern: "rundll32 javascript:"
-    title: "rundll32 脚本执行"
-    severity: high
-    attack: ["T1218.011"]
   - pattern: "add-mppreference"
     title: "篡改 Defender 排除项"
     severity: high
@@ -164,3 +152,47 @@ command_rules:
     title: "certutil 解码载荷"
     severity: high
     attack: ["T1140"]
+  - pattern: "amsiutils"
+    title: "AMSI 绕过（反射修改 AmsiUtils）"
+    severity: critical
+    attack: ["T1562.001"]
+  - pattern: "amsiinitfailed"
+    title: "AMSI 绕过（伪造初始化失败）"
+    severity: critical
+    attack: ["T1562.001"]
+  - pattern: "amsiscanbuffer"
+    title: "AMSI 绕过（修补 AmsiScanBuffer）"
+    severity: critical
+    attack: ["T1562.001"]
+  - pattern: "etweventwrite"
+    title: "ETW 致盲（修补 EtwEventWrite）"
+    severity: high
+    attack: ["T1562.006"]
+  - pattern: "psetwlogprovider"
+    title: "ETW 致盲（关闭 PowerShell 日志提供程序）"
+    severity: high
+    attack: ["T1562.006"]
+  - pattern: "enablescriptblocklogging"
+    title: "篡改 PowerShell 脚本块日志"
+    severity: high
+    attack: ["T1562.002"]
+  - pattern: "powershell -version 2"
+    title: "PowerShell 降级到 2.0 绕过日志与 AMSI"
+    severity: high
+    attack: ["T1562.010"]
+  - pattern: "powershell.exe -version 2"
+    title: "PowerShell 降级到 2.0 绕过日志与 AMSI"
+    severity: high
+    attack: ["T1562.010"]
+  - pattern: "powershell -v 2 "
+    title: "PowerShell 降级到 2.0 绕过日志与 AMSI"
+    severity: high
+    attack: ["T1562.010"]
+  - pattern: "reflection.assembly]::load("
+    title: "内存反射加载程序集"
+    severity: high
+    attack: ["T1620"]
+  - pattern: "net.sockets.tcpclient("
+    title: "反弹 Shell（PowerShell TCPClient）"
+    severity: critical
+    attack: ["T1059.001"]

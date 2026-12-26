@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::model::{Severity, Shared};
+use crate::domain::{Severity};
+use crate::engine::state::Shared;
 
 /// 驱动通信端口名（与 minifilter.c 中 RtlInitUnicodeString 保持一致）
 const RG_PORT_NAME: &str = "\\RansomGuardMinifilterPort";
@@ -185,9 +186,9 @@ fn on_block(shared: &Arc<Mutex<Shared>>, event: &BlockEvent) {
         reason_label(event.reason),
         process,
         event.pid,
-        crate::core::util::text::truncate(&event.path, 200)
+        crate::util::text::truncate(&event.path, 200)
     );
-    let bucket = crate::core::watch::filters::ten_min_bucket();
+    let bucket = crate::engine::sensors::watch::filters::ten_min_bucket();
     let dedup = format!(
         "minifilter:{}:{}:{}:{}",
         event.reason, event.action, event.path, bucket

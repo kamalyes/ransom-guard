@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tonic::{Code, Status};
 
-use crate::protocol::*;
+use crate::domain::protocol::*;
 
 use super::store::{LoadedData, PgStore};
 
@@ -1200,7 +1200,7 @@ impl SharedState {
         if content.trim().is_empty() {
             return Err(StateError::invalid("策略内容不能为空"));
         }
-        crate::core::detect::schema::parse_rules_document(content)
+        crate::engine::detect::schema::parse_rules_document(content)
             .map_err(|e| StateError::invalid(format!("策略内容校验失败: {e}")))?;
         let now = now_unix();
         let content_hash = policy_hash(content);
@@ -1494,7 +1494,7 @@ impl SharedState {
         Ok(hunt)
     }
 
-    fn expire_due_locked(mut inner: &mut Inner) -> Result<(), StateError> {
+    fn expire_due_locked(inner: &mut Inner) -> Result<(), StateError> {
         let now = now_unix();
         let expired_hunts: Vec<String> = inner
             .hunts
@@ -1614,7 +1614,7 @@ impl SharedState {
             {
                 *slot = updated.clone();
             }
-            cleanup_remote_session_locked(&mut inner, &session_id);
+            cleanup_remote_session_locked(inner, &session_id);
             let audit = prepare_audit(
                 &inner.audit_last_hash,
                 next_audit_seq(inner),
@@ -1625,7 +1625,7 @@ impl SharedState {
             );
             let mut event = blank_event(EventKind::Remote);
             event.remote_session = Some(updated);
-            send_event(&inner, event);
+            send_event(inner, event);
             commit_audit(inner, audit);
         }
         Ok(())

@@ -10,7 +10,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use ransom_guard::model::{Severity, Shared};
+use ransom_guard::domain::{Severity};
+use ransom_guard::engine::state::Shared;
 
 const ENCRYPTOR: &str = r#"
 import os, sys, time
@@ -52,6 +53,26 @@ for i in range(200):
 time.sleep(3)
 "#;
 
+/// 间歇加密器：原地只加密每个文件开头 4KB 后改为陌生后缀，不投放勒索信
+const INTERMITTENT: &str = r#"
+import os, sys, time
+root = sys.argv[1]
+files = []
+for d, _, names in os.walk(root):
+    for n in names:
+        if n.endswith('.csv'):
+            files.append(os.path.join(d, n))
+files.sort()
+for f in files:
+    with open(f, 'r+b') as fh:
+        fh.seek(0)
+        fh.write(os.urandom(4096))
+        fh.flush(); os.fsync(fh.fileno())
+    os.rename(f, f + '.lb3x')
+    time.sleep(0.08)
+time.sleep(60)
+"#;
+
 fn base_dir() -> PathBuf {
     // 避开 AppData\Local\Temp（全盘监控时被忽略的系统临时目录）
     PathBuf::from(std::env::var("RG_LIVE_DIR").unwrap_or_else(|_| r"C:\rg-live".into()))
@@ -87,11 +108,11 @@ fn shared_engine(demo: bool) -> Arc<Mutex<Shared>> {
                 s.settings.watch_dirs = vec![base_dir().display().to_string()];
             }
             std::fs::create_dir_all(base_dir()).unwrap();
-            match ransom_guard::core::etw::start(&shared) {
+            match ransom_guard::engine::sensors::etw::start(&shared) {
                 Ok(m) => println!("{m}"),
                 Err(e) => println!("ETW 启动失败: {e}"),
             }
-            ransom_guard::core::watch::start(shared.clone());
+            ransom_guard::engine::sensors::watch::start(shared.clone());
             std::thread::sleep(Duration::from_secs(3));
             shared
         })
@@ -152,7 +173,7 @@ fn a_live_encryptor_is_caught_via_etw_with_exact_pid() {
     let _ = child.wait();
     std::thread::sleep(Duration::from_secs(3));
     let alerts = dump(&shared);
-    let etw_events = ransom_guard::core::etw::events_seen();
+    let etw_events = ransom_guard::engine::sensors::etw::events_seen();
     println!("ETW 有效事件数: {etw_events}");
     println!("未被加密的原始文件: {remaining}/160");
     for a in &alerts {
@@ -192,4 +213,147 @@ fn b_bulk_archiving_is_not_ransomware() {
     let _ = std::fs::remove_dir_all(&root);
     println!("行为引擎告警: {behavior:#?}");
     assert!(behavior.iter().all(|a| !a.starts_with("[Critical]")), "正常归档不应判定为勒索");
+}
+
+#[test]
+#[ignore]
+fn c_intermittent_encryptor_is_caught_via_etw() {
+    let root = base_dir().join("int");
+    let _ = std::fs::remove_dir_all(&root);
+    let mut line = 0u32;
+    for d in 0..4 {
+        let sub = root.join(format!("finance{d}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..40 {
+            let mut text = String::new();
+            while text.len() < 256 * 1024 {
+                text.push_str(&format!("{line},2026-12-23,客户{},订单{},{}.{:02},已支付\n", line % 997, line * 7, line % 5000, line % 100));
+                line += 1;
+            }
+            std::fs::write(sub.join(format!("ledger{i}.csv")), text).unwrap();
+        }
+    }
+    let shared = shared_engine(false);
+    let before = shared.lock().unwrap().alerts.first().map(|a| a.id).unwrap_or(0);
+    let script = root.join("int.py");
+    std::fs::write(&script, INTERMITTENT).unwrap();
+    let mut child = Command::new("python")
+        .arg(&script)
+        .arg(&root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn python");
+    let child_pid = child.id();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut found = None;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        let s = shared.lock().unwrap();
+        if let Some(a) = s.alerts.iter().take_while(|a| a.id > before).find(|a| {
+            a.title.contains("行为引擎") && a.severity == Severity::Critical && a.pid.is_some() && !a.auto_action.is_empty()
+        }) {
+            found = Some(a.clone());
+            break;
+        }
+    }
+    let remaining = (0..4)
+        .flat_map(|d| std::fs::read_dir(root.join(format!("finance{d}"))).unwrap().filter_map(|x| x.ok()))
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".csv"))
+        .count();
+    let _ = child.kill();
+    let _ = child.wait();
+    std::thread::sleep(Duration::from_secs(2));
+    println!("未被加密的原始文件: {remaining}/160");
+    for a in dump(&shared).iter().take(4) {
+        println!("{}", a.chars().take(600).collect::<String>());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    let alert = found.expect("未检测到间歇加密的严重行为告警");
+    assert_eq!(alert.pid, Some(child_pid), "应精确归因到加密进程");
+    assert!(alert.detail.contains("间歇 / 头部加密"), "告警应说明间歇加密: {}", alert.detail);
+    assert!(alert.auto_action.contains("已挂起"), "应自动挂起: {}", alert.auto_action);
+    assert!(remaining > 0, "挂起后应保留未加密文件");
+}
+
+/// 回滚演练：卷影副本基线 → 间歇加密 → 挂起 → 自动从卷影副本还原，逐字节核对
+#[test]
+#[ignore]
+fn d_rollback_restores_from_shadow_copy() {
+    let root = base_dir().join("rb");
+    let _ = std::fs::remove_dir_all(&root);
+    let mut originals = Vec::new();
+    let mut line = 0u32;
+    for d in 0..3 {
+        let sub = root.join(format!("acct{d}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..30 {
+            let mut text = String::new();
+            while text.len() < 64 * 1024 {
+                text.push_str(&format!("{line},2026-12-23,凭证{},{}.{:02}\n", line * 3, line % 9000, line % 100));
+                line += 1;
+            }
+            let path = sub.join(format!("voucher{i}.csv"));
+            std::fs::write(&path, &text).unwrap();
+            originals.push((path, text));
+        }
+    }
+    let shared = shared_engine(false);
+    shared.lock().unwrap().settings.auto_rollback = true;
+    // 基线快照：回滚依赖加密之前就存在的还原点
+    let snap = ransom_guard::engine::respond::snapshot::create(Some(&root.display().to_string()));
+    println!("基线快照: {snap:?}");
+    assert!(snap.is_ok(), "卷影副本创建失败: {snap:?}");
+    std::thread::sleep(Duration::from_secs(4));
+
+    let before = shared.lock().unwrap().alerts.first().map(|a| a.id).unwrap_or(0);
+    let script = root.join("int.py");
+    std::fs::write(&script, INTERMITTENT).unwrap();
+    let mut child = Command::new("python")
+        .arg(&script)
+        .arg(&root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn python");
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut rollback = None;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        let s = shared.lock().unwrap();
+        if let Some(a) = s.alerts.iter().take_while(|a| a.id > before).find(|a| a.title.starts_with("勒索回滚")) {
+            rollback = Some(a.clone());
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let alerts: Vec<String> = dump(&shared).into_iter().take(6).collect();
+
+    let mut intact = 0;
+    let mut encrypted_left = Vec::new();
+    for (path, text) in &originals {
+        match std::fs::read(path) {
+            Ok(b) if b == text.as_bytes() => intact += 1,
+            _ => encrypted_left.push(path.display().to_string()),
+        }
+    }
+    let quarantined = originals
+        .iter()
+        .filter(|(p, _)| std::path::Path::new(&format!("{}.lb3x.rg-encrypted", p.display())).exists())
+        .count();
+    let _ = std::fs::remove_dir_all(&root);
+
+    for a in &alerts {
+        println!("{}", a.chars().take(600).collect::<String>());
+    }
+    let a = rollback.unwrap_or_else(|| panic!("未产生回滚结果告警:\n{}", alerts.join("\n")));
+    println!("回滚告警: [{:?}] {}", a.severity, a.title);
+    println!("原文件完好（含已还原）: {intact}/90，仍被加密: {}，保留的加密副本: {quarantined}", encrypted_left.len());
+    assert!(a.title.contains("已全部还原"), "应全部还原: {}", a.detail);
+    assert!(encrypted_left.is_empty(), "以下文件未还原为原始内容: {encrypted_left:?}");
+    assert!(quarantined > 0, "被加密的版本应改名保留为 .rg-encrypted");
 }

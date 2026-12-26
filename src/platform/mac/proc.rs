@@ -3,8 +3,8 @@
 use std::os::raw::c_int;
 use std::process::{Command, Stdio};
 
-use crate::core::util::text::truncate;
-use crate::model::ProcInfo;
+use crate::util::text::truncate;
+use crate::domain::ProcInfo;
 
 /// SIGSTOP（挂起） / SIGCONT（恢复），macOS 与 BSD 一致
 const SIGSTOP: c_int = 17;
@@ -147,6 +147,11 @@ pub fn thread_stop_summary(pid: u32) -> Result<ThreadStopSummary, String> {
     native::thread_stop_summary(pid)
 }
 
+/// 本机全部进程号（libproc，不起子进程）
+pub fn all_pids() -> Vec<u32> {
+    native::all_pids()
+}
+
 /// 判断 PID 对应进程是否存活
 pub fn process_alive(pid: u32) -> bool {
     native::process_exists(pid)
@@ -172,6 +177,7 @@ mod native {
 
     #[link(name = "proc")]
     extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
         fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
         fn proc_pidinfo(
             pid: c_int,
@@ -184,6 +190,16 @@ mod native {
 
     extern "C" {
         fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    pub fn all_pids() -> Vec<u32> {
+        let mut buf: Vec<c_int> = vec![0; 8192];
+        let n = unsafe { proc_listallpids(buf.as_mut_ptr().cast::<c_void>(), (buf.len() * std::mem::size_of::<c_int>()) as c_int) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        buf.truncate((n as usize).min(buf.len()));
+        buf.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect()
     }
 
     pub fn pid_path(pid: u32) -> Option<String> {

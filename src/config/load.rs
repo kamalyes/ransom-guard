@@ -2,7 +2,7 @@
 
 use crate::config::paths::config_path;
 use crate::config::sanitize::sanitize_settings;
-use crate::model::Settings;
+use crate::domain::Settings;
 
 /// 加载并清洗配置，同时返回清洗过程中的告警提示
 pub fn load_settings_with_warnings() -> (Settings, Vec<String>) {

@@ -27,7 +27,7 @@ pub use process::{
 pub use response::{block_ip, reveal_path, unblock_ip, unshare_path};
 
 /// 读取代码签名（仅 macOS 支持，Windows 返回 None）
-pub fn inspect_code_signature(_path: &str) -> Option<crate::model::CodeSignature> {
+pub fn inspect_code_signature(_path: &str) -> Option<crate::domain::CodeSignature> {
     None
 }
 
@@ -97,12 +97,12 @@ pub fn minifilter_reload() -> Result<String, String> {
 }
 
 /// 启动 minifilter 内核拦截事件接收线程（驱动未加载时后台等待）
-pub fn start_minifilter_events(shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>) {
+pub fn start_minifilter_events(shared: std::sync::Arc<std::sync::Mutex<crate::engine::state::Shared>>) {
     minifilter::start_event_receiver(shared);
 }
 
 /// 停止并禁用 Windows 服务，阻断中毒后的开机自启动
-pub fn disable_persistence(service: &crate::model::ServiceInfo) -> Result<String, String> {
+pub fn disable_persistence(service: &crate::domain::ServiceInfo) -> Result<String, String> {
     use std::process::Command;
 
     if service.name.trim().is_empty() {

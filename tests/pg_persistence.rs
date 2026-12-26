@@ -9,7 +9,7 @@ use ransom_guard::master::pg::PgClient;
 use ransom_guard::master::state::{
     now_unix, verify_audit_records, verify_audit_records_anchored, RetentionConfig, SharedState,
 };
-use ransom_guard::protocol::*;
+use ransom_guard::domain::protocol::*;
 
 fn policy_yaml(pattern: &str) -> String {
     format!(

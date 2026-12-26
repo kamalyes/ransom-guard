@@ -2,8 +2,8 @@
 
 use tonic::transport::Channel;
 
-use crate::protocol::control_service_client::ControlServiceClient;
-use crate::protocol::ensure_http_url;
+use crate::domain::protocol::control_service_client::ControlServiceClient;
+use crate::domain::protocol::ensure_http_url;
 use crate::security::tls::{self, TlsClientOptions};
 
 /// 规范化 Master 地址：允许只写 host:port
@@ -17,7 +17,7 @@ pub async fn connect(
     master_tls: Option<&TlsClientOptions>,
 ) -> Result<ControlServiceClient<Channel>, String> {
     let channel = tls::connect_channel(master_addr, master_tls).await?;
-    let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+    let max = crate::domain::protocol::GRPC_MAX_MESSAGE_BYTES;
     Ok(ControlServiceClient::new(channel)
         .max_decoding_message_size(max)
         .max_encoding_message_size(max))

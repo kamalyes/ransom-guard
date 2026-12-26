@@ -2,8 +2,8 @@
 
 use std::process::{Command, Stdio};
 
-use crate::core::util::text::truncate;
-use crate::model::ConnInfo;
+use crate::util::text::truncate;
+use crate::domain::ConnInfo;
 
 /// 使用 `lsof -Fpcn` 采集 Established TCP 连接（字段模式解析稳定）
 pub fn collect_connections() -> Result<Vec<ConnInfo>, String> {

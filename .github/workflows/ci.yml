@@ -21,7 +21,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # macOS 用 Intel 资源池：arm64 托管机器长期排队，多次「not acquired by Runner」被取消
+        os: [windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -45,3 +46,28 @@ jobs:
       - name: 真实勒索演练（macOS）
         if: runner.os == 'macOS'
         run: cargo test --test ransom_behavior_live -- --ignored --nocapture --test-threads=1
+
+      # 读取 APFS 本地快照需要 root：以普通用户编译测试程序，只用 sudo 运行它，
+      # 避免 root 在 cargo 缓存 / target 目录留下 root 所有的文件
+      - name: 勒索回滚演练（macOS · root 读取 APFS 快照）
+        if: runner.os == 'macOS'
+        run: |
+          BIN=$(cargo test --test ransom_behavior_live --no-run --message-format=json | jq -r 'select(.executable != null and .target.name == "ransom_behavior_live") | .executable')
+          echo "test binary: $BIN"
+          sudo -E "$BIN" live_rollback --ignored --nocapture
+
+      # 有毒环境评测：无害的勒索 / 前兆 / EICAR 模拟 + 正常负载基线，报告写入运行摘要页。
+      # 未检出只记录；误报与误处置使任务失败。
+      - name: 有毒环境评测
+        if: always()
+        run: cargo test --test redteam_eval -- --ignored --nocapture
+
+      - name: 上传评测报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redteam-report-${{ runner.os }}
+          path: |
+            target/redteam-report.md
+            target/redteam-report.json
+          if-no-files-found: ignore

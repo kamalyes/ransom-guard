@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::model::ServiceInfo;
+use crate::domain::ServiceInfo;
 
 /// 扫描 launchd plist，提取持久化程序路径用于检测（30 秒 TTL 缓存，减少每 2 秒重复读盘）
 pub fn collect_launchd_services() -> Vec<ServiceInfo> {

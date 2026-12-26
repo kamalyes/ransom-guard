@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tonic::transport::Channel;
 
-use crate::protocol::control_service_client::ControlServiceClient;
-use crate::protocol::*;
+use crate::domain::protocol::control_service_client::ControlServiceClient;
+use crate::domain::protocol::*;
 
 use super::auth::Identity;
 use super::{auth, errors, proxy, sse, web, AppState, ControlOptions};

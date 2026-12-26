@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use crate::constants::limits::{
+use crate::domain::constants::limits::{
     BLOCK_TTL_DEFAULT, BLOCK_TTL_MAX, BLOCK_TTL_MIN, BURST_THRESHOLD_DEFAULT, BURST_THRESHOLD_MAX,
     BURST_THRESHOLD_MIN, MAX_BLACKLIST_IPS, MAX_EXT_LEN, MAX_WATCH_DIRS, MAX_WATCH_EXTS,
 };
-use crate::model::Settings;
+use crate::domain::Settings;
 
 /// 校验并清洗配置：黑名单仅保留合法 IP，监控目录仅保留绝对路径，扩展名规范化，阈值限幅
 pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
@@ -24,7 +24,7 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
     let mut seen_ip = HashSet::new();
     let mut dropped_ip = 0usize;
     for raw in &s.blacklist {
-        match crate::core::respond::guard::validate_ip(raw) {
+        match crate::engine::respond::guard::validate_ip(raw) {
             Ok(ip) if seen_ip.insert(ip.clone()) => {
                 if ips.len() < MAX_BLACKLIST_IPS {
                     ips.push(ip);
@@ -118,7 +118,7 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
             .filter(|a| !a.is_empty() && a.chars().count() <= 512)
             .take(32)
             .collect();
-        services.push(crate::model::VaultService {
+        services.push(crate::domain::VaultService {
             name,
             command,
             args,
@@ -308,15 +308,15 @@ pub fn sanitize_settings(s: &mut Settings) -> Vec<String> {
         ));
         s.virus_update_hours = 24;
     }
-    let theme = s.theme.trim().to_ascii_lowercase();
-    if ["slate", "aurora", "violet", "ember", "abyss", "light"].contains(&theme.as_str()) {
-        s.theme = theme;
-    } else {
-        if !theme.is_empty() {
-            warnings.push(format!("未知主题 {theme}，已回退深空蓝"));
-        }
-        s.theme = "slate".to_string();
+    if s.scheduled_scan_hour > 23 {
+        warnings.push(format!("定时查杀时刻 {} 点越界，已修正为 12 点", s.scheduled_scan_hour));
+        s.scheduled_scan_hour = 12;
     }
+    if s.scheduled_scan_frequency != "daily" && s.scheduled_scan_frequency != "weekly" {
+        s.scheduled_scan_frequency = "weekly".to_string();
+    }
+    // 只有云白 / 石墨两套主题；旧版主题与未知值一律回到云白
+    s.theme = crate::ui::theme::ThemeKind::from_id(&s.theme).id().to_string();
     if !(1..=365).contains(&s.event_retention_days) {
         warnings.push(format!(
             "事件保留天数 {} 越界，已修正为 30 天",

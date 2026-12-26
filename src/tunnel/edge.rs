@@ -27,10 +27,10 @@ use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streamin
 use super::{
     now_unix, TunnelEdgeOptions, TunnelInfo, MAX_TUNNEL_BODY_BYTES, TUNNEL_REQUEST_TIMEOUT_SECS,
 };
-use crate::protocol::tunnel_agent_frame::Payload as AgentPayload;
-use crate::protocol::tunnel_edge_frame::Payload as EdgePayload;
-use crate::protocol::tunnel_service_server::{TunnelService, TunnelServiceServer};
-use crate::protocol::{
+use crate::domain::protocol::tunnel_agent_frame::Payload as AgentPayload;
+use crate::domain::protocol::tunnel_edge_frame::Payload as EdgePayload;
+use crate::domain::protocol::tunnel_service_server::{TunnelService, TunnelServiceServer};
+use crate::domain::protocol::{
     TunnelAgentFrame, TunnelEdgeFrame, TunnelHeader, TunnelHttpRequest, TunnelHttpResponse,
     TunnelRegistered,
 };
@@ -138,7 +138,7 @@ pub async fn serve_with_listeners(
         hub: hub.clone(),
         options: options.clone(),
     };
-    let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+    let max = crate::domain::protocol::GRPC_MAX_MESSAGE_BYTES;
     let grpc_server = TunnelServiceServer::new(grpc_service)
         .max_decoding_message_size(max)
         .max_encoding_message_size(max);

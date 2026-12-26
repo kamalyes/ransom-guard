@@ -11,10 +11,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::protocol::agent_gateway_server::AgentGateway;
-use crate::protocol::agent_hello::Payload as AgentPayload;
-use crate::protocol::master_hello::Payload as MasterPayload;
-use crate::protocol::*;
+use crate::domain::protocol::agent_gateway_server::AgentGateway;
+use crate::domain::protocol::agent_hello::Payload as AgentPayload;
+use crate::domain::protocol::master_hello::Payload as MasterPayload;
+use crate::domain::protocol::*;
 
 use super::state::{now_unix, SharedState};
 

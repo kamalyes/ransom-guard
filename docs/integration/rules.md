@@ -1,6 +1,6 @@
 # 规则文件格式
 
-命令行特征规则以 YAML 维护在 `rules/` 目录，运行时从外部加载，不编译进二进制；加载与校验逻辑在 `src/core/detect/registry.rs` 与 `src/core/detect/schema.rs`
+命令行特征规则以 YAML 维护在 `rules/` 目录，运行时从外部加载，不编译进二进制；加载与校验逻辑在 `src/engine/detect/registry.rs` 与 `src/engine/detect/schema.rs`
 
 ## 1 文件位置与加载
 
@@ -143,7 +143,7 @@ checks:
 
 ## 代码签名策略（rules/signature/*.yaml）
 
-macOS 代码签名策略采用 Santa 规则模型，文件位于 `rules/signature/*.yaml`（多个文件按文件名排序合并，规则追加，`default_action` 以首个显式声明为准）；未找到外置文件时使用内嵌默认策略兜底（`default_action: allow`、无规则，不产生误报）加载与校验逻辑在 `src/core/detect/signature_policy.rs`，进程检测在 `src/core/detect/rules_signature.rs`，签名提取在 `src/platform/mac/signature.rs`
+macOS 代码签名策略采用 Santa 规则模型，文件位于 `rules/signature/*.yaml`（多个文件按文件名排序合并，规则追加，`default_action` 以首个显式声明为准）；未找到外置文件时使用内嵌默认策略兜底（`default_action: allow`、无规则，不产生误报）加载与校验逻辑在 `src/engine/detect/signature_policy.rs`，进程检测在 `src/engine/detect/rules_signature.rs`，签名提取在 `src/platform/mac/signature.rs`
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -210,7 +210,7 @@ rules:
 | `auth`（通用） | `id`、`action`（`open` / `write` / `create` / `rename` / `unlink` / `exec`）、`path`、可选 `target` | 按 `action` 归一化后走同一决策（`exec` 走签名策略，其余走文件驱动拦截策略） |
 
 - AUTH 事件必须带 `id`（或 `seq` / `event_id` / `auth_id`），否则解析报错并跳过
-- 文件决策规则（`src/core/respond/file_guard.rs`）：`shield_enabled=false` 或 `file_guard_enabled=false` 时全部 allow；只读操作 allow；诱饵蜜罐路径的写 / 创建 / 改名 / 删除 deny；写入或改名为 `watch_exts` 中的勒索后缀 deny；删除勒索后缀文件 allow；其余 allow
+- 文件决策规则（`src/engine/respond/file_guard.rs`）：`shield_enabled=false` 或 `file_guard_enabled=false` 时全部 allow；只读操作 allow；诱饵蜜罐路径的写 / 创建 / 改名 / 删除 deny；写入或改名为 `watch_exts` 中的勒索后缀 deny；删除勒索后缀文件 allow；其余 allow
 - 蜜罐进程溯源：ESF notify 事件与 AUTH 拦截按 PID 调用 `platform::process_identity`（macOS libproc / Windows QueryFullProcessImageNameW）解析进程名与可执行路径并结合进程快照补充命令行，更新对应诱饵的状态、最近进程、操作、时间与命中次数，AUTH 拦截标记为 `攻击已拦截`；AUTH 只读打开诱饵记录为 `访问触发`（不产生高危告警避免 Spotlight/备份刷屏）；普通文件事件无 PID 时按命令行引用匹配或唯一危险进程归因，否则记为未知进程
 - 执行决策规则（`decide_exec_with_sig` / `decide_exec_with_policy`）：`shield_enabled=false`、`exec_guard_enabled=false` 或平台不支持签名读取时 allow；否则调用 `rules_signature::check_path_with_sig`（`auth_exec` 事件自带签名时直接使用，免去 `codesign` 调用），策略判定 deny 时返回 deny 并附规则标题，其余 allow
 - 响应格式为 JSONL，每条对应一个 AUTH 事件，默认写 stdout（`-`），也可用 `--esf-response <path>` 追加写入文件；拒绝时同时产生严重告警并标记危险进程

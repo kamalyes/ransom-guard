@@ -46,6 +46,60 @@ checks:
     advice: 非必要请关闭 RDP；确需使用应限制来源 IP / VPN、启用 NLA 与 MFA、强口令并审计 4624/4625 登录日志
     attack: ["T1021.001"]
 
+  - id: win_autorun_hijack
+    condition: win_autorun_hijack
+    platform: windows
+    category: 启动项
+    severity: high
+    title: 系统启动项被劫持
+    advice: 在「安全工具 › 进程管理」结束相关程序，用管理员权限删除对应注册表项（IFEO 的 Debugger、Winlogon 的 Shell / Userinit 恢复默认、AppInit_DLLs 清空），然后全盘查杀
+    attack: ["T1546.012", "T1546.008", "T1547.004", "T1546.010"]
+
+  - id: win_office_macros
+    condition: win_office_macros
+    platform: windows
+    category: 系统加固
+    severity: high
+    title: Office 允许所有宏运行
+    advice: 在 Office「文件 › 选项 › 信任中心 › 宏设置」改为「禁用所有宏，并发出通知」
+    attack: ["T1204.002", "T1566.001"]
+
+  - id: win_wdigest_plaintext
+    condition: win_wdigest_plaintext
+    platform: windows
+    category: 凭据安全
+    severity: critical
+    title: 系统在内存中缓存明文密码（WDigest）
+    advice: 将 HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest 的 UseLogonCredential 改为 0 并重启；排查是谁修改的，修改所有曾在本机登录过的账号密码
+    attack: ["T1003.001", "T1112"]
+
+  - id: win_lsa_unprotected
+    condition: win_lsa_unprotected
+    platform: windows
+    category: 凭据安全
+    severity: medium
+    title: LSA 保护未开启
+    advice: 在「Windows 安全中心 › 设备安全性 › 内核隔离」开启「本地安全机构保护」，或将 HKLM\SYSTEM\CurrentControlSet\Control\Lsa 的 RunAsPPL 设为 1 后重启
+    attack: ["T1003.001"]
+
+  - id: win_rdp_nla_off
+    condition: win_rdp_nla_off
+    platform: windows
+    category: 暴露面
+    severity: high
+    title: 远程桌面未启用网络级身份验证（NLA）
+    advice: 在「系统属性 › 远程」勾选「仅允许运行使用网络级别身份验证的远程桌面的计算机连接」
+    attack: ["T1110", "T1021.001"]
+
+  - id: win_ps_logging_off
+    condition: win_ps_logging_off
+    platform: windows
+    category: 凭据安全
+    severity: info
+    title: PowerShell 脚本日志未开启
+    advice: 组策略「管理模板 › Windows 组件 › Windows PowerShell › 启用 PowerShell 脚本块日志记录」，便于事后追溯无文件攻击
+    attack: ["T1059.001"]
+
   - id: winrm_enabled
     condition: winrm_enabled
     platform: windows
@@ -107,6 +161,213 @@ checks:
     severity: high
     title: FileVault 磁盘加密未开启
     advice: 开启 FileVault 并妥善保管恢复密钥
+
+  - id: hosts_security_tampered
+    condition: hosts_security_tampered
+    platform: any
+    category: 系统防御
+    severity: high
+    title: hosts 被篡改：安全软件更新被拦
+    advice: 木马常改 hosts 让杀软拿不到新特征。用管理员权限编辑 hosts（macOS /etc/hosts，Windows C:\Windows\System32\drivers\etc\hosts）删除这些行，并做一次全盘查杀
+    attack: ["T1562.001", "T1565.001"]
+
+  - id: hosts_pharming
+    condition: hosts_pharming
+    platform: any
+    category: 系统防御
+    severity: high
+    title: hosts 被篡改：银行 / 支付网站被劫持
+    advice: 这些网站会被打开到假冒页面骗取账号密码。先别登录，删除 hosts 中这些行后再访问，并修改近期在这些网站输入过的密码
+    attack: ["T1565.001", "T1557"]
+
+  - id: hosts_update_blocked
+    condition: hosts_update_blocked
+    platform: any
+    category: 系统防御
+    severity: medium
+    title: hosts 屏蔽了系统更新
+    advice: 系统补丁会因此装不上。如果是你自己为关闭更新提示而添加的可以忽略，否则删除这些行
+    attack: ["T1562.001"]
+
+  - id: win_autostart_suspicious
+    condition: win_autostart_suspicious
+    platform: windows
+    category: 启动项
+    severity: high
+    title: 计划任务或开机启动项运行可疑命令
+    advice: 在「任务计划程序」或「任务管理器 › 启动」中禁用并删除这些条目，再对命令里的程序全盘查杀；编码 / 下载执行类命令说明主机已被入侵
+    attack: ["T1053.005", "T1547.001", "T1059.001"]
+
+  - id: win_wmi_persistence
+    condition: win_wmi_persistence
+    platform: windows
+    category: 启动项
+    severity: high
+    title: 存在 WMI 永久事件订阅（无文件持久化）
+    advice: 以管理员运行 PowerShell：Get-CimInstance -Namespace root/subscription -ClassName __EventFilter、CommandLineEventConsumer、__FilterToConsumerBinding 核对后用 Remove-CimInstance 删除不认识的条目
+    attack: ["T1546.003"]
+
+  - id: defender_excluded
+    condition: defender_excluded
+    platform: windows
+    category: 防护被拆
+    severity: critical
+    title: Defender 被添加了等于关闭防护的排除项
+    advice: 立即在「Windows 安全中心 › 病毒和威胁防护 › 排除项」删除这些条目并全盘查杀；勒索团伙加密前常这样做，请同时排查近期管理员登录与远控工具
+    attack: ["T1562.001"]
+
+  - id: defender_realtime_off
+    condition: defender_realtime_off
+    platform: windows
+    category: 防护被拆
+    severity: high
+    title: Defender 实时防护已关闭
+    advice: 在「Windows 安全中心 › 病毒和威胁防护设置」打开实时保护；若无法打开，可能被组策略或木马锁定，请全盘查杀
+    attack: ["T1562.001"]
+
+  - id: defender_tamper_off
+    condition: defender_tamper_off
+    platform: windows
+    category: 防护被拆
+    severity: medium
+    title: Defender 防篡改保护未开启
+    advice: 在「Windows 安全中心 › 病毒和威胁防护设置」打开「篡改防护」，防止木马关闭杀软
+    attack: ["T1562.001"]
+
+  - id: autologon_plaintext
+    condition: autologon_plaintext
+    platform: windows
+    category: 账户安全
+    severity: high
+    title: 自动登录密码明文保存在注册表
+    advice: 用 Sysinternals Autologon 工具改为加密保存，或关闭自动登录并删除 Winlogon 下的 DefaultPassword；该密码应视为已泄露并修改
+    attack: ["T1552.002"]
+
+  - id: auto_login
+    condition: auto_login
+    platform: any
+    category: 账户安全
+    severity: medium
+    title: 已开启开机自动登录
+    advice: macOS 在「系统设置 › 用户与群组」关闭自动登录；Windows 运行 netplwiz 勾选「要使用本计算机，用户必须输入用户名和密码」
+    attack: ["T1078"]
+
+  - id: guest_enabled
+    condition: guest_enabled
+    platform: any
+    category: 账户安全
+    severity: medium
+    title: 访客账户已启用
+    advice: macOS 在「系统设置 › 用户与群组 › 客人用户」关闭；Windows 运行 net user guest /active:no
+    attack: ["T1078.001"]
+
+  - id: mac_sharing_on
+    condition: mac_sharing_on
+    platform: macos
+    category: 暴露面
+    severity: info
+    title: 已开启远程访问共享服务
+    advice: 不需要时在「系统设置 › 通用 › 共享」关闭；需要时限制只允许指定用户访问
+    attack: ["T1021"]
+
+  - id: proxy_hijack
+    condition: proxy_hijack
+    platform: any
+    category: 网络劫持
+    severity: high
+    title: 系统代理指向外部服务器
+    advice: 如不是公司统一配置的代理，请在系统网络设置里关闭代理 / 自动代理脚本，并全盘查杀；广告与盗号木马常用这种方式截取网页流量
+    attack: ["T1090", "T1557"]
+
+  - id: dns_unknown
+    condition: dns_unknown
+    platform: any
+    category: 网络劫持
+    severity: info
+    title: DNS 服务器不是常见公共 DNS
+    advice: 若是运营商或公司分配的地址可忽略；不认识时改回路由器自动获取或 223.5.5.5 / 114.114.114.114 等公共 DNS
+    attack: ["T1565.002"]
+
+  - id: trusted_root_added
+    condition: trusted_root_added
+    platform: any
+    category: 网络劫持
+    severity: medium
+    title: 存在手动信任的根证书
+    advice: 抓包调试工具（Charles、mitmproxy、Fiddler）或公司证书属正常；不认识的证书可解密你的 HTTPS 流量，请在「钥匙串访问」/「管理用户证书」中删除
+    attack: ["T1553.004"]
+
+  - id: browser_ext_risky
+    condition: browser_ext_risky
+    platform: any
+    category: 浏览器安全
+    severity: medium
+    title: 浏览器装有非商店来源、可读写所有网站的扩展
+    advice: 在浏览器「扩展程序」页面核对这些扩展，不认识的立即移除，并修改在该浏览器登录过的重要账号密码
+    attack: ["T1176"]
+
+  - id: browser_start_hijack
+    condition: browser_start_hijack
+    platform: any
+    category: 浏览器安全
+    severity: medium
+    title: 浏览器主页、启动页或默认搜索被篡改
+    advice: 在浏览器「设置 · 启动时 / 搜索引擎」改回你常用的页面；反复被改回说明有捆绑软件或恶意扩展在锁定，先做一次全盘查杀并检查扩展
+    attack: ["T1176"]
+
+  - id: wifi_insecure
+    condition: wifi_insecure
+    platform: any
+    category: 暴露面
+    severity: medium
+    title: 当前 Wi-Fi 加密太弱或没有密码
+    advice: 尽量换用 WPA2 / WPA3 加密的网络；必须使用时不要登录重要账号、不要下载安装程序，并开启系统防火墙
+    attack: ["T1557"]
+
+  - id: unix_sudo_nopasswd
+    condition: unix_sudo_nopasswd
+    platform: macos
+    category: 提权后门
+    severity: high
+    title: sudo 允许免密执行任意命令
+    advice: 用 sudo visudo 删除这些 NOPASSWD ALL / !authenticate 规则（也检查 /etc/sudoers.d/ 下的文件）；如非本人添加，说明已有程序拿到过管理员权限，请全盘查杀
+    attack: ["T1548.003"]
+
+  - id: unix_ssh_root_keys
+    condition: unix_ssh_root_keys
+    platform: macos
+    category: 提权后门
+    severity: high
+    title: root 账号可用 SSH 公钥登录
+    advice: 核对 /var/root/.ssh/authorized_keys 里的公钥，不认识的立即删除；不需要远程登录时在「系统设置 › 通用 › 共享」关闭「远程登录」
+    attack: ["T1098.004"]
+
+  - id: unix_ssh_forced_command
+    condition: unix_ssh_forced_command
+    platform: macos
+    category: 提权后门
+    severity: critical
+    title: SSH 公钥被植入后门命令
+    advice: 删除 authorized_keys 中这些带 command= 的公钥行，并排查近期 SSH 登录记录
+    attack: ["T1098.004", "T1546"]
+
+  - id: mac_keylogger
+    condition: mac_keylogger
+    platform: macos
+    category: 隐私安全
+    severity: high
+    title: 发现疑似键盘记录器
+    advice: 确认不是自己安装的输入法 / 快捷键工具后，在「进程管理」结束该进程，并到「系统设置 › 隐私与安全性 › 输入监控 / 辅助功能」撤销它的权限
+    attack: ["T1056.001"]
+
+  - id: mac_keyboard_taps
+    condition: mac_keyboard_taps
+    platform: macos
+    category: 隐私安全
+    severity: info
+    title: 正在监听键盘的程序
+    advice: 输入法、快捷键、远程控制、密码管理器会监听键盘；不认识的程序请到「系统设置 › 隐私与安全性 › 输入监控」撤销权限
+    attack: ["T1056.001"]
 
   - id: mac_gatekeeper_off
     condition: mac_gatekeeper_off

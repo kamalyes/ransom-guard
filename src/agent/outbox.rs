@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::*;
+use crate::domain::protocol::*;
 
 const MAX_ALERT_OUTBOX: i64 = 2000;
 const MAX_AUDIT_OUTBOX: i64 = 2000;

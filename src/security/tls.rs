@@ -857,8 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_payload_roundtrip_over_tls() {
-        let dir = std::env::temp_dir().join(format!("rg-tls-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = crate::util::testdir::TestDir::new("tls-test");
         let ca = pki::generate_ca("RansomGuard TLS Test CA", 1).unwrap();
         let leaf = pki::issue_leaf(
             &ca.cert_pem,
@@ -924,6 +923,5 @@ mod tests {
         io.read_exact(&mut buf).await.unwrap();
         assert_eq!(buf, payload);
         server.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

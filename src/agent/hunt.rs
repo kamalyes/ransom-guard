@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::core::hunt::{hunt, HuntReport};
-use crate::model::Settings;
-use crate::protocol::{HuntResultChunk, HuntResultItem, HuntTask};
+use crate::engine::detect::hunt::{hunt, HuntReport};
+use crate::domain::Settings;
+use crate::domain::protocol::{HuntResultChunk, HuntResultItem, HuntTask};
 
 const HUNT_TIMEOUT_SECS: u64 = 10;
 const MAX_HUNT_ITEMS: usize = 200;
@@ -53,7 +53,7 @@ pub async fn execute_hunt(task: &HuntTask, agent_id: &str, demo_data: bool) -> V
         } else {
             crate::config::load_settings_with_warnings().0
         };
-        let snap = crate::core::collect::collect_snapshot(&settings)?;
+        let snap = crate::engine::sensors::collect::collect_snapshot(&settings)?;
         let alerts = Vec::new();
         Ok(hunt(&snap, &alerts, &query))
     });

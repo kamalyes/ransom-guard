@@ -389,7 +389,7 @@ impl MouseControllable for Enigo {
             for _ in 0..length {
                 unsafe {
                     let mouse_ev = CGEventCreateScrollWheelEvent(
-                        &src,
+                        src,
                         ScrollUnit::Line,
                         2, // CGWheelCount 1 = y 2 = xy 3 = xyz
                         0,
@@ -416,7 +416,7 @@ impl MouseControllable for Enigo {
             for _ in 0..length {
                 unsafe {
                     let mouse_ev = CGEventCreateScrollWheelEvent(
-                        &src,
+                        src,
                         ScrollUnit::Line,
                         1, // CGWheelCount 1 = y 2 = xy 3 = xyz
                         scroll_direction,
@@ -822,7 +822,7 @@ impl Enigo {
                     };
                     let mouse_ev = if is_horizontal {
                         CGEventCreateScrollWheelEvent(
-                            &src,
+                            src,
                             units,
                             2, // CGWheelCount 1 = y 2 = xy 3 = xyz
                             0,
@@ -830,7 +830,7 @@ impl Enigo {
                         )
                     } else {
                         CGEventCreateScrollWheelEvent(
-                            &src,
+                            src,
                             units,
                             1, // CGWheelCount 1 = y 2 = xy 3 = xyz
                             scroll_direction,

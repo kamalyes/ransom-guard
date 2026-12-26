@@ -9,9 +9,9 @@ use ransom_guard::agent::outbox::Outbox;
 use ransom_guard::agent::{self, AgentOptions};
 use ransom_guard::controlapi::{self, ControlOptions};
 use ransom_guard::master::{self, state::verify_audit_records, state::SharedState};
-use ransom_guard::protocol::agent_gateway_client::AgentGatewayClient;
-use ransom_guard::protocol::agent_hello::Payload as AgentPayload;
-use ransom_guard::protocol::*;
+use ransom_guard::domain::protocol::agent_gateway_client::AgentGatewayClient;
+use ransom_guard::domain::protocol::agent_hello::Payload as AgentPayload;
+use ransom_guard::domain::protocol::*;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -37,7 +37,7 @@ where
         if let Some(a) = &auth {
             headers.push(("Authorization", a.as_str()));
         }
-        let resp = ransom_guard::core::http::get(&url, &headers, 4 * 1024 * 1024)
+        let resp = ransom_guard::services::http::get(&url, &headers, 4 * 1024 * 1024)
             .map_err(|e| format!("transport: {e}"))?;
         if resp.status >= 400 {
             return Err(format!(
@@ -66,7 +66,7 @@ where
         if let Some(a) = &auth {
             headers.push(("Authorization", a.as_str()));
         }
-        let resp = ransom_guard::core::http::post_json(&url, &headers, &body, 4 * 1024 * 1024)
+        let resp = ransom_guard::services::http::post_json(&url, &headers, &body, 4 * 1024 * 1024)
             .map_err(|e| format!("post: {e}"))?;
         if resp.status >= 400 {
             return Err(format!(

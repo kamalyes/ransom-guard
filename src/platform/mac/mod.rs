@@ -5,12 +5,14 @@
 //! - `net.rs`：`/usr/sbin/lsof` TCP Established 连接与归属进程
 //! - `plist.rs`：用户/系统 LaunchAgents、LaunchDaemons 持久化项解析
 //! - `fs.rs`：持久化监听目录
+//! - `keytap.rs`：键盘事件监听（CGEventTap）枚举，发现键盘记录器
 //! - `response.rs`：结束进程身份校验与 `/sbin/route` 黑洞封禁
 
 pub mod activity;
 pub mod collect;
 pub mod esf;
 pub mod fs;
+pub mod keytap;
 pub mod net;
 pub mod patches;
 pub mod plist;
@@ -37,7 +39,7 @@ pub use response::{
 };
 
 /// 读取代码签名（macOS 实现）
-pub fn inspect_code_signature(path: &str) -> Option<crate::model::CodeSignature> {
+pub fn inspect_code_signature(path: &str) -> Option<crate::domain::CodeSignature> {
     signature::inspect(std::path::Path::new(path))
 }
 
@@ -73,12 +75,12 @@ pub fn minifilter_reload() -> Result<String, String> {
 
 /// macOS 不涉及 minifilter 事件接收
 pub fn start_minifilter_events(
-    _shared: std::sync::Arc<std::sync::Mutex<crate::model::Shared>>,
+    _shared: std::sync::Arc<std::sync::Mutex<crate::engine::state::Shared>>,
 ) {
 }
 
 /// 停用 launchd 持久化项：bootout 并重命名 plist，避免下次登录继续启动
-pub fn disable_persistence(service: &crate::model::ServiceInfo) -> Result<String, String> {
+pub fn disable_persistence(service: &crate::domain::ServiceInfo) -> Result<String, String> {
     use std::path::PathBuf;
     use std::process::Command;
 

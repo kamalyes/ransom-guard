@@ -51,7 +51,7 @@ fn plist(exe: &std::path::Path) -> String {
 <dict>
   <key>Label</key><string>{MAC_LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>{}</string></array>
+  <array><string>{}</string><string>--background</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><false/>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
@@ -94,7 +94,7 @@ pub fn apply(enabled: bool) -> Result<(), String> {
     {
         if enabled {
             let app = installed_gui().ok_or("无法定位界面程序路径")?;
-            let value = format!("\"{}\"", app.display());
+            let value = format!("\"{}\" --background", app.display());
             let out = std::process::Command::new("reg")
                 .args([
                     "add",

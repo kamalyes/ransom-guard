@@ -3,7 +3,7 @@
 //! 负责建表迁移、启动加载与写穿持久化；所有实体复用 proto 生成类型，
 //! 列表字段（标签、选择器、参数、结果项）以 JSON 文本存储，SQL 字面量统一转义
 
-use crate::protocol::*;
+use crate::domain::protocol::*;
 
 use super::pg::PgClient;
 

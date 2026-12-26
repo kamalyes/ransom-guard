@@ -17,10 +17,10 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Request;
 
-use crate::protocol::agent_gateway_client::AgentGatewayClient;
-use crate::protocol::agent_hello::Payload as AgentPayload;
-use crate::protocol::master_hello::Payload as MasterPayload;
-use crate::protocol::*;
+use crate::domain::protocol::agent_gateway_client::AgentGatewayClient;
+use crate::domain::protocol::agent_hello::Payload as AgentPayload;
+use crate::domain::protocol::master_hello::Payload as MasterPayload;
+use crate::domain::protocol::*;
 use crate::security::tls::{self, TlsClientOptions};
 
 use outbox::{default_outbox_path, Outbox};
@@ -286,7 +286,7 @@ async fn connect_and_run(
     let endpoint = endpoint.to_string();
     let connect = async {
         let channel = tls::connect_channel(&endpoint, Some(&options.tls)).await?;
-        let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+        let max = crate::domain::protocol::GRPC_MAX_MESSAGE_BYTES;
         Ok::<_, String>(
             AgentGatewayClient::new(channel)
                 .max_decoding_message_size(max)

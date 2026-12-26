@@ -12,6 +12,7 @@ BUILD=1
 [[ "${1:-}" == "--no-build" ]] && BUILD=0
 
 MAC_APP="Ransom Guard.app"
+INSTALLER_APP="Ransom Guard Installer.app"
 CLUSTER_BINS=(ransom-guard-master ransom-guard-control ransom-guard-demo-cluster)
 
 if [[ "$BUILD" == "1" ]]; then
@@ -94,6 +95,9 @@ stage_mac() {
     echo "警告: 未找到 ESF helper，先运行 scripts/build-esf-macos.sh"
   fi
 
+  make_app_bundle "$out/$INSTALLER_APP" "Ransom Guard Installer" "ransom-guard-setup" "com.kamalyes.ransom-guard-installer"
+  cp "$bin_dir/ransom-guard-setup" "$out/$INSTALLER_APP/Contents/MacOS/ransom-guard-setup"
+
   local mac_identity="${RANSOM_GUARD_MAC_IDENTITY:--}"
   if [[ -f "$out/$MAC_APP/Contents/MacOS/RansomGuardESF" ]]; then
     # helper 已由 build-esf-macos.sh 单独签名；不能再被 --deep 重签，否则会丢失 entitlement
@@ -103,6 +107,7 @@ stage_mac() {
     codesign --force --deep --sign "$mac_identity" "$out/$MAC_APP" >/dev/null 2>&1 \
       || echo "警告: 主应用签名失败"
   fi
+  codesign --force --deep --sign "$mac_identity" "$out/$INSTALLER_APP" >/dev/null 2>&1 || echo "警告: 安装器签名失败"
 
   rm -f "$zip"
   (cd "$(dirname "$out")" && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$zip")
@@ -115,7 +120,7 @@ stage_windows() {
   echo "==> 打包 $out"
   rm -rf "$out"
   mkdir -p "$out"
-  cp "$bin_dir"/ransom-guard.exe "$out/"
+  cp "$bin_dir"/ransom-guard.exe "$bin_dir"/ransom-guard-setup.exe "$out/"
   for b in "${CLUSTER_BINS[@]}"; do
     cp "$bin_dir/$b.exe" "$out/"
   done
@@ -174,6 +179,22 @@ bash "$ROOT/scripts/build-esf-macos.sh" || echo "警告: ESF helper 构建失败
 stage_mac "host" "$ROOT/dist/RansomGuard-${VER}-macOS-arm64" "$ROOT/dist/RansomGuard-${VER}-macOS-arm64.zip"
 stage_mac "x86_64-apple-darwin" "$ROOT/dist/RansomGuard-${VER}-macOS-x64" "$ROOT/dist/RansomGuard-${VER}-macOS-x64.zip"
 stage_windows
+
+# 自检：用刚编出来的程序扫描全部发布包（含压缩包内文件），有任何检出即视为误报回归，打包失败。
+# 用临时数据目录，不写入本机的查杀记录与隔离区
+echo "==> 自检：扫描发布包"
+self_cfg="$(mktemp -d)"
+set +e
+RANSOM_GUARD_CONFIG_DIR="$self_cfg" "$ROOT/target/release/ransom-guard" --scan "$ROOT/dist" --no-cache > "$self_cfg/scan.log" 2>&1
+self_rc=$?
+set -e
+grep '^\[' "$self_cfg/scan.log" || true
+tail -1 "$self_cfg/scan.log"
+rm -rf "$self_cfg"
+if [[ $self_rc -eq 2 ]]; then
+  echo "错误: 发布包被自身查杀引擎检出（见上），请修正特征后重新打包" >&2
+  exit 1
+fi
 
 echo "==> 完成"
 ls -lh dist/*.zip

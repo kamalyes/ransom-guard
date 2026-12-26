@@ -9,10 +9,10 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{TunnelClientOptions, MAX_TUNNEL_BODY_BYTES};
-use crate::protocol::tunnel_agent_frame::Payload as AgentPayload;
-use crate::protocol::tunnel_edge_frame::Payload as EdgePayload;
-use crate::protocol::tunnel_service_client::TunnelServiceClient;
-use crate::protocol::{
+use crate::domain::protocol::tunnel_agent_frame::Payload as AgentPayload;
+use crate::domain::protocol::tunnel_edge_frame::Payload as EdgePayload;
+use crate::domain::protocol::tunnel_service_client::TunnelServiceClient;
+use crate::domain::protocol::{
     TunnelAgentFrame, TunnelHeader, TunnelHttpRequest, TunnelHttpResponse, TunnelPong,
     TunnelRegister,
 };
@@ -42,7 +42,7 @@ pub async fn run(options: TunnelClientOptions) -> Result<(), String> {
 
 async fn connect_once(options: &TunnelClientOptions) -> Result<(), String> {
     let channel = tls::connect_channel(&options.edge_addr, Some(&options.tls)).await?;
-    let max = crate::protocol::GRPC_MAX_MESSAGE_BYTES;
+    let max = crate::domain::protocol::GRPC_MAX_MESSAGE_BYTES;
     let mut client = TunnelServiceClient::new(channel)
         .max_decoding_message_size(max)
         .max_encoding_message_size(max);

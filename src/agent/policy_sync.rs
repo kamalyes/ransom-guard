@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::protocol::PolicyUpdate;
+use crate::domain::protocol::PolicyUpdate;
 
 use super::outbox::Outbox;
 
@@ -64,7 +64,7 @@ impl PolicySync {
                 &actual_hash[..12]
             ));
         }
-        crate::core::detect::schema::parse_rules_document(content)
+        crate::engine::detect::schema::parse_rules_document(content)
             .map_err(|e| format!("策略 YAML 校验失败: {e}"))?;
         write_atomic(&self.dir.join(POLICY_FILE), content.as_bytes())?;
         self.applied_version = update.version;
@@ -104,7 +104,7 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::protocol::PolicyUpdate;
+    use crate::domain::protocol::PolicyUpdate;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

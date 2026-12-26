@@ -247,11 +247,11 @@ tests/
 | 现有文件 | 迁移到 | 说明 |
 |---|---|---|
 | `src/main.rs` | `src/main.rs` + `src/app/*` | 参数解析、模式分发、单实例、看门狗、采集线程迁入 `app` |
-| `src/model.rs` | `src/model/*` + `src/config/*` + `src/constants/*` + `src/core/audit/*` + `src/core/util/*` | 结构按实体拆文件；配置读写/清洗独立；审计、导出与通用纯函数独立 |
-| `src/collect.rs` | `src/core/collect/*` | 采集调度与演示数据分开 |
-| `src/detect.rs` | `src/core/detect/*` + `core/respond/*` + `rules/**` | 命令行规则外置 YAML 运行时加载；检测按进程/命令行/持久化/网络拆文件；自动处置迁到 `respond` |
-| `src/response.rs` | `src/core/respond/{guard,policy,executor}.rs` | IP / 受保护进程 / 规则名校验与自动处置执行 |
-| `src/watcher.rs` | `src/core/watch/*` | 监控线程、过滤、蜜罐、突发、持久化监听拆文件 |
+| `src/model.rs` | `src/domain/*` + `src/config/*` + `src/domain/constants/*` + `src/services/audit/*` + `src/util/*` | 结构按实体拆文件；配置读写/清洗独立；审计、导出与通用纯函数独立 |
+| `src/collect.rs` | `src/engine/sensors/collect/*` | 采集调度与演示数据分开 |
+| `src/detect.rs` | `src/engine/detect/*` + `core/respond/*` + `rules/**` | 命令行规则外置 YAML 运行时加载；检测按进程/命令行/持久化/网络拆文件；自动处置迁到 `respond` |
+| `src/response.rs` | `src/engine/respond/{guard,policy,executor}.rs` | IP / 受保护进程 / 规则名校验与自动处置执行 |
+| `src/watcher.rs` | `src/engine/sensors/watch/*` | 监控线程、过滤、蜜罐、突发、持久化监听拆文件 |
 | `src/platform/mod.rs`、`mac.rs`、`win.rs`、`other.rs` | `src/platform/**` | 按 OS、采集/进程/响应/持久化拆文件 |
 | `src/ui.rs` | `src/ui/*` | 主题、状态、组件、7 个页面视图拆文件 |
 | 无 | `src/infra/*`、`src/repository/*`、`src/server/*` | 存储、IPC、查询服务新增层 |
@@ -336,7 +336,7 @@ tests/
 4. `core/detect/*` 规则外置 YAML 运行时加载 + `core/respond/*` 拆分
 
 已完成 P8a 集群骨架：
-5. `proto/` 平铺契约 + `build.rs` / `src/protocol/` 生成绑定（`prost + pbjson`）
+5. `proto/` 平铺契约 + `build.rs` / `src/domain/` 生成绑定（`prost + pbjson`）
 6. `src/master/`：内存态状态机（Agent 注册/心跳、告警幂等入库、策略版本、总览、事件广播）与 gRPC 服务（AgentGateway + ControlService）
 7. `src/controlapi/`：无状态 HTTP/JSON + SSE 边缘、可选 Bearer 鉴权占位、错误映射；只代理 Master RPC
 8. `src/agent/`：出站连接骨架（注册、心跳、演示告警、接收策略更新）

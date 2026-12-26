@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::agent::device_info;
-use crate::core::respond::guard;
-use crate::protocol::{CommandKind, CommandResult, CommandTask};
+use crate::engine::respond::guard;
+use crate::domain::protocol::{CommandKind, CommandResult, CommandTask};
 
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 const MAX_SCRIPT_ARGS_BYTES: usize = 2048;
@@ -144,14 +144,14 @@ fn run_collect_forensics(
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建本机取证目录失败 {}: {e}", dir.display()))?;
     let snap = if demo_data {
-        let settings = crate::model::Settings {
+        let settings = crate::domain::Settings {
             demo: true,
             ..Default::default()
         };
-        crate::core::collect::collect_snapshot(&settings)?
+        crate::engine::sensors::collect::collect_snapshot(&settings)?
     } else {
         let settings = crate::config::load_settings_with_warnings().0;
-        crate::core::collect::collect_snapshot(&settings)?
+        crate::engine::sensors::collect::collect_snapshot(&settings)?
     };
     let json = serde_json::to_string_pretty(&snap)
         .map_err(|e| format!("序列化本机快照失败: {e}"))?;
@@ -461,7 +461,7 @@ mod tests {
     use std::collections::HashMap;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::protocol::CommandStatus;
+    use crate::domain::protocol::CommandStatus;
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()

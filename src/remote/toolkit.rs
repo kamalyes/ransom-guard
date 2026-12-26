@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use portable_pty::{native_pty_system, Child as PtyChild, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::mpsc;
 
-use crate::protocol::*;
+use crate::domain::protocol::*;
 use crate::remote::capture::{encode_png, Frame};
 
 /// 单块文件传输上限 1 MiB，配合 offset 实现断点续传

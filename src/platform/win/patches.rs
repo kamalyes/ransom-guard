@@ -6,8 +6,8 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::core::util::text::truncate;
-use crate::model::{PatchInstall, PatchScan};
+use crate::util::text::truncate;
+use crate::domain::{PatchInstall, PatchScan};
 
 use super::process::{system_root, CREATE_NO_WINDOW};
 

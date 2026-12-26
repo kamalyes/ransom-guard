@@ -14,9 +14,12 @@
 //   {"event":"esf_stats","processed":10,"denied":2}
 //   {"event":"esf_file","pid":123,"action":"write|create|rename|unlink|truncate","path":"...","target":"..."}
 //   {"event":"esf_exit","pid":123}
+//   {"event":"esf_exec","pid":123,"ppid":1,"path":"...","args":["/bin/sh","-c","..."],"env":["DYLD_INSERT_LIBRARIES=..."]}
 //
 // esf_file 是已放行的文件写操作（带精确 PID），供 Rust 侧进程级勒索行为评分引擎使用；
 // 写入以 NOTIFY_CLOSE(modified) 为准，此时内容已落盘，可做格式与熵探测。
+// esf_exec 每个新进程都回传（实时进程规则，短命命令不再错过轮询）；参数最多 64 个、共 8KB，
+// 环境变量只带 DYLD_*（动态库注入检测用）。
 //   {"event":"esf_error","code":2,"message":"..."}
 
 import Darwin
@@ -208,6 +211,38 @@ final class Engine {
         ])
     }
 
+    /// 进程启动带 DYLD_* 环境变量时回传：内核从 macOS 新版起不再把别的进程的环境变量给普通程序读，只有 ESF 拿得到
+    private func emitExec(_ msg: es_message_t, pid: Int32) {
+        if pid == ownerPid || pid == getpid() { return }
+        var exec = msg.event.exec
+        let count = es_exec_env_count(&exec)
+        var dyld: [String] = []
+        var i: UInt32 = 0
+        while i < count {
+            let entry = tokenString(es_exec_env(&exec, i))
+            if entry.hasPrefix("DYLD_") { dyld.append(entry) }
+            i += 1
+        }
+        var args: [String] = []
+        var budget = 8192
+        let argc = es_exec_arg_count(&exec)
+        var j: UInt32 = 0
+        while j < argc && j < 64 && budget > 0 {
+            let arg = String(tokenString(es_exec_arg(&exec, j)).prefix(budget))
+            budget -= arg.utf8.count
+            args.append(arg)
+            j += 1
+        }
+        emit([
+            "event": "esf_exec",
+            "pid": Int(pid),
+            "ppid": Int(exec.target.pointee.ppid),
+            "path": tokenString(exec.target.pointee.executable.pointee.path),
+            "args": args,
+            "env": dyld,
+        ])
+    }
+
     func handle(client: OpaquePointer, message: UnsafePointer<es_message_t>) {
         let msg = message.pointee
         let msgPid = Int32(bitPattern: msg.process.pointee.audit_token.val.5)
@@ -223,6 +258,9 @@ final class Engine {
             return
         case ES_EVENT_TYPE_NOTIFY_EXIT:
             emit(["event": "esf_exit", "pid": Int(msgPid)])
+            return
+        case ES_EVENT_TYPE_NOTIFY_EXEC:
+            emitExec(msg, pid: msgPid)
             return
         default:
             break
@@ -383,6 +421,7 @@ let events: [es_event_type_t] = [
     ES_EVENT_TYPE_AUTH_UNLINK,
     ES_EVENT_TYPE_NOTIFY_CLOSE,
     ES_EVENT_TYPE_NOTIFY_EXIT,
+    ES_EVENT_TYPE_NOTIFY_EXEC,
 ]
 let subscribeResult = events.withUnsafeBufferPointer { buffer in
     es_subscribe(esClient, buffer.baseAddress!, UInt32(buffer.count))

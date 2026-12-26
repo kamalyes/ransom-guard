@@ -1,7 +1,7 @@
 //! Windows 响应执行 / Windows response execution
 
-use crate::core::respond::guard;
-use crate::core::util::text::truncate;
+use crate::engine::respond::guard;
+use crate::util::text::truncate;
 
 use super::process::quiet_command;
 

@@ -5,8 +5,8 @@
 
 use std::process::{Command, Stdio};
 
-use crate::core::util::text::truncate;
-use crate::model::{PatchInstall, PatchScan};
+use crate::util::text::truncate;
+use crate::domain::{PatchInstall, PatchScan};
 
 /// 解析 `softwareupdate --list` 输出中的更新 Label 列表
 fn parse_softwareupdate_list(output: &str) -> Vec<String> {

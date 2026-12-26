@@ -8,7 +8,7 @@ use ransom_guard::agent::{self, AgentOptions};
 use ransom_guard::app::args::has_flag;
 use ransom_guard::controlapi::{self, ControlOptions};
 use ransom_guard::master::{self, state::SharedState};
-use ransom_guard::protocol::*;
+use ransom_guard::domain::protocol::*;
 use ransom_guard::security::pki;
 use ransom_guard::security::tls::{self, TlsAcceptor, TlsClientOptions, TlsServerOptions};
 use base64::engine::general_purpose::STANDARD;
@@ -40,7 +40,7 @@ impl DemoHttp {
         let ca = self.ca_pem.clone();
         tokio::task::spawn_blocking(move || {
             let auth = format!("Bearer {token}");
-            let resp = ransom_guard::core::http::get_with_ca(
+            let resp = ransom_guard::services::http::get_with_ca(
                 &url,
                 &[("Authorization", auth.as_str())],
                 2 * 1024 * 1024,
@@ -66,7 +66,7 @@ impl DemoHttp {
         let ca = self.ca_pem.clone();
         tokio::task::spawn_blocking(move || {
             let auth = format!("Bearer {token}");
-            let resp = ransom_guard::core::http::post_json_with_ca(
+            let resp = ransom_guard::services::http::post_json_with_ca(
                 &url,
                 &[("Authorization", auth.as_str())],
                 &body,
@@ -90,7 +90,7 @@ impl DemoHttp {
         let ca = self.ca_pem.clone();
         tokio::task::spawn_blocking(move || {
             let auth = format!("Bearer {token}");
-            let resp = ransom_guard::core::http::post_json_with_ca(
+            let resp = ransom_guard::services::http::post_json_with_ca(
                 &url,
                 &[("Authorization", auth.as_str())],
                 &body,

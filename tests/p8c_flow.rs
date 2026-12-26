@@ -15,11 +15,11 @@ use ransom_guard::master::state::{
     verify_audit_records, verify_audit_records_anchored, RetentionConfig, SharedState,
 };
 use ransom_guard::master::{self};
-use ransom_guard::protocol::agent_gateway_client::AgentGatewayClient;
-use ransom_guard::protocol::agent_hello::Payload as AgentPayload;
-use ransom_guard::protocol::control_service_client::ControlServiceClient;
-use ransom_guard::protocol::master_hello::Payload as MasterPayload;
-use ransom_guard::protocol::*;
+use ransom_guard::domain::protocol::agent_gateway_client::AgentGatewayClient;
+use ransom_guard::domain::protocol::agent_hello::Payload as AgentPayload;
+use ransom_guard::domain::protocol::control_service_client::ControlServiceClient;
+use ransom_guard::domain::protocol::master_hello::Payload as MasterPayload;
+use ransom_guard::domain::protocol::*;
 use ransom_guard::security::pki;
 use ransom_guard::security::tls::{self, TlsAcceptor, TlsClientOptions, TlsServerOptions};
 use serde::de::DeserializeOwned;

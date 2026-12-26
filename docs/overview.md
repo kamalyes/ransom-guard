@@ -14,18 +14,18 @@
 | `agent/` | `src/agent/` |
 | `master/` | `src/master/` |
 | `controlapi/` | `src/controlapi/` |
-| `protocol/` | `src/protocol/` |
+| `protocol/` | `src/domain/` |
 | `bin/` | `src/bin/` |
 | `proto/` | `proto/` |
 | `config/` | `src/config/` |
-| `constants/` | `src/constants/` |
-| `model/` | `src/model/` |
-| `core/audit/` | `src/core/audit/` |
-| `core/collect/` | `src/core/collect/` |
-| `core/detect/` | `src/core/detect/` |
-| `core/respond/` | `src/core/respond/` |
-| `core/util/` | `src/core/util/` |
-| `core/watch/` | `src/core/watch/` |
+| `constants/` | `src/domain/constants/` |
+| `model/` | `src/domain/` |
+| `core/audit/` | `src/services/audit/` |
+| `core/collect/` | `src/engine/sensors/collect/` |
+| `core/detect/` | `src/engine/detect/` |
+| `core/respond/` | `src/engine/respond/` |
+| `core/util/` | `src/util/` |
+| `core/watch/` | `src/engine/sensors/watch/` |
 | `ui` | `src/ui.rs`（含 `src/ui/remote.rs`） |
 | `platform/` | `src/platform/` |
 
@@ -64,6 +64,7 @@
 | DLL 劫持检测 | `--dll-hijack [--dir 目录] [--json]` | 手写 PE 导出表解析：与系统 DLL 同名但不在 System32 / SysWOW64、导出 ≥4 且转发占比 ≥80% 的 proxy DLL 均判为命中；Windows 上补查 Authenticode 签名（未校验时输出 `null`），报告写 `dllhijack/report.json` |
 | 登录与开机审计 | `--security-audit [--json]` | 读取开机时刻与运行时长、在线会话、最近登录 / 开关机记录与失败登录次数（macOS `sysctl` / `who` / `last` / `log show`，Windows PowerShell / `query user` / 安全日志 4625），权限不足时输出 `null` 并写明原因，报告写 `security-audit/report.json` |
 | 看门狗 | `--watchdog` | 拉起自身（去掉 `--watchdog` 参数）；主进程退出码非 0 时写审计日志并 3 秒后重启，退出码 0 时看门狗退出；安装后由计划任务 / launchd 兜底拉起 |
+| 安装向导 | `ransom-guard-setup`（Windows `ransom-guard-setup.exe` / macOS `Ransom Guard Installer.app`） | egui 图形化安装向导：选择安装位置、注册开机自启 / 后台守护（Windows 计划任务 SYSTEM + 失败重启；macOS LaunchDaemon `KeepAlive`），后台调用 `scripts/install-windows.ps1` / `scripts/install-macos.sh` 并实时显示进度与日志 |
 | 远程面板 | `--mode panel --control URL [--token T]` | 只访问 Control HTTP/JSON 接口；`--check` 输出总览/Agent/告警/策略漂移/Hunt/命令/审计摘要；无 `--check` 启动 egui 集群视图（只读展示漂移、Hunt、命令与审计） |
 
 ## 3 进程与模块
@@ -79,7 +80,7 @@
 | `master/` | `state.rs` 状态机：Agent 注册/心跳/离线判定、告警幂等入库、策略发布/回滚/漂移、Hunt 分发与结果聚合、命令审批/TTL/结果状态机、审计哈希链与事件广播；`agent_gateway.rs` 实现 `AgentGateway.Link` 双向流与 OutboxAck/策略/Hunt/命令下发；`control_service.rs` 实现内部 RPC；`pg.rs` 最小 PostgreSQL wire 客户端（trust/cleartext/md5/SCRAM-SHA-256）；`store.rs` 建表迁移、启动加载与写穿 |
 | `controlapi/` | 无状态边缘：`http.rs` 路由与转发（含策略漂移/回滚、Hunt、命令审批、审计查询）；`proxy.rs` Master gRPC 客户端；`sse.rs` 将 WatchEvents 转为 SSE（agent/alert/policy/hunt/command/audit/overview）；`auth.rs` 可选 Bearer 鉴权占位；`errors.rs` RPC 错误到 HTTP 映射；不访问数据库、不持有状态 |
 | `protocol/` | `proto/{common,agent,control}.proto` 平铺契约（common 含漂移/Hunt/命令/审计消息）；`tonic-build` + `pbjson-build` 生成 prost 类型与 JSON serde；`ensure_http_url` 地址规范化 |
-| `bin/` | `ransom-guard-master`、`ransom-guard-control`、`ransom-guard-demo-cluster`；Agent 与 Tunnel Edge 由主程序 `ransom-guard --mode agent / tunnel-edge` 提供 |
+| `bin/` | `ransom-guard-master`、`ransom-guard-control`、`ransom-guard-demo-cluster`、`ransom-guard-setup`（图形化安装向导）；Agent 与 Tunnel Edge 由主程序 `ransom-guard --mode agent / tunnel-edge` 提供 |
 | `config/` | `paths.rs` 数据目录/配置/审计/锁路径；`load.rs` 加载配置；`sanitize.rs` 清洗校验；`save.rs` 清洗后原子写入 |
 | `constants/` | `limits.rs` 容量与阈值；`severities.rs` 风险权重；`protected.rs` 受保护进程；`paths.rs` 文件名与默认监控目录；`network.rs` 默认黑名单与规则名前缀；`extensions.rs` 默认勒索后缀；`storage.rs` 审计轮转与导出前缀 |
 | `model/` | 一实体/属性一文件：`proc` 等快照实体、`alert`（含 `attack` ATT&CK 标签）、`check`（`CheckItem` 自检项与 `SystemPosture` 基线快照）、`flow`（`FlowChain` / `FlowNode` / `FlowEdge` / `FlowKind` 事件关联链）、`code_sig`（`CodeSignature`：Identifier / TeamID / SigningID / CDHash / 证书链 / 平台与 ad-hoc 标记）、`decision`（TTL 封禁决策）、`settings`（含 `block_ttl_secs`、`auto_forensics`、`notify_*`）、`severity`、`risk`（`refresh_risk`）、`shared`（`Shared` 共享状态、告警去重、`raise_tagged` 与外发通知触发、自检与关联链缓存）；`ProcInfo` / `ConnInfo` / `ServiceInfo` / `EventInfo` / `Snapshot` / `Alert` / `Decision` / `Settings` / `Shared` |

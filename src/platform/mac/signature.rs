@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::core::util::file::{sha256_bytes, sha256_file};
-use crate::model::CodeSignature;
+use crate::util::file::{sha256_bytes, sha256_file};
+use crate::domain::CodeSignature;
 
 type CacheEntry = (u64, u64, Option<CodeSignature>);
 

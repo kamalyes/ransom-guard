@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::core::respond::guard;
-use crate::core::util::text::truncate;
+use crate::engine::respond::guard;
+use crate::util::text::truncate;
 
 use super::proc::{kill_pid, pid_path, resume_pid, suspend_pid};
 

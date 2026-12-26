@@ -8,9 +8,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use ransom_guard::protocol::tunnel_agent_frame::Payload as AgentPayload;
-use ransom_guard::protocol::tunnel_service_client::TunnelServiceClient;
-use ransom_guard::protocol::{TunnelAgentFrame, TunnelRegister};
+use ransom_guard::domain::protocol::tunnel_agent_frame::Payload as AgentPayload;
+use ransom_guard::domain::protocol::tunnel_service_client::TunnelServiceClient;
+use ransom_guard::domain::protocol::{TunnelAgentFrame, TunnelRegister};
 use ransom_guard::tunnel::{client, edge, TunnelClientOptions, TunnelEdgeOptions};
 
 async fn echo_handler(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> String {

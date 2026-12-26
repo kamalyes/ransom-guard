@@ -7,8 +7,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
-use crate::protocol::control_service_server::ControlService;
-use crate::protocol::*;
+use crate::domain::protocol::control_service_server::ControlService;
+use crate::domain::protocol::*;
 
 use super::state::{SharedState, StateError};
 

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
-use crate::core::respond::guard;
-use crate::core::util::text::truncate;
+use crate::engine::respond::guard;
+use crate::util::text::truncate;
 
 /// NtSuspendProcess / NtResumeProcess 所需的最小权限
 const PROCESS_SUSPEND_RESUME: u32 = 0x0800;

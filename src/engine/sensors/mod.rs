@@ -1,0 +1,23 @@
+//! 采集：只产出事件，不做判定 / Sensors: produce events, no verdicts
+pub mod collect;
+pub mod periodic;
+pub mod esf;
+pub mod esf_native;
+pub mod etw;
+pub mod logon_guard;
+pub mod dns_guard;
+pub mod privacy_guard;
+pub mod arp_guard;
+pub mod clipboard_guard;
+pub mod badusb_guard;
+pub mod honeyport_guard;
+pub mod startup_guard;
+pub mod tcc_guard;
+pub mod inject_guard;
+pub mod revshell_guard;
+pub mod snapshot_guard;
+pub mod log_clear_guard;
+pub mod spawn_audit;
+pub mod driver_guard;
+pub mod sysaudit;
+pub mod watch;
