@@ -50,6 +50,8 @@ pub(in crate::ui) fn draw_flow_chain(ui: &mut egui::Ui, ctx: &egui::Context, cha
         egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(node_w, node_h))
     };
 
+    // 每条连线关系都一样时（链路头已写明「依据」）不逐条重复标注，只在关系不同时标出
+    let mixed = chain.edges.windows(2).any(|w| w[0].label != w[1].label);
     // 连线与流动光点
     for (i, edge) in chain.edges.iter().enumerate() {
         if i + 1 >= chain.nodes.len() {
@@ -140,13 +142,15 @@ pub(in crate::ui) fn draw_flow_chain(ui: &mut egui::Ui, ctx: &egui::Context, cha
         p.circle_filled(dot, 3.0, Color32::WHITE);
         p.circle_filled(dot, 1.6, col);
         // 关系标签：放在节点上方空白区，避免压住节点边框
-        p.text(
-            label_pos,
-            Align2::CENTER_CENTER,
-            fit_text_width(&edge.label, label_max_w, 10.5),
-            FontId::proportional(10.5),
-            c_muted(),
-        );
+        if mixed {
+            p.text(
+                label_pos,
+                Align2::CENTER_CENTER,
+                fit_text_width(&edge.label, label_max_w, 10.5),
+                FontId::proportional(10.5),
+                c_muted(),
+            );
+        }
     }
 
     // 节点卡片
@@ -163,7 +167,7 @@ pub(in crate::ui) fn draw_flow_chain(ui: &mut egui::Ui, ctx: &egui::Context, cha
         p.text(
             egui::pos2(r.left() + 10.0, r.top() + 13.0),
             Align2::LEFT_CENTER,
-            format!("[{}]", node.kind.label()),
+            node.kind.label().to_string(),
             FontId::proportional(10.0),
             col,
         );
@@ -196,7 +200,7 @@ impl RansomGuardApp {
         page_header(ui, "攻击链路", |ui| {
             ui.add_space(8.0);
             ui.label(
-                RichText::new("事件 A → 事件 B → 事件 C 关联流水线（同进程 / 父子进程树 / 同源 IP / 时间相邻）")
+                RichText::new("把零散告警还原成完整的攻击过程：从哪个程序开始、做了什么、连到了哪里")
                     .size(11.5)
                     .color(c_muted()),
             );
@@ -228,7 +232,7 @@ impl RansomGuardApp {
                 );
             });
             ui.label(
-                RichText::new("关联规则：同 PID（2 小时内）、父子/同进程树（1 小时内）、同源 IP（30 分钟内）、无 PID 文件事件 60 秒内自动串联")
+                RichText::new("同一程序、同一进程树或同一来源 IP 的告警，会自动串成一条攻击路径")
                     .size(11.5)
                     .color(c_muted()),
             );
@@ -296,40 +300,26 @@ impl RansomGuardApp {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let mut qbtn = |label: &str, tip: &str| {
-                                action_button_enabled(ui, label, false, true, tip)
+                            // 主次分明：结束进程是唯一主操作，定位进程描边，其余为文字按钮
+                            let text_btn = |ui: &mut egui::Ui, label: &str, tip: &str| {
+                                let w = button_width(ui, label);
+                                button(ui, label, Btn::Text, egui::vec2(w, CONTROL_H), 13.0).on_hover_text(tip).clicked()
                             };
-                            if path.is_some()
-                                && qbtn("打开位置", "在系统文件管理器中定位事件关联文件")
-                            {
+                            if pid.is_some() && action_button(ui, "结束进程", true, "结束链路主进程（需二次确认）") {
+                                kill_req = true;
+                            }
+                            if pid.is_some() && action_button(ui, "定位进程", false, "切换到进程管理并选中该进程") {
+                                focus_pid = true;
+                            }
+                            if path.is_some() && text_btn(ui, "打开位置", "在系统文件管理器中定位事件关联文件") {
                                 reveal_req = true;
                             }
-                            if path.is_some()
-                                && qbtn(
-                                    "取消共享",
-                                    "移除与该路径关联的网络共享；无匹配时停止 SMB 文件共享服务（需管理员 / root 权限）",
-                                )
+                            if path.as_deref().is_some_and(crate::domain::flow::is_shared_path)
+                                && text_btn(ui, "取消共享", "移除与该路径关联的网络共享（需管理员权限）")
                             {
                                 unshare_req = true;
                             }
-                            if pid.is_some()
-                                && qbtn("结束进程", "结束链路主进程（需二次确认）")
-                            {
-                                kill_req = true;
-                            }
-                            if pid.is_some()
-                                && qbtn("定位进程", "切换到活动监视并选中该 PID")
-                            {
-                                focus_pid = true;
-                            }
-                            if qbtn(
-                                if is_expanded {
-                                    "收起详情"
-                                } else {
-                                    "展开详情"
-                                },
-                                "展开链路全部节点、PID 与关联路径详情",
-                            ) {
+                            if text_btn(ui, if is_expanded { "收起详情" } else { "展开详情" }, "展开链路全部节点、进程与关联路径") {
                                 toggle_expand = true;
                             }
                         },

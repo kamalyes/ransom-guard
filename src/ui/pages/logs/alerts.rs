@@ -125,8 +125,7 @@ pub(in crate::ui) fn alert_row(
                     }
                 }
                 if let Some(path) = crate::domain::flow::extract_path_from_detail(&a.detail) {
-                    let low = path.to_ascii_lowercase();
-                    if low.starts_with("/users/shared/")
+                    if crate::domain::flow::is_shared_path(&path)
                         && action_button(ui, "取消共享", false, "移除与该路径关联的网络共享（需二次确认）")
                     {
                         *confirm = Some(ConfirmAction::Unshare { path });

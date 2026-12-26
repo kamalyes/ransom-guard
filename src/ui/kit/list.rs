@@ -247,3 +247,56 @@ pub(crate) fn cell(ui: &mut egui::Ui, width: f32, text: &str, font: FontId, colo
     ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, shown, font, color);
     resp
 }
+
+/// 拆分一条处置日志 `时:分:秒 [级别] 标题 - 详情`：(时间, 级别, 标题, 详情)；没有级别 / 详情的行原样作标题
+pub(crate) fn split_log_line(line: &str) -> (&str, Option<Severity>, &str, &str) {
+    let (time, rest) = match line.split_once(' ') {
+        Some((t, r)) if t.len() == 8 && t.as_bytes()[2] == b':' => (t, r),
+        _ => ("", line),
+    };
+    let (sev, rest) = match rest.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        Some((label, r)) => match label {
+            "严重" => (Some(Severity::Critical), r),
+            "高危" => (Some(Severity::High), r),
+            "中危" => (Some(Severity::Medium), r),
+            "提示" => (Some(Severity::Info), r),
+            _ => (None, rest),
+        },
+        None => (None, rest),
+    };
+    let (title, detail) = rest.split_once(" - ").unwrap_or((rest, ""));
+    (time, sev, title.trim(), detail.trim())
+}
+
+/// 时间线行：左侧时间、级别标签，标题加粗、详情灰色单行截断（悬停看全文）
+pub(crate) fn log_entry_row(ui: &mut egui::Ui, line: &str) {
+    let (time, sev, title, detail) = split_log_line(line);
+    let h = if detail.is_empty() { 40.0 } else { 52.0 };
+    list_row(ui, h, |ui| {
+        cell(ui, 62.0, time, FontId::monospace(12.0), c_muted());
+        match sev {
+            Some(s) => tag(ui, s.label(), severity_color(s)),
+            None => tag_pill(ui, "记录"),
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.add(egui::Label::new(RichText::new(title).size(13.5).strong().color(c_text())).truncate(true));
+            if !detail.is_empty() {
+                ui.add(egui::Label::new(RichText::new(detail).size(11.5).color(c_muted())).truncate(true)).on_hover_text(detail);
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod log_line_tests {
+    use super::*;
+
+    #[test]
+    fn splits_time_severity_title_detail() {
+        let (t, s, title, detail) = split_log_line("02:26:01 [严重] 连接黑名单 C2 IP - 192.168.1.100:49660 -> 203.0.113.77:8000");
+        assert_eq!((t, s, title, detail), ("02:26:01", Some(Severity::Critical), "连接黑名单 C2 IP", "192.168.1.100:49660 -> 203.0.113.77:8000"));
+        let (t, s, title, detail) = split_log_line("02:24:30 文件克隆（回滚还原点）：新克隆 13");
+        assert_eq!((t, s, title, detail), ("02:24:30", None, "文件克隆（回滚还原点）：新克隆 13", ""));
+    }
+}

@@ -40,6 +40,11 @@ pub struct FlowNode {
     pub path: Option<String>,
 }
 
+/// 路径是否在共享目录里（「取消共享」只对这类文件有意义）
+pub fn is_shared_path(path: &str) -> bool {
+    path.to_ascii_lowercase().starts_with("/users/shared/")
+}
+
 /// 从告警详情文本中提取绝对路径（支持 macOS/Linux `/...` 与 Windows `C:\...`）
 pub fn extract_path_from_detail(detail: &str) -> Option<String> {
     for seg in detail.split('|') {

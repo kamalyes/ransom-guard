@@ -253,7 +253,7 @@ impl RansomGuardApp {
                 p.text(
                     egui::pos2(head.left() + 40.0, head.top() + 35.0),
                     Align2::LEFT_CENTER,
-                    "RansomGuard EDR · 事件吞吐 / 关联流水线 / 风险热力 / 实时事件",
+                    "RansomGuard EDR · 实时态势",
                     FontId::proportional(10.5),
                     c_muted(),
                 );
@@ -572,7 +572,7 @@ impl RansomGuardApp {
                 });
 
                 // 中间：事件关联流水线拓扑
-                draw_big_panel(&p, center, "事件关联流水线");
+                draw_big_panel(&p, center, "攻击路径");
                 p.text(
                     egui::pos2(center.right() - 16.0, center.top() + 21.0),
                     Align2::RIGHT_CENTER,
@@ -771,7 +771,7 @@ impl RansomGuardApp {
                 p.text(
                     egui::pos2(center.center().x, center.bottom() - 15.0),
                     Align2::CENTER_CENTER,
-                    "关联规则：同 PID 2 小时 · 父子进程树 1 小时 · 同源 IP 30 分钟 · 文件事件 60 秒",
+                    "同一程序 · 同一进程树 · 同一来源 IP 的告警自动串成攻击路径",
                     FontId::proportional(10.0),
                     c_muted(),
                 );

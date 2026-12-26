@@ -30,7 +30,7 @@ impl RansomGuardApp {
                 empty_rich(ui, Icon::Reply, "暂无处置记录", "发生自动拦截或手动操作后会显示在这里");
             } else {
                 for line in d.auto_log.iter().rev().take(8) {
-                    kv_row(ui, "·", line);
+                    log_entry_row(ui, line);
                 }
                 if d.auto_log.len() > 8 {
                     hint(ui, format!("仅显示最近 8 条，共 {} 条", d.auto_log.len()));
